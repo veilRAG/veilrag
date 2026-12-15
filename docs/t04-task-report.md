@@ -13,10 +13,10 @@
 | ID | Acceptance evidence | Local status | Independent status |
 |---|---|---|---|
 | T04.1 | Email syntax, trailing punctuation, malformed addresses, Unicode boundaries; unit and public scanner tests | PASS | Pending validator/reviewer |
-| T04.2 | Country lengths, grouped normalization, original spans, separator/overlength cases; 12 IBAN unit tests | PASS | Candidate selection PASS; integrated review pending |
+| T04.2 | Country lengths, grouped normalization, original spans, separator/overlength cases; 12 IBAN unit tests | PASS | FAIL finding: overlapping nested candidate; correction underway |
 | T04.3 | Streaming mod-97, changed controls, malformed lengths, budgets and privacy; unit tests | PASS | Pending validator/reviewer |
 | T04.4 | Local/international Spanish phones, foreign prefixes, longer numbers, IPv4, UTF-8 and budgets | PASS | Candidate selection PASS; integrated review pending |
-| T04.5 | Luhn, 13–19 digit limits, supported separators, longer runs and privacy | PASS | Pending validator/reviewer |
+| T04.5 | Luhn, 13–19 digit limits, supported separators, longer runs and privacy | PASS | FAIL finding: whitespace-adjacent card false negatives; behavior choice pending user |
 | T04 integration | All six detectors through public scanner; reverse registration order; independent corpus spans; UTF-8 offsets and debug privacy | PASS | Pending validator/reviewer |
 
 ## Verification
@@ -35,4 +35,5 @@
 - Candidate judge for IBAN: Gemini 4 Neon, high; selected DeepSeek for contract fidelity and registry coverage, adopted O(1) standalone normalization and added regressions.
 - Candidate judge for phone: Gemini 4 Neon, high; selected DeepSeek after testing 89 adversarial cases; applied its boundary and prefix fixes with regression tests.
 - Independent mechanical verification passed as above. Black-box validation and privacy/regression review are still running against integrated code revision `cd194d5f27492910be5c762b0e6d3342a2c49f20`.
+- Independent improvement/privacy review found two correctness defects (T04.2 nested IBAN overlap; T04.5 whitespace-adjacent card false negatives), no privacy or T03 regression defects. IBAN correction and test improvements are underway. Card behavior has a documented ambiguity between standalone whitespace tokens and strict overlong-chain rejection; coordinator has asked the user to choose before changing it.
 - Do not close checklist items or open the PR until those reviews return and any findings are resolved.
