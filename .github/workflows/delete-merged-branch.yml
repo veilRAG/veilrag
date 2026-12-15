@@ -1,0 +1,143 @@
+name: Delete Merged Branch
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  delete-branch:
+    name: Delete merged feature branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo != null &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref != github.event.repository.default_branch &&
+      github.event.pull_request.head.ref != 'main'
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Delete merged branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          REPOSITORY: ${{ github.repository }}
+          BRANCH_NAME: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          token = os.environ.get("GH_TOKEN", "")
+          api_url = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
+          repo = os.environ.get("REPOSITORY", "")
+          branch = os.environ.get("BRANCH_NAME", "")
+          head_sha = os.environ.get("HEAD_SHA", "")
+
+          if not token or not repo or not branch or not head_sha:
+              print("Error: required workflow environment variables are missing.", file=sys.stderr)
+              sys.exit(1)
+
+          segments = branch.split("/")
+          if (
+              branch.startswith("/")
+              or branch.endswith("/")
+              or "//" in branch
+              or ".." in branch
+              or "." in segments
+              or re.search(r"[\x00-\x1f\x7f\s]", branch)
+          ):
+              print("Error: invalid branch name.", file=sys.stderr)
+              sys.exit(1)
+
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {token}",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "veilrag-delete-merged-branch",
+          }
+
+
+          def api_request(method: str, path: str) -> tuple[int, object]:
+              req = urllib.request.Request(f"{api_url}/{path}", headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      raw = resp.read().decode("utf-8", errors="replace")
+                      return resp.status, json.loads(raw) if raw.strip() else None
+              except urllib.error.HTTPError as err:
+                  raw = err.read().decode("utf-8", errors="replace")
+                  try:
+                      payload = json.loads(raw) if raw.strip() else None
+                  except json.JSONDecodeError:
+                      payload = None
+                  return err.code, payload
+              except urllib.error.URLError as err:
+                  print(f"Error: GitHub API request failed: {err.reason}", file=sys.stderr)
+                  sys.exit(1)
+
+
+          def error_message(payload: object) -> str:
+              if isinstance(payload, dict) and isinstance(payload.get("message"), str):
+                  return payload["message"].replace("\r", " ").replace("\n", " ")
+              return ""
+
+
+          encoded_base = urllib.parse.quote(branch, safe="")
+          encoded_ref = urllib.parse.quote(branch, safe="/")
+
+          status, pulls = api_request("GET", f"repos/{repo}/pulls?state=open&base={encoded_base}&per_page=1")
+          if status != 200 or not isinstance(pulls, list):
+              msg = error_message(pulls)
+              detail = f": {msg}" if msg else ""
+              print(f"Error: failed to check open pull requests for '{branch}' (HTTP {status}{detail}).", file=sys.stderr)
+              sys.exit(1)
+          if len(pulls) > 0:
+              print(f"Skipping deletion: an open pull request still targets branch '{branch}'.")
+              sys.exit(0)
+
+          status, branch_info = api_request("GET", f"repos/{repo}/branches/{encoded_base}")
+          if status == 404:
+              print(f"Branch '{branch}' is already deleted.")
+              sys.exit(0)
+          if status != 200 or not isinstance(branch_info, dict):
+              msg = error_message(branch_info)
+              detail = f": {msg}" if msg else ""
+              print(f"Error: failed to inspect branch '{branch}' (HTTP {status}{detail}).", file=sys.stderr)
+              sys.exit(1)
+
+          if branch_info.get("protected") is True:
+              print(f"Skipping deletion: branch '{branch}' is protected.")
+              sys.exit(0)
+
+          commit = branch_info.get("commit")
+          current_sha = commit.get("sha") if isinstance(commit, dict) else None
+          if not isinstance(current_sha, str) or current_sha != head_sha:
+              print(f"Skipping deletion: branch '{branch}' tip has changed since merge.")
+              sys.exit(0)
+
+          status, delete_payload = api_request("DELETE", f"repos/{repo}/git/refs/heads/{encoded_ref}")
+          if status == 204:
+              print(f"Deleted merged branch '{branch}'.")
+              sys.exit(0)
+
+          msg = error_message(delete_payload)
+          if status == 404 or (status == 422 and "Reference does not exist" in msg):
+              print(f"Branch '{branch}' was already deleted.")
+              sys.exit(0)
+
+          detail = f": {msg}" if msg else ""
+          print(f"Error: failed to delete branch '{branch}' (HTTP {status}{detail}).", file=sys.stderr)
+          sys.exit(1)
+          PY
