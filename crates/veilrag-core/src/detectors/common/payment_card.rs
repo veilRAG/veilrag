@@ -18,8 +18,12 @@ const MIN_FIRST_GROUP_LEN: usize = 4;
 /// Detector for payment card candidates validated with the Luhn mod-10 check.
 ///
 /// Candidates may be compact or consistently grouped with single ASCII spaces
-/// or hyphens. Digit counts outside 13..=19 and candidates starting with `0`
-/// are rejected before Luhn validation.
+/// or hyphens. A card-length first digit run is treated as a standalone compact
+/// whitespace-separated token, while a short first run may form a same-format
+/// grouped chain that is rejected as a whole when overlong. Digit counts outside
+/// 13..=19, candidates starting with `0`, and card-like groups embedded after an
+/// IBAN `CCdd<sep>AAAA<sep>` prefix (ASCII alphanumeric bank-code group) are
+/// rejected before Luhn validation.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PaymentCardDetector;
 
@@ -75,8 +79,9 @@ pub fn luhn_is_valid(digits: &str) -> bool {
 ///
 /// Candidates are non-overlapping half-open UTF-8 byte spans with 13..=19 ASCII
 /// digits, a non-zero first digit, and either compact or consistently grouped
-/// digits using single ASCII spaces or hyphens. Boundary guards reject embedded
-/// and longer-number substrings.
+/// digits using single ASCII spaces or hyphens. Card-length first runs are
+/// independent whitespace-separated tokens; boundary and IBAN-prefix guards
+/// reject embedded, overlong and longer-number substrings.
 pub fn find_payment_card_candidates(input: &str) -> impl Iterator<Item = Span> + '_ {
     PaymentCardCandidates::new(input)
 }
@@ -110,105 +115,103 @@ impl Iterator for PaymentCardCandidates<'_> {
                 return None;
             }
 
-            let chain = parse_digit_chain(bytes, start);
-            self.cursor = chain.end;
-            if let Some(span) = validate_chain(self.input, start, &chain) {
+            let run_end = digit_run_end(bytes, start);
+            // Retry from the next digit run after a failed attempt so a short
+            // prefix token cannot hide a later card-length token.
+            self.cursor = run_end;
+            if let Some(span) = candidate_at(self.input, start, run_end) {
+                self.cursor = span.end();
                 return Some(span);
             }
         }
     }
 }
 
-struct DigitChain {
-    end: usize,
-    digits: usize,
-    groups: usize,
-    first_group_len: usize,
-    separator: Option<u8>,
-    mixed_separators: bool,
-}
-
-fn parse_digit_chain(bytes: &[u8], start: usize) -> DigitChain {
+fn digit_run_end(bytes: &[u8], start: usize) -> usize {
     let mut cursor = start;
-    let mut digits = 0usize;
-    let mut first_group_len = 0usize;
-
     while let Some(&byte) = bytes.get(cursor) {
-        if byte.is_ascii_digit() {
-            cursor += 1;
-            digits += 1;
-            first_group_len += 1;
-        } else {
+        if !byte.is_ascii_digit() {
             break;
         }
-    }
-
-    let mut groups = 1usize;
-    let mut separator: Option<u8> = None;
-    let mut mixed_separators = false;
-
-    while let Some(&candidate_separator) = bytes.get(cursor) {
-        if candidate_separator != b' ' && candidate_separator != b'-' {
-            break;
-        }
-        let Some(&next) = bytes.get(cursor + 1) else {
-            break;
-        };
-        if !next.is_ascii_digit() {
-            break;
-        }
-
-        match separator {
-            None => separator = Some(candidate_separator),
-            Some(existing) if existing != candidate_separator => mixed_separators = true,
-            Some(_) => {}
-        }
-
         cursor += 1;
-        while let Some(&byte) = bytes.get(cursor) {
-            if byte.is_ascii_digit() {
-                cursor += 1;
-                digits += 1;
-            } else {
-                break;
-            }
-        }
-        groups += 1;
     }
-
-    DigitChain {
-        end: cursor,
-        digits,
-        groups,
-        first_group_len,
-        separator,
-        mixed_separators,
-    }
+    cursor
 }
 
-fn validate_chain(input: &str, start: usize, chain: &DigitChain) -> Option<Span> {
+fn candidate_at(input: &str, start: usize, run_end: usize) -> Option<Span> {
     let bytes = input.as_bytes();
-    let end = chain.end;
-
-    if chain.digits < PAYMENT_CARD_MIN_LEN || chain.digits > PAYMENT_CARD_MAX_LEN {
-        return None;
-    }
-    if chain.mixed_separators {
-        return None;
-    }
+    let first_len = run_end - start;
     if bytes.get(start) == Some(&b'0') {
         return None;
     }
 
-    if chain.separator.is_some() {
-        if !(MIN_GROUPED_GROUPS..=MAX_GROUPED_GROUPS).contains(&chain.groups) {
+    if first_len >= PAYMENT_CARD_MIN_LEN {
+        if first_len > PAYMENT_CARD_MAX_LEN {
             return None;
         }
-        if chain.first_group_len < MIN_FIRST_GROUP_LEN
-            || chain.first_group_len >= PAYMENT_CARD_MIN_LEN
-        {
+        return validate_candidate(input, start, run_end, None);
+    }
+
+    let separator = *bytes.get(run_end)?;
+    if separator != b' ' && separator != b'-' {
+        return None;
+    }
+    if !bytes
+        .get(run_end + 1)
+        .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    if let Some(guard) = left_separator_guard(bytes, start)
+        && separator_continues_chain(guard, Some(separator))
+    {
+        return None;
+    }
+
+    let mut cursor = run_end;
+    let mut digits = first_len;
+    let mut groups = 1usize;
+    while bytes.get(cursor) == Some(&separator)
+        && bytes
+            .get(cursor + 1)
+            .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        cursor += 1;
+        let group_end = digit_run_end(bytes, cursor);
+        let group_len = group_end - cursor;
+        digits = digits.saturating_add(group_len);
+        groups += 1;
+        if digits > PAYMENT_CARD_MAX_LEN || groups > MAX_GROUPED_GROUPS {
             return None;
         }
+        cursor = group_end;
+    }
+
+    if digits < PAYMENT_CARD_MIN_LEN {
+        return None;
+    }
+    if !(MIN_GROUPED_GROUPS..=MAX_GROUPED_GROUPS).contains(&groups) {
+        return None;
+    }
+    if first_len < MIN_FIRST_GROUP_LEN {
+        return None;
+    }
+
+    validate_candidate(input, start, cursor, Some(separator))
+}
+
+fn validate_candidate(
+    input: &str,
+    start: usize,
+    end: usize,
+    separator: Option<u8>,
+) -> Option<Span> {
+    let bytes = input.as_bytes();
+    if bytes.get(start) == Some(&b'0') {
+        return None;
+    }
+    if preceded_by_iban_group_prefix(input, start) {
+        return None;
     }
 
     if !has_valid_left_boundary(input, start) || !has_valid_right_boundary(input, end) {
@@ -216,17 +219,55 @@ fn validate_chain(input: &str, start: usize, chain: &DigitChain) -> Option<Span>
     }
 
     if let Some(guard) = left_separator_guard(bytes, start)
-        && separator_continues_chain(guard, chain.separator)
+        && separator_continues_chain(guard, separator)
     {
         return None;
     }
     if let Some(guard) = right_separator_guard(bytes, end)
-        && separator_continues_chain(guard, chain.separator)
+        && separator_continues_chain(guard, separator)
     {
         return None;
     }
 
     Span::new(input, start, end).ok()
+}
+
+fn preceded_by_iban_group_prefix(input: &str, start: usize) -> bool {
+    let bytes = input.as_bytes();
+    let Some(prefix_start) = start.checked_sub(10) else {
+        return false;
+    };
+    let Some(prefix) = bytes.get(prefix_start..start) else {
+        return false;
+    };
+    let Ok(prefix) = <[u8; 10]>::try_from(prefix) else {
+        return false;
+    };
+    let [
+        country_high,
+        country_low,
+        check_high,
+        check_low,
+        first_separator,
+        bank0,
+        bank1,
+        bank2,
+        bank3,
+        second_separator,
+    ] = prefix;
+
+    let separator_ok =
+        matches!(first_separator, b' ' | b'-') && second_separator == first_separator;
+    let country_ok = country_high.is_ascii_alphabetic() && country_low.is_ascii_alphabetic();
+    let check_digits_ok = check_high.is_ascii_digit() && check_low.is_ascii_digit();
+    let bank_code_ok = [bank0, bank1, bank2, bank3]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric());
+    separator_ok
+        && country_ok
+        && check_digits_ok
+        && bank_code_ok
+        && has_valid_left_boundary(input, prefix_start)
 }
 
 fn left_separator_guard(bytes: &[u8], start: usize) -> Option<u8> {
@@ -248,12 +289,11 @@ fn right_separator_guard(bytes: &[u8], end: usize) -> Option<u8> {
 }
 
 fn separator_continues_chain(separator: u8, candidate_separator: Option<u8>) -> bool {
+    // Whitespace after a compact or hyphen-grouped card starts a new token;
+    // only the same grouping separator, a hyphen or a dot continues/embeds it.
     match candidate_separator {
         Some(chain_separator) => {
-            separator == chain_separator
-                || separator == b' '
-                || separator == b'-'
-                || separator == b'.'
+            separator == chain_separator || separator == b'-' || separator == b'.'
         }
         None => separator == b'-' || separator == b'.',
     }
@@ -399,6 +439,8 @@ mod tests {
             ("4000 0000 0000 6", Some((0, 16))),
             ("4000 0000 0000 0000 006", Some((0, 23))),
             ("4532 0151 1283 0367", Some((0, 19))),
+            // A card-length compact run is its own whitespace-separated token.
+            ("4532015112830366 1234", Some((0, 16))),
         ] {
             let spans: Vec<(usize, usize)> = find_payment_card_candidates(input)
                 .map(|span| (span.start(), span.end()))
@@ -420,7 +462,6 @@ mod tests {
             "4532\t0151\t1283\t0366",
             "4532\n0151 1283 0366",
             "4532 0151 1283 0366 1234",
-            "4532015112830366 1234",
             "400 0000 0000 006",
             "4 000 0000 0000 006",
             "4000 0 0 0 0 00006",
@@ -469,6 +510,98 @@ mod tests {
             .map(|span| (span.start(), span.end()))
             .collect();
         assert_eq!(spans, vec![(6, 25)]);
+    }
+
+    #[test]
+    fn payment_card_treats_whitespace_separated_card_tokens_independently()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(PaymentCardDetector).build()?;
+        let cases: &[(&str, &[(usize, usize)])] = &[
+            (
+                "4532-0151-1283-0366 3782-822463-10005",
+                &[(0, 19), (20, 37)],
+            ),
+            ("4532015112830366 378282246310005", &[(0, 16), (17, 32)]),
+            ("2026 4532-0151-1283-0366", &[(5, 24)]),
+            ("1 4532015112830366", &[(2, 18)]),
+            ("612345678 4532-0151-1283-0366", &[(10, 29)]),
+            ("4532-0151-1283-0366 2026", &[(0, 19)]),
+            ("4532-0151-1283-0366 12", &[(0, 19)]),
+            // A card-length compact token is complete even before a short token.
+            ("4532015112830366 1234", &[(0, 16)]),
+        ];
+
+        for &(input, expected) in cases {
+            let candidate_spans: Vec<(usize, usize)> = find_payment_card_candidates(input)
+                .map(|span| (span.start(), span.end()))
+                .collect();
+            assert_eq!(candidate_spans, expected.to_vec(), "candidates: {input:?}");
+
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "scan incomplete: {input:?}");
+            assert_eq!(report.candidates_evaluated(), expected.len(), "{input:?}");
+            assert_eq!(report.findings().len(), expected.len(), "{input:?}");
+            for (finding, &(start, end)) in report.findings().iter().zip(expected) {
+                assert_eq!(finding.span().as_range(), start..end, "{input:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn payment_card_rejects_single_overlong_grouped_chain_without_substring()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(PaymentCardDetector).build()?;
+        for input in [
+            // Luhn-valid 20-digit chain: reject the whole chain rather than a substring.
+            "4000 0000 0000 0000 0002",
+            "4000-0000-0000-0000-0002",
+            "45320151128303661234",
+            "4532015112830366-12",
+        ] {
+            assert_eq!(
+                find_payment_card_candidates(input).count(),
+                0,
+                "candidate: {input:?}"
+            );
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "{input:?}");
+            assert_eq!(report.candidates_evaluated(), 0, "{input:?}");
+            assert!(report.findings().is_empty(), "{input:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn payment_card_rejects_candidates_after_iban_group_prefix()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(PaymentCardDetector).build()?;
+        for input in [
+            "GB81 WEST 4000 0000 0000 02",
+            "GB81-WEST-4000-0000-0000-02",
+            "RO92 AAAA 4532 0151 1283 0366",
+            "RO92-AAAA-4532-0151-1283-0366",
+            "gb81 west 4000 0000 0000 02",
+            "RO92 AAAA 4532015112830366",
+        ] {
+            assert_eq!(
+                find_payment_card_candidates(input).count(),
+                0,
+                "candidate: {input:?}"
+            );
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "{input:?}");
+            assert_eq!(report.candidates_evaluated(), 0, "{input:?}");
+            assert!(report.findings().is_empty(), "{input:?}");
+        }
+
+        let control = "INV12 4532-0151-1283-0366";
+        let report = scanner.scan(control)?;
+        assert!(report.is_complete());
+        assert_eq!(report.candidates_evaluated(), 1);
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(report.findings()[0].span().as_range(), 6..25);
+        Ok(())
     }
 
     #[test]

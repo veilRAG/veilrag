@@ -4,9 +4,11 @@ use std::error::Error;
 mod common;
 
 use common::load_corpus;
-use veilrag_core::detectors::common::{EmailDetector, IbanDetector, PaymentCardDetector};
+use veilrag_core::detectors::common::{
+    EmailDetector, IbanDetector, PaymentCardDetector, find_iban_candidates,
+};
 use veilrag_core::detectors::spain::{DniDetector, NieDetector, SpainPhoneDetector};
-use veilrag_core::{ScanStatus, Scanner};
+use veilrag_core::{ScanBudget, ScanStatus, Scanner};
 
 fn scanners() -> Result<(Scanner, Scanner), Box<dyn Error>> {
     let forward = Scanner::builder()
@@ -49,14 +51,10 @@ fn all_six_detectors_scan_through_public_scanner_in_canonical_order() -> Result<
             reverse.scan(input)?,
             "registration order: {detector}"
         );
-        assert!(
-            report.findings().iter().any(|finding| {
-                finding.detector_id().as_str() == detector
-                    && finding.span().start() == start
-                    && finding.span().end() == end
-            }),
-            "expected {detector} [{start}, {end})"
-        );
+        assert_eq!(report.findings().len(), 1, "{detector}");
+        let finding = &report.findings()[0];
+        assert_eq!(finding.detector_id().as_str(), detector);
+        assert_eq!((finding.span().start(), finding.span().end()), (start, end));
     }
     Ok(())
 }
@@ -67,11 +65,10 @@ fn six_detector_scan_keeps_utf8_offsets_and_omits_raw_values_from_debug()
     let (scanner, _) = scanners()?;
     let input = "Café alice@example.com. €";
     let report = scanner.scan(input)?;
-    let email = report
-        .findings()
-        .iter()
-        .find(|finding| finding.detector_id().as_str() == "email")
-        .ok_or("expected email finding")?;
+    assert_eq!(report.status(), ScanStatus::Complete);
+    assert_eq!(report.findings().len(), 1);
+    let email = &report.findings()[0];
+    assert_eq!(email.detector_id().as_str(), "email");
     assert_eq!((email.span().start(), email.span().end()), (6, 23));
     assert!(!format!("{report:?}").contains("alice@example.com"));
     Ok(())
@@ -87,7 +84,21 @@ fn common_detector_corpus_matches_independent_expected_spans() -> Result<(), Box
         let input = common::read_workspace_fixture(&fixture.path)?;
         assert!(!input.as_bytes().contains(&b'\r'));
         let report = forward.scan(&input)?;
-        assert_eq!(report, reverse.scan(&input)?, "{}", fixture.id);
+        let reverse_report = reverse.scan(&input)?;
+        assert_eq!(report.status(), ScanStatus::Complete, "{}", fixture.id);
+        assert_eq!(
+            reverse_report.status(),
+            ScanStatus::Complete,
+            "{}",
+            fixture.id
+        );
+        assert_eq!(report, reverse_report, "{}", fixture.id);
+        assert_eq!(
+            report.findings().len(),
+            fixture.findings.len(),
+            "{}",
+            fixture.id
+        );
         let observed: Vec<(String, usize, usize)> = report
             .findings()
             .iter()
@@ -105,6 +116,42 @@ fn common_detector_corpus_matches_independent_expected_spans() -> Result<(), Box
             .map(|finding| (finding.detector.clone(), finding.start, finding.end))
             .collect();
         assert_eq!(observed, expected, "{}", fixture.id);
+    }
+    Ok(())
+}
+
+#[test]
+fn iban_outer_suppresses_nested_suffix_without_double_counting_budget() -> Result<(), Box<dyn Error>>
+{
+    // Deterministic synthetic FR outer IBANs whose trailing BBAN suffix is a
+    // separately mod-97-valid NO or BE IBAN candidate.
+    let cases = [
+        ("FR8500000000 NO9386011117947", 13),
+        ("FR160000000 BE68539007547034", 12),
+    ];
+    let scanner = Scanner::builder().register(IbanDetector).build()?;
+    let tight_scanner = Scanner::builder()
+        .with_budget(ScanBudget::new(1, 10))
+        .register(IbanDetector)
+        .build()?;
+
+    for (input, inner_start) in cases {
+        let syntactic: Vec<(usize, usize)> = find_iban_candidates(input)
+            .map(|candidate| (candidate.span().start(), candidate.span().end()))
+            .collect();
+        assert_eq!(
+            syntactic,
+            vec![(0, input.len()), (inner_start, input.len())]
+        );
+
+        for candidate_scanner in [&scanner, &tight_scanner] {
+            let report = candidate_scanner.scan(input)?;
+            assert_eq!(report.status(), ScanStatus::Complete);
+            assert_eq!(report.candidates_evaluated(), 1);
+            assert_eq!(report.findings().len(), 1);
+            assert_eq!(report.findings()[0].detector_id(), IbanDetector::ID);
+            assert_eq!(report.findings()[0].span().as_range(), 0..input.len());
+        }
     }
     Ok(())
 }

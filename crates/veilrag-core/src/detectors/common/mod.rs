@@ -1,7 +1,7 @@
 //! Common European personal-data detectors.
 
 mod email;
-pub mod iban;
+mod iban;
 mod payment_card;
 
 pub use email::{EmailDetector, find_email_candidates};

@@ -200,7 +200,9 @@ pub fn normalize_iban(raw: &str) -> Option<String> {
 ///
 /// Candidates are discovered syntactically with the country's exact length,
 /// then budgeted and validated with [`iban_mod97_is_valid`] before their
-/// original spans are emitted.
+/// original spans are emitted. Candidates starting inside the span of an
+/// already emitted valid IBAN are suppressed before they are budgeted so a
+/// grouped outer IBAN cannot also report a nested suffix IBAN.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct IbanDetector;
 
@@ -222,10 +224,16 @@ impl Detector for IbanDetector {
     }
 
     fn scan(&self, input: &str, ctx: &mut ScanContext<'_>) -> Result<(), ScanStop> {
+        let mut emitted_end: Option<usize> = None;
         for candidate in find_iban_candidates(input) {
+            if emitted_end.is_some_and(|end| candidate.span().start() < end) {
+                continue;
+            }
             ctx.record_candidate()?;
             if iban_mod97_is_valid(candidate.normalized()) {
-                ctx.emit_span(candidate.span())?;
+                let span = candidate.span();
+                ctx.emit_span(span)?;
+                emitted_end = Some(span.end());
             }
         }
         Ok(())
@@ -1061,6 +1069,111 @@ mod tests {
         assert_eq!(result_report.candidates_evaluated(), 2);
         assert_eq!(result_report.findings().len(), 1);
         assert_eq!(result_report.findings()[0].span().as_range(), 0..29);
+        Ok(())
+    }
+
+    #[test]
+    fn iban_detector_suppresses_nested_suffix_after_emitted_outer_iban()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Synthetic FR outer IBANs whose trailing BBAN suffix is itself an independently
+        // mod-97-valid IBAN. Both inputs must still yield two syntactic candidates.
+        let cases = [
+            (
+                "FR8500000000 NO9386011117947",
+                13usize,
+                "FR8500000000NO9386011117947",
+                "NO9386011117947",
+            ),
+            (
+                "FR160000000 BE68539007547034",
+                12usize,
+                "FR160000000BE68539007547034",
+                "BE68539007547034",
+            ),
+        ];
+        assert!(iban_mod97_is_valid("NO9386011117947"));
+        assert!(iban_mod97_is_valid("BE68539007547034"));
+
+        let scanner = Scanner::builder().register(IbanDetector).build()?;
+        let tight_candidate_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(1, 10))
+            .register(IbanDetector)
+            .build()?;
+        let tight_result_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(10, 1))
+            .register(IbanDetector)
+            .build()?;
+
+        for (input, inner_start, outer_normalized, inner_normalized) in cases {
+            let syntactic: Vec<(usize, usize, String)> = find_iban_candidates(input)
+                .map(|candidate| {
+                    (
+                        candidate.span().start(),
+                        candidate.span().end(),
+                        candidate.normalized().to_owned(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                syntactic,
+                vec![
+                    (0, input.len(), outer_normalized.to_owned()),
+                    (inner_start, input.len(), inner_normalized.to_owned()),
+                ]
+            );
+
+            let report = scanner.scan(input)?;
+            assert_eq!(report.status(), ScanStatus::Complete);
+            assert_eq!(report.candidates_evaluated(), 1);
+            assert_eq!(report.findings().len(), 1);
+            assert_eq!(report.findings()[0].span().as_range(), 0..input.len());
+            assert_eq!(report.findings()[0].span().slice(input), Some(input));
+
+            let tight_candidate_report = tight_candidate_scanner.scan(input)?;
+            assert_eq!(tight_candidate_report.status(), ScanStatus::Complete);
+            assert_eq!(tight_candidate_report.candidates_evaluated(), 1);
+            assert_eq!(tight_candidate_report.findings().len(), 1);
+            assert_eq!(
+                tight_candidate_report.findings()[0].span().as_range(),
+                0..input.len()
+            );
+
+            let tight_result_report = tight_result_scanner.scan(input)?;
+            assert_eq!(tight_result_report.status(), ScanStatus::Complete);
+            assert_eq!(tight_result_report.candidates_evaluated(), 1);
+            assert_eq!(tight_result_report.findings().len(), 1);
+            assert_eq!(
+                tight_result_report.findings()[0].span().as_range(),
+                0..input.len()
+            );
+        }
+
+        // If the outer checksum fails, interior starts remain eligible for probing.
+        let invalid_outer = "FR8600000000 NO9386011117947";
+        let report = scanner.scan(invalid_outer)?;
+        assert_eq!(report.status(), ScanStatus::Complete);
+        assert_eq!(report.candidates_evaluated(), 2);
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(report.findings()[0].span().as_range(), 13..28);
+        assert_eq!(
+            report.findings()[0].span().slice(invalid_outer),
+            Some("NO9386011117947")
+        );
+
+        // Two independent outer IBANs each suppress their nested suffix without overlap.
+        let paired = format!("{} / {}", cases[0].0, cases[1].0);
+        let paired_report = scanner.scan(&paired)?;
+        assert_eq!(paired_report.status(), ScanStatus::Complete);
+        assert_eq!(paired_report.candidates_evaluated(), 2);
+        assert_eq!(paired_report.findings().len(), 2);
+        assert!(
+            paired_report
+                .findings()
+                .windows(2)
+                .all(|pair| pair[0].span().end() <= pair[1].span().start())
+        );
+        assert_eq!(paired_report.findings()[0].span().as_range(), 0..28);
+        assert_eq!(paired_report.findings()[1].span().as_range(), 31..59);
         Ok(())
     }
 
