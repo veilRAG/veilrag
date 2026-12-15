@@ -126,8 +126,8 @@ fn iban_outer_suppresses_nested_suffix_without_double_counting_budget() -> Resul
     // Deterministic synthetic FR outer IBANs whose trailing BBAN suffix is a
     // separately mod-97-valid NO or BE IBAN candidate.
     let cases = [
-        ("FR8500000000 NO9386011117947", 13),
-        ("FR160000000 BE68539007547034", 12),
+        "FR8500000000 NO9386011117947",
+        "FR160000000 BE68539007547034",
     ];
     let scanner = Scanner::builder().register(IbanDetector).build()?;
     let tight_scanner = Scanner::builder()
@@ -135,14 +135,11 @@ fn iban_outer_suppresses_nested_suffix_without_double_counting_budget() -> Resul
         .register(IbanDetector)
         .build()?;
 
-    for (input, inner_start) in cases {
+    for input in cases {
         let syntactic: Vec<(usize, usize)> = find_iban_candidates(input)
             .map(|candidate| (candidate.span().start(), candidate.span().end()))
             .collect();
-        assert_eq!(
-            syntactic,
-            vec![(0, input.len()), (inner_start, input.len())]
-        );
+        assert_eq!(syntactic, vec![(0, input.len())]);
 
         for candidate_scanner in [&scanner, &tight_scanner] {
             let report = candidate_scanner.scan(input)?;

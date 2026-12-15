@@ -198,11 +198,11 @@ pub fn normalize_iban(raw: &str) -> Option<String> {
 
 /// Detector for IBAN candidates validated with the ISO 7064 mod-97 check.
 ///
-/// Candidates are discovered syntactically with the country's exact length,
-/// then budgeted and validated with [`iban_mod97_is_valid`] before their
-/// original spans are emitted. Candidates starting inside the span of an
-/// already emitted valid IBAN are suppressed before they are budgeted so a
-/// grouped outer IBAN cannot also report a nested suffix IBAN.
+/// Candidate discovery yields non-overlapping syntactic IBANs: starts inside
+/// an earlier grouped candidate's span are suppressed before budgeting, even
+/// when that outer candidate later fails mod-97 validation. Remaining
+/// candidates are budgeted and validated with [`iban_mod97_is_valid`] before
+/// their original spans are emitted.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct IbanDetector;
 
@@ -224,16 +224,10 @@ impl Detector for IbanDetector {
     }
 
     fn scan(&self, input: &str, ctx: &mut ScanContext<'_>) -> Result<(), ScanStop> {
-        let mut emitted_end: Option<usize> = None;
         for candidate in find_iban_candidates(input) {
-            if emitted_end.is_some_and(|end| candidate.span().start() < end) {
-                continue;
-            }
             ctx.record_candidate()?;
             if iban_mod97_is_valid(candidate.normalized()) {
-                let span = candidate.span();
-                ctx.emit_span(span)?;
-                emitted_end = Some(span.end());
+                ctx.emit_span(candidate.span())?;
             }
         }
         Ok(())
@@ -301,26 +295,39 @@ pub fn iban_mod97_is_valid(iban: &str) -> bool {
 /// `[A-Za-z]{2}[0-9]{2}` prefix followed by a consistent optional single ASCII
 /// space or hyphen separator. The normalized i.e. compact uppercase form must
 /// have exactly the country's registered length. Check digits are not verified
-/// with mod-97 here.
+/// with mod-97 here. Candidates are non-overlapping: a run start inside an
+/// earlier syntactic candidate's span is skipped before checksum validation, so
+/// a nested suffix inside a grouped outer IBAN is not yielded even when the
+/// outer checksum is invalid.
 pub fn find_iban_candidates(input: &str) -> impl Iterator<Item = IbanCandidate> + '_ {
     IbanCandidates {
         input,
         run_starts: AlnumRunStarts::new(input),
+        blocked_until: 0,
     }
 }
 
 struct IbanCandidates<'a> {
     input: &'a str,
     run_starts: AlnumRunStarts<'a>,
+    blocked_until: usize,
 }
 
 impl Iterator for IbanCandidates<'_> {
     type Item = IbanCandidate;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.run_starts
-            .by_ref()
-            .find_map(|start| parse_iban_at(self.input, start))
+        loop {
+            let start = self.run_starts.next()?;
+            if start < self.blocked_until {
+                continue;
+            }
+            let Some(candidate) = parse_iban_at(self.input, start) else {
+                continue;
+            };
+            self.blocked_until = candidate.span().end();
+            return Some(candidate);
+        }
     }
 }
 
@@ -1073,26 +1080,29 @@ mod tests {
     }
 
     #[test]
-    fn iban_detector_suppresses_nested_suffix_after_emitted_outer_iban()
+    fn iban_candidates_and_detector_suppress_nested_suffixes_inside_grouped_outer()
     -> Result<(), Box<dyn std::error::Error>> {
-        // Synthetic FR outer IBANs whose trailing BBAN suffix is itself an independently
-        // mod-97-valid IBAN. Both inputs must still yield two syntactic candidates.
-        let cases = [
+        // Synthetic grouped outer IBANs whose trailing BBAN suffix is itself an
+        // independently mod-97-valid IBAN must yield only the outer candidate.
+        let valid_outer_cases = [
             (
                 "FR8500000000 NO9386011117947",
-                13usize,
                 "FR8500000000NO9386011117947",
-                "NO9386011117947",
             ),
             (
                 "FR160000000 BE68539007547034",
-                12usize,
                 "FR160000000BE68539007547034",
-                "BE68539007547034",
+            ),
+            (
+                "PL34 1090 1014 BE68539007547034",
+                "PL3410901014BE68539007547034",
             ),
         ];
         assert!(iban_mod97_is_valid("NO9386011117947"));
         assert!(iban_mod97_is_valid("BE68539007547034"));
+        for &(_, outer_normalized) in &valid_outer_cases {
+            assert!(iban_mod97_is_valid(outer_normalized));
+        }
 
         let scanner = Scanner::builder().register(IbanDetector).build()?;
         let tight_candidate_scanner = Scanner::builder()
@@ -1103,9 +1113,8 @@ mod tests {
             .with_budget(ScanBudget::new(10, 1))
             .register(IbanDetector)
             .build()?;
-
-        for (input, inner_start, outer_normalized, inner_normalized) in cases {
-            let syntactic: Vec<(usize, usize, String)> = find_iban_candidates(input)
+        let syntactic = |input: &str| -> Vec<(usize, usize, String)> {
+            find_iban_candidates(input)
                 .map(|candidate| {
                     (
                         candidate.span().start(),
@@ -1113,13 +1122,14 @@ mod tests {
                         candidate.normalized().to_owned(),
                     )
                 })
-                .collect();
+                .collect()
+        };
+
+        for &(input, outer_normalized) in &valid_outer_cases {
             assert_eq!(
-                syntactic,
-                vec![
-                    (0, input.len(), outer_normalized.to_owned()),
-                    (inner_start, input.len(), inner_normalized.to_owned()),
-                ]
+                syntactic(input),
+                vec![(0, input.len(), outer_normalized.to_owned())],
+                "syntactic candidates: {input:?}"
             );
 
             let report = scanner.scan(input)?;
@@ -1148,20 +1158,101 @@ mod tests {
             );
         }
 
-        // If the outer checksum fails, interior starts remain eligible for probing.
-        let invalid_outer = "FR8600000000 NO9386011117947";
-        let report = scanner.scan(invalid_outer)?;
+        // A corrupted outer checksum still owns its grouped span: inner NO/BE
+        // candidates are suppressed before checksum validation and budgeting.
+        let corrupted_outer_cases = [
+            (
+                "FR8600000000 NO9386011117947",
+                "FR8600000000NO9386011117947",
+            ),
+            (
+                "FR170000000 BE68539007547034",
+                "FR170000000BE68539007547034",
+            ),
+            (
+                "PL35 1090 1014 BE68539007547034",
+                "PL3510901014BE68539007547034",
+            ),
+            (
+                "PL63 1090 1014 A NO9386011117947",
+                "PL6310901014ANO9386011117947",
+            ),
+        ];
+        for &(input, outer_normalized) in &corrupted_outer_cases {
+            assert!(!iban_mod97_is_valid(outer_normalized));
+            assert_eq!(
+                syntactic(input),
+                vec![(0, input.len(), outer_normalized.to_owned())],
+                "syntactic candidates: {input:?}"
+            );
+
+            let report = scanner.scan(input)?;
+            assert_eq!(report.status(), ScanStatus::Complete, "{input:?}");
+            assert_eq!(report.candidates_evaluated(), 1, "{input:?}");
+            assert!(report.findings().is_empty(), "{input:?}");
+
+            let tight_candidate_report = tight_candidate_scanner.scan(input)?;
+            assert_eq!(
+                tight_candidate_report.status(),
+                ScanStatus::Complete,
+                "{input:?}"
+            );
+            assert_eq!(tight_candidate_report.candidates_evaluated(), 1);
+            assert!(tight_candidate_report.findings().is_empty(), "{input:?}");
+
+            let tight_result_report = tight_result_scanner.scan(input)?;
+            assert_eq!(
+                tight_result_report.status(),
+                ScanStatus::Complete,
+                "{input:?}"
+            );
+            assert_eq!(tight_result_report.candidates_evaluated(), 1);
+            assert!(tight_result_report.findings().is_empty(), "{input:?}");
+        }
+
+        // A malformed outer token is not a candidate, so a compact valid inner
+        // IBAN stays eligible, as does a compact valid token after a corrupted
+        // outer candidate's span.
+        let malformed_outer = "FR86 0000 NO9386011117947";
+        assert_eq!(
+            syntactic(malformed_outer),
+            vec![(10, 25, "NO9386011117947".to_owned())]
+        );
+        let report = scanner.scan(malformed_outer)?;
+        assert_eq!(report.status(), ScanStatus::Complete);
+        assert_eq!(report.candidates_evaluated(), 1);
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(report.findings()[0].span().as_range(), 10..25);
+
+        let corrupted_outer = corrupted_outer_cases[0].0;
+        let with_following_compact = format!("{corrupted_outer} NO9386011117947");
+        let following_start = corrupted_outer.len() + 1;
+        assert_eq!(
+            syntactic(&with_following_compact),
+            vec![
+                (
+                    0,
+                    corrupted_outer.len(),
+                    corrupted_outer_cases[0].1.to_owned(),
+                ),
+                (
+                    following_start,
+                    with_following_compact.len(),
+                    "NO9386011117947".to_owned(),
+                ),
+            ]
+        );
+        let report = scanner.scan(&with_following_compact)?;
         assert_eq!(report.status(), ScanStatus::Complete);
         assert_eq!(report.candidates_evaluated(), 2);
         assert_eq!(report.findings().len(), 1);
-        assert_eq!(report.findings()[0].span().as_range(), 13..28);
         assert_eq!(
-            report.findings()[0].span().slice(invalid_outer),
-            Some("NO9386011117947")
+            report.findings()[0].span().as_range(),
+            following_start..with_following_compact.len()
         );
 
         // Two independent outer IBANs each suppress their nested suffix without overlap.
-        let paired = format!("{} / {}", cases[0].0, cases[1].0);
+        let paired = format!("{} / {}", valid_outer_cases[0].0, valid_outer_cases[1].0);
         let paired_report = scanner.scan(&paired)?;
         assert_eq!(paired_report.status(), ScanStatus::Complete);
         assert_eq!(paired_report.candidates_evaluated(), 2);

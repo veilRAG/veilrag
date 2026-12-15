@@ -1,5 +1,6 @@
 //! Payment card detection and Luhn validation.
 
+use super::iban::{IBAN_MAX_LEN, find_iban_candidates, iban_mod97_is_valid};
 use crate::detector::{Detector, ScanContext, ScanStop};
 use crate::detectors::boundary::{has_valid_left_boundary, has_valid_right_boundary};
 use crate::finding::{DetectorId, Severity};
@@ -14,6 +15,15 @@ pub const PAYMENT_CARD_MAX_LEN: usize = 19;
 const MIN_GROUPED_GROUPS: usize = 2;
 const MAX_GROUPED_GROUPS: usize = 5;
 const MIN_FIRST_GROUP_LEN: usize = 4;
+const MAX_LEFT_CHAIN_SCAN: usize = 32;
+
+/// Maximum original byte span of a valid IBAN: four contiguous prefix bytes
+/// plus at most one ASCII separator before each remaining normalized character.
+const MAX_RAW_IBAN_LEN: usize = IBAN_MAX_LEN + (IBAN_MAX_LEN - 4);
+
+/// Trailing bytes needed to reproduce IBAN right-boundary and overlong-tail
+/// checks at the end of a bounded overlap window.
+const IBAN_WINDOW_TRAILING_CONTEXT: usize = 12;
 
 /// Detector for payment card candidates validated with the Luhn mod-10 check.
 ///
@@ -21,9 +31,8 @@ const MIN_FIRST_GROUP_LEN: usize = 4;
 /// or hyphens. A card-length first digit run is treated as a standalone compact
 /// whitespace-separated token, while a short first run may form a same-format
 /// grouped chain that is rejected as a whole when overlong. Digit counts outside
-/// 13..=19, candidates starting with `0`, and card-like groups embedded after an
-/// IBAN `CCdd<sep>AAAA<sep>` prefix (ASCII alphanumeric bank-code group) are
-/// rejected before Luhn validation.
+/// 13..=19, candidates starting with `0`, and candidates overlapping a complete
+/// country-length mod-97-valid IBAN are rejected before Luhn validation.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PaymentCardDetector;
 
@@ -80,8 +89,8 @@ pub fn luhn_is_valid(digits: &str) -> bool {
 /// Candidates are non-overlapping half-open UTF-8 byte spans with 13..=19 ASCII
 /// digits, a non-zero first digit, and either compact or consistently grouped
 /// digits using single ASCII spaces or hyphens. Card-length first runs are
-/// independent whitespace-separated tokens; boundary and IBAN-prefix guards
-/// reject embedded, overlong and longer-number substrings.
+/// independent whitespace-separated tokens; boundary and full-IBAN overlap
+/// guards reject embedded, overlong and longer-number substrings.
 pub fn find_payment_card_candidates(input: &str) -> impl Iterator<Item = Span> + '_ {
     PaymentCardCandidates::new(input)
 }
@@ -156,13 +165,23 @@ fn candidate_at(input: &str, start: usize, run_end: usize) -> Option<Span> {
     if separator != b' ' && separator != b'-' {
         return None;
     }
+    let next_digit_start = run_end.checked_add(1)?;
     if !bytes
-        .get(run_end + 1)
+        .get(next_digit_start)
         .is_some_and(|byte| byte.is_ascii_digit())
     {
         return None;
     }
-    if let Some(guard) = left_separator_guard(bytes, start)
+    // A short token followed by whitespace and a compact card-length run is
+    // treated as separate whitespace tokens, so retry from the card-length run
+    // instead of consuming the prefix into one grouped candidate.
+    if separator == b' '
+        && first_len < PAYMENT_CARD_MIN_LEN
+        && digit_run_end(bytes, next_digit_start) - next_digit_start >= PAYMENT_CARD_MIN_LEN
+    {
+        return None;
+    }
+    if let Some(guard) = left_separator_guard(input, start)
         && separator_continues_chain(guard, Some(separator))
     {
         return None;
@@ -210,13 +229,7 @@ fn validate_candidate(
     if bytes.get(start) == Some(&b'0') {
         return None;
     }
-    let card_digits = input
-        .as_bytes()
-        .get(start..end)?
-        .iter()
-        .filter(|byte| byte.is_ascii_digit())
-        .count();
-    if preceded_by_iban_group_prefix(input, start, card_digits) {
+    if overlaps_valid_iban(input, start, end) {
         return None;
     }
 
@@ -224,7 +237,7 @@ fn validate_candidate(
         return None;
     }
 
-    if let Some(guard) = left_separator_guard(bytes, start)
+    if let Some(guard) = left_separator_guard(input, start)
         && separator_continues_chain(guard, separator)
     {
         return None;
@@ -238,56 +251,97 @@ fn validate_candidate(
     Span::new(input, start, end).ok()
 }
 
-fn preceded_by_iban_group_prefix(input: &str, start: usize, card_digits: usize) -> bool {
-    let bytes = input.as_bytes();
-    let Some(prefix_start) = start.checked_sub(10) else {
+fn overlaps_valid_iban(input: &str, card_start: usize, card_end: usize) -> bool {
+    let Some(window_start) = iban_window_start(input, card_start) else {
         return false;
     };
-    let Some(prefix) = bytes.get(prefix_start..start) else {
+    let window_end_limit = card_start
+        .saturating_add(MAX_RAW_IBAN_LEN)
+        .saturating_add(IBAN_WINDOW_TRAILING_CONTEXT)
+        .min(input.len());
+    let window_end = ceil_char_boundary(input, window_end_limit);
+    let Some(window) = input.get(window_start..window_end) else {
         return false;
     };
-    let Ok(prefix) = <[u8; 10]>::try_from(prefix) else {
-        return false;
-    };
-    let [
-        country_high,
-        country_low,
-        check_high,
-        check_low,
-        first_separator,
-        bank0,
-        bank1,
-        bank2,
-        bank3,
-        second_separator,
-    ] = prefix;
 
-    let separator_ok =
-        matches!(first_separator, b' ' | b'-') && second_separator == first_separator;
-    let country_bytes = [country_high, country_low];
-    let country_ok = country_high.is_ascii_alphabetic() && country_low.is_ascii_alphabetic();
-    let check_digits_ok = check_high.is_ascii_digit() && check_low.is_ascii_digit();
-    let bank_code_ok = [bank0, bank1, bank2, bank3]
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric());
-    let country_length_ok = std::str::from_utf8(&country_bytes)
-        .ok()
-        .and_then(super::iban::iban_country_length)
-        .is_some_and(|length| length == 8 + card_digits);
-    separator_ok
-        && country_ok
-        && check_digits_ok
-        && bank_code_ok
-        && country_length_ok
-        && has_valid_left_boundary(input, prefix_start)
+    for candidate in find_iban_candidates(window) {
+        let span = candidate.span();
+        let (Some(abs_start), Some(abs_end)) = (
+            window_start.checked_add(span.start()),
+            window_start.checked_add(span.end()),
+        ) else {
+            continue;
+        };
+        if abs_end <= card_start || abs_start >= card_end {
+            continue;
+        }
+        if !has_valid_left_boundary(input, abs_start) || !has_valid_right_boundary(input, abs_end) {
+            continue;
+        }
+        if iban_mod97_is_valid(candidate.normalized()) {
+            return true;
+        }
+    }
+    false
 }
 
-fn left_separator_guard(bytes: &[u8], start: usize) -> Option<u8> {
-    let before_separator = bytes.get(start.checked_sub(2)?)?;
-    if !before_separator.is_ascii_digit() {
+fn iban_window_start(input: &str, card_start: usize) -> Option<usize> {
+    let lower = floor_char_boundary(input, card_start.saturating_sub(MAX_RAW_IBAN_LEN));
+    let upper = card_start.saturating_add(1).min(input.len());
+    let mut index = lower;
+    while index < upper {
+        let ch = input.get(index..)?.chars().next()?;
+        if !ch.is_alphanumeric() || has_valid_left_boundary(input, index) {
+            return Some(index);
+        }
+        index = index.checked_add(ch.len_utf8())?;
+    }
+    None
+}
+
+fn floor_char_boundary(input: &str, mut index: usize) -> usize {
+    index = index.min(input.len());
+    while index > 0 && !input.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(input: &str, mut index: usize) -> usize {
+    index = index.min(input.len());
+    while index < input.len() && !input.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+fn left_separator_guard(input: &str, start: usize) -> Option<u8> {
+    let bytes = input.as_bytes();
+    let separator_index = start.checked_sub(1)?;
+    let separator = *bytes.get(separator_index)?;
+    let mut cursor = separator_index.checked_sub(1)?;
+    if !bytes.get(cursor).is_some_and(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    bytes.get(start - 1).copied()
+
+    let mut scanned = 0usize;
+    while scanned < MAX_LEFT_CHAIN_SCAN {
+        let byte = *bytes.get(cursor)?;
+        if !byte.is_ascii_digit() {
+            let ch = input.get(..cursor.checked_add(1)?)?.chars().next_back()?;
+            return if ch.is_alphanumeric() {
+                None
+            } else {
+                Some(separator)
+            };
+        }
+        if cursor == 0 {
+            return Some(separator);
+        }
+        cursor -= 1;
+        scanned += 1;
+    }
+    Some(separator)
 }
 
 fn right_separator_guard(bytes: &[u8], end: usize) -> Option<u8> {
@@ -541,6 +595,14 @@ mod tests {
             ("4532-0151-1283-0366 12", &[(0, 19)]),
             // A card-length compact token is complete even before a short token.
             ("4532015112830366 1234", &[(0, 16)]),
+            // A short whitespace-separated prefix does not hide a compact card token
+            // even when their combined digit count is within 19.
+            ("2026 378282246310005", &[(5, 20)]),
+            ("1234 378282246310005", &[(5, 20)]),
+            ("12345 40000000000002", &[(6, 20)]),
+            ("123456 4000000000006", &[(7, 20)]),
+            ("2026 4532015112830366", &[(5, 21)]),
+            ("2026 378282246310005 1234", &[(5, 20)]),
         ];
 
         for &(input, expected) in cases {
@@ -585,16 +647,28 @@ mod tests {
     }
 
     #[test]
-    fn payment_card_rejects_candidates_after_iban_group_prefix()
+    fn payment_card_rejects_candidates_overlapping_full_valid_ibans()
     -> Result<(), Box<dyn std::error::Error>> {
         let scanner = Scanner::builder().register(PaymentCardDetector).build()?;
         for input in [
             "GB81 WEST 4000 0000 0000 02",
             "GB81-WEST-4000-0000-0000-02",
+            "GB81WEST 4000 0000 0000 02",
+            "GB81WEST-4000-0000-0000-02",
             "RO92 AAAA 4532 0151 1283 0366",
             "RO92-AAAA-4532-0151-1283-0366",
+            "RO92AAAA 4532 0151 1283 0366",
+            "RO92AA AA 4532 0151 1283 0366",
             "gb81 west 4000 0000 0000 02",
             "RO92 AAAA 4532015112830366",
+            "FR30 1234 567A 3782 8224 6310 005",
+            "IT78 X054 281A 3782 8224 6310 005",
+            "CY34 0020 012A 4532 0151 1283 0366",
+            "MT73 MALT 0110 0AAA 3782 8224 6310 005",
+            "LC31 HEMM 0001 AAAA 4532 0151 1283 0366",
+            "SC46 MCBL 0103 AAAA 3782 8224 6310 005",
+            "GB92 NW BK 4000 0000 0000 02",
+            "RO92 AA AA 4532 0151 1283 0366",
         ] {
             assert_eq!(
                 find_payment_card_candidates(input).count(),
@@ -612,15 +686,54 @@ mod tests {
         assert!(report.is_complete());
         assert_eq!(report.candidates_evaluated(), 1);
         assert_eq!(report.findings().len(), 1);
-
-        let non_iban = scanner.scan("ID01 VISA 4532 0151 1283 0366")?;
-        assert!(non_iban.is_complete());
-        assert_eq!(non_iban.findings().len(), 1);
-        assert_eq!(
-            non_iban.findings()[0].detector_id().as_str(),
-            "payment_card"
-        );
         assert_eq!(report.findings()[0].span().as_range(), 6..25);
+
+        for input in [
+            "ES01 VISA 4532 0151 1283 0366",
+            "AB12 CD34 4532 0151 1283 0366",
+            "DE89 VISA 4532 0151 1283 0366",
+            "ID01 VISA 4532 0151 1283 0366",
+        ] {
+            let spans: Vec<(usize, usize)> = find_payment_card_candidates(input)
+                .map(|span| (span.start(), span.end()))
+                .collect();
+            assert_eq!(spans, vec![(10, 29)], "candidates: {input:?}");
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "{input:?}");
+            assert_eq!(report.candidates_evaluated(), 1, "{input:?}");
+            assert_eq!(report.findings().len(), 1, "{input:?}");
+            assert_eq!(report.findings()[0].span().as_range(), 10..29);
+            assert_eq!(
+                report.findings()[0].detector_id().as_str(),
+                "payment_card",
+                "{input:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn payment_card_iban_overlap_guard_handles_utf8_boundaries_and_long_prefixes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(PaymentCardDetector).build()?;
+        let prefix = "😀".repeat(80);
+
+        let valid_iban = format!("{prefix} GB81WEST 4000 0000 0000 02");
+        let report = scanner.scan(&valid_iban)?;
+        assert!(report.is_complete());
+        assert_eq!(report.candidates_evaluated(), 0);
+        assert!(report.findings().is_empty());
+
+        let separate_card = format!("{prefix} 4532015112830366");
+        let card_start = prefix.len() + 1;
+        let report = scanner.scan(&separate_card)?;
+        assert!(report.is_complete());
+        assert_eq!(report.candidates_evaluated(), 1);
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(
+            report.findings()[0].span().as_range(),
+            card_start..separate_card.len()
+        );
         Ok(())
     }
 
