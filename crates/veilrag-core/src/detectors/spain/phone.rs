@@ -483,6 +483,14 @@ fn prefix_lookback_start(input: &str, start: usize) -> usize {
     while min < start && !input.is_char_boundary(min) {
         min += 1;
     }
+    if let Some((offset, separator)) = input.get(min..start).and_then(|window| {
+        window
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| is_vertical_separator(*ch))
+    }) {
+        min += offset + separator.len_utf8();
+    }
     min
 }
 
@@ -682,7 +690,14 @@ fn has_country_prefix_ending_at(input: &str, min: usize, end: usize) -> bool {
 }
 
 fn is_prefix_gap_char(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '/' | '-' | '.')
+    (ch.is_whitespace() && !is_vertical_separator(ch)) || matches!(ch, '/' | '-' | '.')
+}
+
+fn is_vertical_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 fn prev_prefix_char(input: &str, min: usize, cursor: usize) -> Option<(usize, char)> {
@@ -1412,5 +1427,35 @@ mod tests {
         ] {
             assert_eq!(find_spain_phone_candidates(input).count(), 0, "{input}");
         }
+    }
+
+    #[test]
+    fn prefix_lookback_does_not_cross_vertical_whitespace() {
+        for line_break in [
+            "\n", "\r", "\r\n", "\u{000B}", "\u{000C}", "\u{0085}", "\u{2028}", "\u{2029}",
+        ] {
+            for (prefix, token, phone) in [
+                ("C++", "+34 612 345 678", "+34 612 345 678"),
+                ("Score: 10+", "612345678", "612345678"),
+                ("Code: 001", "612345678", "612345678"),
+                ("Item [0]", "612345678", "612345678"),
+            ] {
+                let input = format!("{prefix}{line_break}{token}");
+                let start = prefix.len() + line_break.len();
+                let end = start + phone.len();
+                let spans: Vec<(usize, usize)> = find_spain_phone_candidates(&input)
+                    .map(|span| (span.start(), span.end()))
+                    .collect();
+                assert_eq!(spans, vec![(start, end)], "{input:?}");
+            }
+        }
+
+        assert_eq!(
+            find_spain_phone_candidates("+44\u{00A0}612345678").count(),
+            0
+        );
+        assert_eq!(find_spain_phone_candidates("+44\t612345678").count(), 0);
+        let trunk = "+44 (\n0) 612345678";
+        assert_eq!(find_spain_phone_candidates(trunk).count(), 1);
     }
 }

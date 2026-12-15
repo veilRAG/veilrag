@@ -172,15 +172,6 @@ fn candidate_at(input: &str, start: usize, run_end: usize) -> Option<Span> {
     {
         return None;
     }
-    // A short token followed by whitespace and a compact card-length run is
-    // treated as separate whitespace tokens, so retry from the card-length run
-    // instead of consuming the prefix into one grouped candidate.
-    if separator == b' '
-        && first_len < PAYMENT_CARD_MIN_LEN
-        && digit_run_end(bytes, next_digit_start) - next_digit_start >= PAYMENT_CARD_MIN_LEN
-    {
-        return None;
-    }
     if let Some(guard) = left_separator_guard(input, start)
         && separator_continues_chain(guard, Some(separator))
     {
@@ -198,6 +189,11 @@ fn candidate_at(input: &str, start: usize, run_end: usize) -> Option<Span> {
         cursor += 1;
         let group_end = digit_run_end(bytes, cursor);
         let group_len = group_end - cursor;
+        // A compact card-length group after whitespace is an independent token,
+        // even when earlier short groups could otherwise be merged with it.
+        if separator == b' ' && group_len >= PAYMENT_CARD_MIN_LEN {
+            return None;
+        }
         digits = digits.saturating_add(group_len);
         groups += 1;
         if digits > PAYMENT_CARD_MAX_LEN || groups > MAX_GROUPED_GROUPS {
@@ -601,6 +597,10 @@ mod tests {
             ("1234 378282246310005", &[(5, 20)]),
             ("12345 40000000000002", &[(6, 20)]),
             ("123456 4000000000006", &[(7, 20)]),
+            ("2026 1 4000000000006", &[(7, 20)]),
+            ("2026 3 4000000000006", &[(7, 20)]),
+            ("2026 1 2 4000000000006", &[(9, 22)]),
+            ("2026 1 4000000000000000006", &[(7, 26)]),
             ("2026 4532015112830366", &[(5, 21)]),
             ("2026 378282246310005 1234", &[(5, 20)]),
         ];
@@ -619,6 +619,13 @@ mod tests {
                 assert_eq!(finding.span().as_range(), start..end, "{input:?}");
             }
         }
+
+        let invalid_luhn = "2026 1 4000000000007";
+        let invalid_candidates: Vec<(usize, usize)> = find_payment_card_candidates(invalid_luhn)
+            .map(|span| (span.start(), span.end()))
+            .collect();
+        assert_eq!(invalid_candidates, vec![(7, 20)]);
+        assert!(scanner.scan(invalid_luhn)?.findings().is_empty());
         Ok(())
     }
 
