@@ -1,14 +1,18 @@
-//! IBAN syntactic normalization, original-span preservation and country lengths.
+//! IBAN syntactic normalization, country lengths and ISO 7064 mod-97 validation.
 //!
-//! This module intentionally performs only syntactic validation (country code,
-//! check-digit shape, ASCII alphanumeric BBAN and exact country length). The
-//! ISO 7064 mod-97 check digits are validated separately in T04.3.
+//! Candidate discovery and [`normalize_iban`] perform syntactic validation
+//! only (country code, check-digit shape, ASCII alphanumeric BBAN and exact
+//! country length), preserving the original span across separators. Checksum
+//! validation and reporting are provided by [`iban_mod97_is_valid`] and
+//! [`IbanDetector`].
 
 use std::fmt;
 
+use crate::detector::{Detector, ScanContext, ScanStop};
 use crate::detectors::boundary::{
     AlnumRunStarts, has_valid_left_boundary, has_valid_right_boundary,
 };
+use crate::finding::{DetectorId, Severity};
 use crate::span::Span;
 
 /// Minimum IBAN length in the ISO 13616 / SWIFT registry.
@@ -192,6 +196,97 @@ pub fn normalize_iban(raw: &str) -> Option<String> {
     Some(candidate.normalized().to_owned())
 }
 
+/// Detector for IBAN candidates validated with the ISO 7064 mod-97 check.
+///
+/// Candidates are discovered syntactically with the country's exact length,
+/// then budgeted and validated with [`iban_mod97_is_valid`] before their
+/// original spans are emitted.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct IbanDetector;
+
+impl IbanDetector {
+    /// Canonical identifier for the IBAN detector.
+    pub const ID: DetectorId = crate::detector_id!("iban");
+
+    /// Default severity assigned to IBAN findings.
+    pub const SEVERITY: Severity = Severity::Critical;
+}
+
+impl Detector for IbanDetector {
+    fn id(&self) -> DetectorId {
+        Self::ID
+    }
+
+    fn severity(&self) -> Severity {
+        Self::SEVERITY
+    }
+
+    fn scan(&self, input: &str, ctx: &mut ScanContext<'_>) -> Result<(), ScanStop> {
+        for candidate in find_iban_candidates(input) {
+            ctx.record_candidate()?;
+            if iban_mod97_is_valid(candidate.normalized()) {
+                ctx.emit_span(candidate.span())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates a compact IBAN with ISO 7064 mod-97 and country exact length.
+///
+/// Letters in the country code are matched case-insensitively; ASCII letters
+/// in the BBAN are also accepted in either case. Input must be compact ASCII
+/// alphanumeric with a registered two-letter country code and that country's
+/// exact registered length. Check digits `00`, `01` and `99` are rejected even
+/// if the mod-97 remainder would otherwise equal one. The remainder is computed
+/// digit by digit without integer overflow.
+pub fn iban_mod97_is_valid(iban: &str) -> bool {
+    let bytes = iban.as_bytes();
+    if !(IBAN_MIN_LEN..=IBAN_MAX_LEN).contains(&bytes.len()) {
+        return false;
+    }
+    let [first, second, check_high, check_low] = match bytes {
+        [first, second, check_high, check_low, ..] => [*first, *second, *check_high, *check_low],
+        _ => return false,
+    };
+    if !first.is_ascii_alphabetic()
+        || !second.is_ascii_alphabetic()
+        || !check_high.is_ascii_digit()
+        || !check_low.is_ascii_digit()
+    {
+        return false;
+    }
+
+    let country = [first.to_ascii_uppercase(), second.to_ascii_uppercase()];
+    let Some(expected_len) = lookup_uppercase_country(country) else {
+        return false;
+    };
+    if bytes.len() != expected_len {
+        return false;
+    }
+
+    let check_digits = u32::from(check_high - b'0') * 10 + u32::from(check_low - b'0');
+    if !(2..=98).contains(&check_digits) {
+        return false;
+    }
+
+    let Some((prefix, bban)) = bytes.split_at_checked(4) else {
+        return false;
+    };
+    let mut remainder = 0u32;
+    for &byte in bban.iter().chain(prefix) {
+        if byte.is_ascii_digit() {
+            remainder = (remainder * 10 + u32::from(byte - b'0')) % 97;
+        } else if byte.is_ascii_alphabetic() {
+            let value = u32::from(byte.to_ascii_uppercase() - b'A' + 10);
+            remainder = (remainder * 100 + value) % 97;
+        } else {
+            return false;
+        }
+    }
+    remainder == 1
+}
+
 /// Lazily locates boundary-valid syntactic IBAN candidates in `input`.
 ///
 /// Each candidate begins at an alphanumeric run with a contiguous
@@ -331,9 +426,12 @@ fn rejects_overlong_tail(input: &str, end: usize, separator: Option<u8>) -> bool
 #[cfg(test)]
 mod tests {
     use super::{
-        IBAN_COUNTRY_LENGTHS, IBAN_MAX_LEN, IBAN_MIN_LEN, IbanCandidate, find_iban_candidates,
-        iban_country_length, normalize_iban,
+        IBAN_COUNTRY_LENGTHS, IBAN_MAX_LEN, IBAN_MIN_LEN, IbanCandidate, IbanDetector,
+        find_iban_candidates, iban_country_length, iban_mod97_is_valid, normalize_iban,
     };
+    use crate::detector::{Detector, IncompleteReason};
+    use crate::finding::Severity;
+    use crate::scanner::{ScanBudget, ScanStatus, Scanner};
 
     const ES_NORMALIZED: &str = "ES9121000418450200051332";
 
@@ -701,5 +799,294 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn iban_mod97_is_valid_accepts_registry_examples_and_rejects_mutations() {
+        for valid in [
+            "ES9121000418450200051332",
+            "DE89370400440532013000",
+            "GB82WEST12345698765432",
+            "FR7630006000011234567890189",
+            "NO9386011117947",
+            "NL91ABNA0417164300",
+            "CH9300762011623852957",
+            "AT611904300234573201",
+            "IT60X0542811101000000123456",
+            "es9121000418450200051332",
+        ] {
+            assert!(iban_mod97_is_valid(valid), "expected valid IBAN: {valid}");
+        }
+
+        for invalid in [
+            "ES9221000418450200051332",
+            "ES8121000418450200051332",
+            "ES9121000418450200051331",
+            "ES9121000418450200051333",
+            "ES9121000418450200051330",
+            "DE89370400440532013001",
+            "GB82WEST12345698765433",
+            "FR7630006000011234567890188",
+            "NO9386011117948",
+            "IT60X0542811101000000123457",
+        ] {
+            assert!(
+                !iban_mod97_is_valid(invalid),
+                "expected mutated IBAN rejection: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn iban_mod97_is_valid_rejects_check_digits_00_01_99_and_malformed_inputs() {
+        // These synthetic BBANs give remainder one with bad check digits, so
+        // rejection must come from the explicit 02..=98 check-digit rule.
+        for disallowed in [
+            "ES0000000000000000000021",
+            "ES0100000000000000000003",
+            "ES9900000000000000000082",
+        ] {
+            assert!(
+                !iban_mod97_is_valid(disallowed),
+                "disallowed check digits accepted: {disallowed}"
+            );
+        }
+
+        let overlong = format!("DE89{}", "0".repeat(10_000));
+        for invalid in [
+            "",
+            "ES",
+            "ES91",
+            "ES912100041845020005133",
+            "ES91210004184502000513320",
+            "ZZ9121000418450200051332",
+            "US9121000418450200051332",
+            "ES91 2100 0418 4502 0005 1332",
+            "ES91-2100-0418-4502-0005-1332",
+            "ES91\t2100 0418 4502 0005 1332",
+            "ES91_2100_0418_4502_0005_1332",
+            "ES9A21000418450200051332",
+            "ESA12100041845020005133",
+            "ES912100041845020005133é",
+            "ES91٢١٠٠٠٤١٨٤٥٠٢٠٠٠٥١٣٣٢",
+            "ES9121000418450200051332X",
+            overlong.as_str(),
+        ] {
+            assert!(
+                !iban_mod97_is_valid(invalid),
+                "expected malformed IBAN rejection: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn iban_mod97_is_valid_covers_every_registry_country_length_exactly() {
+        fn synthetic_iban(country: &str, length: usize) -> String {
+            let bban = "0".repeat(length - 4);
+            let rearranged = format!("{bban}{country}00");
+            let mut remainder = 0u32;
+            for byte in rearranged.bytes() {
+                if byte.is_ascii_digit() {
+                    remainder = (remainder * 10 + u32::from(byte - b'0')) % 97;
+                } else {
+                    let value = u32::from(byte - b'A' + 10);
+                    remainder = (remainder * 100 + value) % 97;
+                }
+            }
+            let check_digits = 98 - remainder;
+            format!("{country}{check_digits:02}{bban}")
+        }
+
+        for &(country, length) in IBAN_COUNTRY_LENGTHS {
+            let valid = synthetic_iban(country, length);
+            assert_eq!(valid.len(), length);
+            assert!(
+                iban_mod97_is_valid(&valid),
+                "synthetic valid IBAN rejected for {country}"
+            );
+
+            let too_short = valid.get(..length - 1).unwrap_or("");
+            assert!(!iban_mod97_is_valid(too_short));
+
+            let too_long = format!("{valid}0");
+            assert!(!iban_mod97_is_valid(&too_long));
+
+            let mut mutated = valid.into_bytes();
+            let last = mutated.last().copied().unwrap_or(b'0');
+            if let Some(byte) = mutated.last_mut() {
+                *byte = if last == b'0' { b'1' } else { b'0' };
+            }
+            let mutated = String::from_utf8(mutated).unwrap_or_default();
+            assert!(!iban_mod97_is_valid(&mutated));
+        }
+    }
+
+    #[test]
+    fn iban_detector_reports_valid_candidates_with_original_spans()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let detector = IbanDetector;
+        assert_eq!(detector.id(), IbanDetector::ID);
+        assert_eq!(detector.id().as_str(), "iban");
+        assert_eq!(detector.severity(), Severity::Critical);
+
+        let scanner = Scanner::builder().register(IbanDetector).build()?;
+        let grouped = "ES91 2100 0418 4502 0005 1332";
+        for valid in [
+            grouped,
+            "ES9121000418450200051332",
+            "es91-2100-0418-4502-0005-1332",
+            "ES91 2100 0418 45 0200051332",
+            "DE89 3704 0044 0532 0130 00",
+            "GB82 WEST 1234 5698 7654 32",
+            "FR76 3000 6000 0112 3456 7890 189",
+            "NO93 8601 1117 947",
+        ] {
+            let report = scanner.scan(valid)?;
+            assert!(report.is_complete(), "scan incomplete for {valid}");
+            assert_eq!(report.candidates_evaluated(), 1, "for {valid}");
+            assert_eq!(report.findings().len(), 1, "for {valid}");
+            assert_eq!(
+                report.findings()[0].span().as_range(),
+                0..valid.len(),
+                "for {valid}"
+            );
+            assert_eq!(report.findings()[0].detector_id(), IbanDetector::ID);
+            assert_eq!(report.findings()[0].severity(), Severity::Critical);
+        }
+
+        let input = "Café ES91 2100 0418 4502 0005 1332.";
+        let report = scanner.scan(input)?;
+        assert!(report.is_complete());
+        assert_eq!(report.candidates_evaluated(), 1);
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(report.findings()[0].span().as_range(), 6..35);
+        assert_eq!(
+            report.findings()[0].span().slice(input),
+            Some("ES91 2100 0418 4502 0005 1332")
+        );
+
+        let multi = "Café es91-2100-0418-4502-0005-1332 / NO93 8601 1117 947. 🇪🇸";
+        let report = scanner.scan(multi)?;
+        assert!(report.is_complete());
+        assert_eq!(report.candidates_evaluated(), 2);
+        assert_eq!(report.findings().len(), 2);
+        assert_eq!(report.findings()[0].span().as_range(), 6..35);
+        assert_eq!(
+            report.findings()[0].span().slice(multi),
+            Some("es91-2100-0418-4502-0005-1332")
+        );
+        assert_eq!(report.findings()[1].span().as_range(), 38..56);
+        assert_eq!(
+            report.findings()[1].span().slice(multi),
+            Some("NO93 8601 1117 947")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn iban_detector_rejects_invalid_checksums_and_syntactically_invalid_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(IbanDetector).build()?;
+
+        let mutations = [
+            "ES92 2100 0418 4502 0005 1332",
+            "ES8121000418450200051332",
+            "ES9121000418450200051333",
+            "ES0000000000000000000021",
+            "ES0100000000000000000003",
+            "ES9900000000000000000082",
+            "DE89370400440532013001",
+        ]
+        .join(", ");
+        let report = scanner.scan(&mutations)?;
+        assert!(report.is_complete());
+        assert_eq!(report.candidates_evaluated(), 7);
+        assert!(report.findings().is_empty());
+
+        for input in [
+            "ZZ91 2100 0418 4502 0005 1332",
+            "ES91 2100 0418 4502 0005 133",
+            "ES91 2100 0418 4502 0005 13320",
+            "ES91  2100 0418 4502 0005 1332",
+            "ES91.2100.0418.4502.0005.1332",
+        ] {
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete());
+            assert_eq!(report.candidates_evaluated(), 0, "for {input:?}");
+            assert!(report.findings().is_empty(), "for {input:?}");
+        }
+
+        let prose = scanner.scan("Café 2026 sin IBAN ni cuentas.")?;
+        assert!(prose.is_complete());
+        assert_eq!(prose.candidates_evaluated(), 0);
+        assert!(prose.findings().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn iban_detector_applies_candidate_budget_before_checksum_and_enforces_results()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let candidate_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(1, 10))
+            .register(IbanDetector)
+            .build()?;
+        let invalid_candidate_report =
+            candidate_scanner.scan("ES9221000418450200051332, DE89370400440532013001")?;
+        assert_eq!(
+            invalid_candidate_report.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(invalid_candidate_report.candidates_evaluated(), 1);
+        assert!(invalid_candidate_report.findings().is_empty());
+
+        let mixed_report = candidate_scanner.scan("ES9121000418450200051332, NO9386011117947")?;
+        assert_eq!(
+            mixed_report.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(mixed_report.candidates_evaluated(), 1);
+        assert_eq!(mixed_report.findings().len(), 1);
+        assert_eq!(mixed_report.findings()[0].span().as_range(), 0..24);
+
+        let result_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(10, 1))
+            .register(IbanDetector)
+            .build()?;
+        let result_report =
+            result_scanner.scan("ES91 2100 0418 4502 0005 1332, NO93 8601 1117 947")?;
+        assert_eq!(
+            result_report.status(),
+            ScanStatus::Incomplete(IncompleteReason::ResultBudgetExhausted)
+        );
+        assert_eq!(result_report.candidates_evaluated(), 2);
+        assert_eq!(result_report.findings().len(), 1);
+        assert_eq!(result_report.findings()[0].span().as_range(), 0..29);
+        Ok(())
+    }
+
+    #[test]
+    fn iban_detector_debug_and_report_omit_raw_synthetic_iban()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let marker = "ES91 2100 0418 4502 0005 1332";
+        let compact_bban = "21000418450200051332";
+        let scanner = Scanner::builder().register(IbanDetector).build()?;
+        let report = scanner.scan(&format!("Cuenta: {marker}."))?;
+        assert_eq!(report.findings().len(), 1);
+
+        let detector_debug = format!("{IbanDetector:?}");
+        let report_debug = format!("{report:?}");
+        let report_alt_debug = format!("{report:#?}");
+        let finding_debug = format!("{:?}", report.findings()[0]);
+        for text in [
+            detector_debug,
+            report_debug,
+            report_alt_debug,
+            finding_debug,
+        ] {
+            assert!(!text.contains(marker));
+            assert!(!text.contains(compact_bban));
+            assert!(!text.contains("2100041845"));
+        }
+        Ok(())
     }
 }
