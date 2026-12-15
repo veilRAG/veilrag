@@ -1,0 +1,9 @@
+{
+  "corpus_version": "0.1.0-dev",
+  "fixtures": [
+    {"id":"email_cases","path":"tests/corpus/email/cases.txt","format":"txt","provenance":"synthetic:t04.1","expected_completeness":"complete","findings":[{"detector":"email","start":6,"end":23}]},
+    {"id":"iban_cases","path":"tests/corpus/iban/cases.txt","format":"txt","provenance":"synthetic:t04.2-t04.3","expected_completeness":"complete","findings":[{"detector":"iban","start":0,"end":29}]},
+    {"id":"phone_cases","path":"tests/corpus/phone/cases.txt","format":"txt","provenance":"synthetic:t04.4","expected_completeness":"complete","findings":[{"detector":"es_phone","start":5,"end":20}]},
+    {"id":"card_cases","path":"tests/corpus/card/cases.txt","format":"txt","provenance":"synthetic:t04.5","expected_completeness":"complete","findings":[{"detector":"payment_card","start":5,"end":24}]}
+  ]
+}

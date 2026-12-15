@@ -1,6 +1,7 @@
 //! Spanish phone number detection (local and international forms).
 
 use crate::detector::{Detector, ScanContext, ScanStop};
+use crate::detectors::boundary::{has_valid_left_boundary, has_valid_right_boundary};
 use crate::finding::{DetectorId, Severity};
 use crate::span::Span;
 
@@ -253,7 +254,7 @@ fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
     if !passes_longer_number_guard(bytes, raw.start, raw.end, raw.nsn_sep) {
         return None;
     }
-    if !raw.prefixed && has_international_prefix_before(bytes, raw.start) {
+    if !raw.prefixed && has_international_prefix_before(input, raw.start) {
         return None;
     }
     let valid_leading = raw
@@ -407,27 +408,17 @@ fn is_separator(byte: u8) -> bool {
     matches!(byte, b' ' | b'-' | b'.')
 }
 
-fn has_valid_left_boundary(input: &str, start: usize) -> bool {
-    input.get(..start).is_some_and(|head| {
-        head.chars()
-            .next_back()
-            .is_none_or(|ch| !ch.is_alphanumeric())
-    })
-}
-
-fn has_valid_right_boundary(input: &str, end: usize) -> bool {
-    input
-        .get(end..)
-        .is_some_and(|tail| tail.chars().next().is_none_or(|ch| !ch.is_alphanumeric()))
-}
-
 fn passes_longer_number_guard(bytes: &[u8], start: usize, end: usize, nsn_sep: Option<u8>) -> bool {
     let Some(following) = end.checked_add(1) else {
         return false;
     };
     match nsn_sep {
         Some(_) => {
-            let preceded = start >= 2
+            let prefixed_start = bytes
+                .get(start)
+                .is_some_and(|byte| matches!(*byte, b'+' | b'('));
+            let preceded = !prefixed_start
+                && start >= 2
                 && bytes
                     .get(start - 2)
                     .is_some_and(|byte| byte.is_ascii_digit())
@@ -457,7 +448,8 @@ fn passes_longer_number_guard(bytes: &[u8], start: usize, end: usize, nsn_sep: O
     }
 }
 
-fn has_international_prefix_before(bytes: &[u8], start: usize) -> bool {
+fn has_international_prefix_before(input: &str, start: usize) -> bool {
+    let bytes = input.as_bytes();
     let Some(prefix) = bytes.get(..start) else {
         return false;
     };
@@ -486,11 +478,12 @@ fn has_international_prefix_before(bytes: &[u8], start: usize) -> bool {
         && let Some(digits_start) = digits_end.checked_sub(zero_count)
         && let Some(digits) = prefix.get(digits_start..digits_end)
         && digits.starts_with(b"00")
+        && has_valid_left_boundary(input, digits_start)
     {
         return true;
     }
 
-    has_spaced_00_prefix(prefix, digits_end)
+    has_spaced_00_prefix(input, prefix, digits_end)
 }
 
 fn has_parenthesized_prefix_at_end(prefix: &[u8]) -> bool {
@@ -520,7 +513,7 @@ fn has_parenthesized_prefix_at_end(prefix: &[u8]) -> bool {
     prefix.get(digits_start - 1) == Some(&b'+') && prefix.get(digits_start - 2) == Some(&b'(')
 }
 
-fn has_spaced_00_prefix(prefix: &[u8], digits_end: usize) -> bool {
+fn has_spaced_00_prefix(input: &str, prefix: &[u8], digits_end: usize) -> bool {
     let count = count_digits_backward(prefix, digits_end, 4);
     if !(1..=3).contains(&count) {
         return false;
@@ -543,11 +536,7 @@ fn has_spaced_00_prefix(prefix: &[u8], digits_end: usize) -> bool {
     if prefix.get(zero_start..join_idx) != Some(b"00".as_slice()) {
         return false;
     }
-    if zero_start > 0
-        && prefix
-            .get(zero_start - 1)
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-    {
+    if !has_valid_left_boundary(input, zero_start) {
         return false;
     }
     true
@@ -932,5 +921,36 @@ mod tests {
 
         let long_digits = "6123456780".repeat(10_000);
         assert_eq!(find_spain_phone_candidates(&long_digits).count(), 0);
+    }
+
+    #[test]
+    fn prefixed_phone_boundaries_and_embedded_zero_tokens_are_handled() {
+        for (input, expected) in [
+            ("612345678 +34 91 234 56 78", 2),
+            ("Year 2026 +34 612 345 678", 1),
+            ("Tel 1 (+34) 612 345 678", 1),
+            ("INV001 612345678", 1),
+            ("REF0033 612345678", 1),
+        ] {
+            assert_eq!(
+                find_spain_phone_candidates(input).count(),
+                expected,
+                "{input}"
+            );
+        }
+
+        for input in [
+            "0.0034612345678",
+            "123-0034-612-345-678",
+            "123 0034 612 345 678",
+            "612 345 678-12",
+            "612 345 678.50",
+            "++34 612345678",
+            "1+34 612345678",
+            "0034-612 345 678",
+            "0034.612345678",
+        ] {
+            assert_eq!(find_spain_phone_candidates(input).count(), 0, "{input}");
+        }
     }
 }

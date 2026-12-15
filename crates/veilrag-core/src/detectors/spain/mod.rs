@@ -2,9 +2,11 @@
 
 mod dni;
 mod nie;
+mod phone;
 
 pub use dni::{DniDetector, dni_check_letter, find_dni_candidates};
 pub use nie::{NieDetector, find_nie_candidates, nie_check_letter, normalize_nie_prefix};
+pub use phone::{SpainPhoneDetector, find_spain_phone_candidates, normalize_spain_phone};
 
 pub(crate) use crate::detectors::boundary::{AlnumRunStarts, has_valid_right_boundary};
 
