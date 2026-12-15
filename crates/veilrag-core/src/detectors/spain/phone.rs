@@ -248,6 +248,9 @@ fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
     if raw.is_plus && raw.start.checked_sub(1).and_then(|index| bytes.get(index)) == Some(&b'+') {
         return None;
     }
+    if !raw.prefixed && raw.start > 0 && bytes.get(raw.start - 1) == Some(&b'.') {
+        return None;
+    }
     if !has_valid_right_boundary(input, raw.end) {
         return None;
     }
@@ -412,6 +415,13 @@ fn passes_longer_number_guard(bytes: &[u8], start: usize, end: usize, nsn_sep: O
     let Some(following) = end.checked_add(1) else {
         return false;
     };
+    if bytes.get(end) == Some(&b',')
+        && bytes
+            .get(following)
+            .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
     match nsn_sep {
         Some(_) => {
             let prefixed_start = bytes
@@ -448,113 +458,220 @@ fn passes_longer_number_guard(bytes: &[u8], start: usize, end: usize, nsn_sep: O
     }
 }
 
+const MAX_PREFIX_LOOKBACK: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParenthesizedPrefix {
+    Prefix,
+    Trunk,
+    Other,
+}
+
+fn is_prefix_gap(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'/' | b'-' | b'.')
+}
+
+fn prefix_lookback_start(input: &str, start: usize) -> usize {
+    let mut min = start.saturating_sub(MAX_PREFIX_LOOKBACK);
+    while min < start && !input.is_char_boundary(min) {
+        min += 1;
+    }
+    min
+}
+
+fn skip_prefix_gaps_back(bytes: &[u8], min: usize, mut cursor: usize) -> usize {
+    while cursor > min
+        && bytes
+            .get(cursor - 1)
+            .is_some_and(|&byte| is_prefix_gap(byte))
+    {
+        cursor -= 1;
+    }
+    cursor
+}
+
+fn parse_parenthesized_prefix_group(
+    bytes: &[u8],
+    min: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    if end <= min || bytes.get(end - 1) != Some(&b')') {
+        return None;
+    }
+    let close = end - 1;
+    let mut cursor = close;
+    while cursor > min {
+        cursor -= 1;
+        match bytes.get(cursor)? {
+            b'(' => return Some((cursor, close)),
+            b')' => return None,
+            byte if byte.is_ascii_digit() || matches!(byte, b'+') || is_prefix_gap(*byte) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn classify_parenthesized_prefix(bytes: &[u8], open: usize, close: usize) -> ParenthesizedPrefix {
+    let Some(interior) = bytes.get(open + 1..close) else {
+        return ParenthesizedPrefix::Other;
+    };
+    let mut index = 0usize;
+    while interior.get(index).is_some_and(|&byte| is_prefix_gap(byte)) {
+        index += 1;
+    }
+    let Some(&first) = interior.get(index) else {
+        return ParenthesizedPrefix::Other;
+    };
+    if first == b'+' {
+        let mut has_digit = false;
+        for &byte in &interior[index + 1..] {
+            if is_prefix_gap(byte) {
+                continue;
+            }
+            if !byte.is_ascii_digit() {
+                return ParenthesizedPrefix::Other;
+            }
+            has_digit = true;
+        }
+        return if has_digit {
+            ParenthesizedPrefix::Prefix
+        } else {
+            ParenthesizedPrefix::Other
+        };
+    }
+
+    let mut digit_count = 0usize;
+    let mut first_digit = None;
+    let mut second_digit = None;
+    let mut all_zeros = true;
+    for &byte in interior {
+        if is_prefix_gap(byte) {
+            continue;
+        }
+        if !byte.is_ascii_digit() {
+            return ParenthesizedPrefix::Other;
+        }
+        match digit_count {
+            0 => first_digit = Some(byte),
+            1 => second_digit = Some(byte),
+            _ => {}
+        }
+        digit_count += 1;
+        if byte != b'0' {
+            all_zeros = false;
+        }
+    }
+    if digit_count == 0 {
+        return ParenthesizedPrefix::Other;
+    }
+    if all_zeros {
+        return ParenthesizedPrefix::Trunk;
+    }
+    if digit_count >= 3 && first_digit == Some(b'0') && second_digit == Some(b'0') {
+        return ParenthesizedPrefix::Prefix;
+    }
+    ParenthesizedPrefix::Other
+}
+
 fn has_international_prefix_before(input: &str, start: usize) -> bool {
     let bytes = input.as_bytes();
-    let Some(prefix) = bytes.get(..start) else {
-        return false;
-    };
-    if has_parenthesized_prefix_at_end(prefix) {
-        return true;
-    }
-    let Some(&last) = prefix.last() else {
-        return false;
-    };
-    if !is_separator(last) {
-        return false;
-    }
-    let digits_end = prefix.len() - 1;
-
-    let plus_count = count_digits_backward(prefix, digits_end, 4);
-    if (1..=3).contains(&plus_count)
-        && let Some(digits_start) = digits_end.checked_sub(plus_count)
-        && digits_start > 0
-        && prefix.get(digits_start - 1) == Some(&b'+')
-    {
-        return true;
-    }
-
-    let zero_count = count_digits_backward(prefix, digits_end, 6);
-    if (3..=5).contains(&zero_count)
-        && let Some(digits_start) = digits_end.checked_sub(zero_count)
-        && let Some(digits) = prefix.get(digits_start..digits_end)
-        && digits.starts_with(b"00")
-        && has_valid_left_boundary(input, digits_start)
-    {
-        return true;
-    }
-
-    has_spaced_00_prefix(input, prefix, digits_end)
-}
-
-fn has_parenthesized_prefix_at_end(prefix: &[u8]) -> bool {
-    let Some(&last) = prefix.last() else {
-        return false;
-    };
-    let close_idx = if is_separator(last) {
-        if prefix.len() < 2 || prefix.get(prefix.len() - 2) != Some(&b')') {
-            return false;
-        }
-        prefix.len() - 2
-    } else if last == b')' {
-        prefix.len() - 1
-    } else {
-        return false;
-    };
-    let count = count_digits_backward(prefix, close_idx, 4);
-    if !(1..=3).contains(&count) {
-        return false;
-    }
-    let Some(digits_start) = close_idx.checked_sub(count) else {
-        return false;
-    };
-    if digits_start < 2 {
-        return false;
-    }
-    prefix.get(digits_start - 1) == Some(&b'+') && prefix.get(digits_start - 2) == Some(&b'(')
-}
-
-fn has_spaced_00_prefix(input: &str, prefix: &[u8], digits_end: usize) -> bool {
-    let count = count_digits_backward(prefix, digits_end, 4);
-    if !(1..=3).contains(&count) {
-        return false;
-    }
-    let Some(digits_start) = digits_end.checked_sub(count) else {
-        return false;
-    };
-    let Some(join_idx) = digits_start.checked_sub(1) else {
-        return false;
-    };
-    let Some(&join_sep) = prefix.get(join_idx) else {
-        return false;
-    };
-    if !matches!(join_sep, b' ' | b'-') {
-        return false;
-    }
-    let Some(zero_start) = join_idx.checked_sub(2) else {
-        return false;
-    };
-    if prefix.get(zero_start..join_idx) != Some(b"00".as_slice()) {
-        return false;
-    }
-    if !has_valid_left_boundary(input, zero_start) {
-        return false;
-    }
-    true
-}
-
-fn count_digits_backward(bytes: &[u8], end: usize, limit: usize) -> usize {
-    let mut count = 0usize;
-    let mut cursor = end;
-    while count < limit && cursor > 0 {
-        match bytes.get(cursor - 1) {
-            Some(byte) if byte.is_ascii_digit() => {
-                cursor -= 1;
-                count += 1;
+    let min = prefix_lookback_start(input, start);
+    let cursor = skip_prefix_gaps_back(bytes, min, start);
+    if let Some((open, close)) = parse_parenthesized_prefix_group(bytes, min, cursor) {
+        return match classify_parenthesized_prefix(bytes, open, close) {
+            ParenthesizedPrefix::Prefix => true,
+            ParenthesizedPrefix::Trunk => {
+                let before = skip_prefix_gaps_back(bytes, min, open);
+                has_country_prefix_ending_at(input, min, before)
             }
-            _ => break,
+            ParenthesizedPrefix::Other => false,
+        };
+    }
+    let mut zero_start = cursor;
+    while zero_start > min && bytes.get(zero_start - 1) == Some(&b'0') {
+        zero_start -= 1;
+    }
+    if (1..=2).contains(&(cursor - zero_start)) {
+        let before = skip_prefix_gaps_back(bytes, min, zero_start);
+        if before < zero_start {
+            return has_country_prefix_ending_at(input, min, before);
         }
     }
-    count
+    has_country_prefix_ending_at(input, min, cursor)
+}
+
+fn has_country_prefix_ending_at(input: &str, min: usize, end: usize) -> bool {
+    let bytes = input.as_bytes();
+    if end <= min {
+        return false;
+    }
+    if let Some((open, close)) = parse_parenthesized_prefix_group(bytes, min, end) {
+        return matches!(
+            classify_parenthesized_prefix(bytes, open, close),
+            ParenthesizedPrefix::Prefix
+        );
+    }
+
+    let mut cursor = end;
+    let mut plus_digits = 0usize;
+    while plus_digits < 3
+        && cursor > min
+        && bytes
+            .get(cursor - 1)
+            .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        cursor -= 1;
+        plus_digits += 1;
+    }
+    if (1..=3).contains(&plus_digits) && cursor > min && bytes.get(cursor - 1) == Some(&b'+') {
+        return true;
+    }
+
+    let mut cursor = end;
+    let mut zero_digits = 0usize;
+    while zero_digits < 6
+        && cursor > min
+        && bytes
+            .get(cursor - 1)
+            .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        cursor -= 1;
+        zero_digits += 1;
+    }
+    if (3..=5).contains(&zero_digits)
+        && bytes
+            .get(cursor..end)
+            .is_some_and(|digits| digits.starts_with(b"00"))
+        && has_valid_left_boundary(input, cursor)
+    {
+        return true;
+    }
+
+    let mut cursor = end;
+    let mut spaced_digits = 0usize;
+    while spaced_digits < 3
+        && cursor > min
+        && bytes
+            .get(cursor - 1)
+            .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        cursor -= 1;
+        spaced_digits += 1;
+    }
+    if (1..=3).contains(&spaced_digits) {
+        let join_end = cursor;
+        let join_start = skip_prefix_gaps_back(bytes, min, join_end);
+        if join_start < join_end
+            && let Some(zero_start) = join_start.checked_sub(2)
+            && zero_start >= min
+            && bytes.get(zero_start..join_start) == Some(b"00".as_slice())
+            && has_valid_left_boundary(input, zero_start)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -709,6 +826,50 @@ mod tests {
             "0034 612.345.678",
         ] {
             assert_no_spans(input);
+        }
+    }
+
+    #[test]
+    fn find_spain_phone_candidates_rejects_prefix_variants_and_decimal_forms() {
+        for input in [
+            "+33 (0) 612 345 678",
+            "+44 (0) 712 345 678",
+            "+33 (0) 612345678",
+            "(0033) 612 345 678",
+            "(0033)612345678",
+            "(00 33) 612 345 678",
+            "(00-33) 612 345 678",
+            "(00/33) 612 345 678",
+            "(+44)  612 345 678",
+            "+33  612 345 678",
+            "+33\t612 345 678",
+            "+33/612 345 678",
+            "+33 \t/ 612 345 678",
+            "0033  612 345 678",
+            "0033\t612 345 678",
+            "0033/612 345 678",
+            "00 33  612 345 678",
+            "00\t33/612 345 678",
+            "+34  612 345 678",
+            "+34\t612 345 678",
+            "+34/612 345 678",
+            "+34 (0) 612 345 678",
+            "+33 0 612345678",
+            "+44 00 612345678",
+            "+34 0 612345678",
+            "(0034) 612 345 678",
+            "(0034)612345678",
+            "(00 34) 612 345 678",
+            "612.345.678,00",
+            "€612.345.678,50",
+            "612.345.678,0",
+            "612.34.56.78,00",
+            ".612345678",
+            ".612 345 678",
+            "€.612345678",
+        ] {
+            assert_no_spans(input);
+            assert_eq!(normalize_spain_phone(input), None, "input={input:?}");
         }
     }
 

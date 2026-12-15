@@ -74,6 +74,72 @@ fn is_domain_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')
 }
 
+fn is_invisible_format_or_combining(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05BD}'
+            | '\u{05BF}'
+            | '\u{05C1}'..='\u{05C2}'
+            | '\u{05C4}'..='\u{05C5}'
+            | '\u{05C7}'
+            | '\u{0610}'..='\u{061C}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06DC}'
+            | '\u{06DF}'..='\u{06E4}'
+            | '\u{06E7}'..='\u{06E8}'
+            | '\u{06EA}'..='\u{06ED}'
+            | '\u{0711}'
+            | '\u{0730}'..='\u{074A}'
+            | '\u{07A6}'..='\u{07B0}'
+            | '\u{07EB}'..='\u{07F3}'
+            | '\u{0816}'..='\u{082D}'
+            | '\u{0859}'..='\u{085B}'
+            | '\u{08D3}'..='\u{0903}'
+            | '\u{093A}'..='\u{094F}'
+            | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FE20}'..='\u{FE2F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+fn has_hidden_left_adjacency(input: &str, start: usize) -> bool {
+    let Some(prefix) = input.get(..start) else {
+        return true;
+    };
+    match prefix.char_indices().next_back() {
+        Some((offset, ch)) => {
+            is_invisible_format_or_combining(ch) && !(offset == 0 && ch == '\u{FEFF}')
+        }
+        None => false,
+    }
+}
+
+fn has_hidden_right_adjacency(input: &str, end: usize) -> bool {
+    input.get(end..).is_none_or(|tail| {
+        tail.chars()
+            .next()
+            .is_some_and(is_invisible_format_or_combining)
+    })
+}
+
 fn is_email_trigger(bytes: &[u8], at: usize) -> bool {
     if bytes.get(at) != Some(&b'@') {
         return false;
@@ -114,6 +180,9 @@ fn match_email_at(input: &str, at: usize) -> Option<Span> {
     if !has_valid_left_boundary(input, local_start) {
         return None;
     }
+    if has_hidden_left_adjacency(input, local_start) {
+        return None;
+    }
     if local_start > 0 && matches!(bytes.get(local_start - 1), Some(b'.' | b'@')) {
         return None;
     }
@@ -142,6 +211,9 @@ fn match_email_at(input: &str, at: usize) -> Option<Span> {
         return None;
     }
     if !has_valid_right_boundary(input, raw_end) {
+        return None;
+    }
+    if has_hidden_right_adjacency(input, raw_end) {
         return None;
     }
     if bytes.get(raw_end) == Some(&b'@') {
@@ -379,6 +451,56 @@ mod tests {
                 "expected email candidate in {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn find_email_candidates_rejects_hidden_unicode_adjacency() {
+        for hidden in [
+            '\u{00AD}', '\u{0301}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{202E}',
+        ] {
+            for input in [
+                format!("alice@example.co{hidden}m"),
+                format!("alice@example.co{hidden}"),
+                format!("ali{hidden}ce@example.com"),
+                format!("{hidden}alice@example.com"),
+                format!("alice@example.com{hidden}"),
+                format!("alice@example.com.{hidden}"),
+            ] {
+                assert_eq!(
+                    find_email_candidates(&input).count(),
+                    0,
+                    "unexpected email candidate in {input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn find_email_candidates_allows_bom_only_at_input_start()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let input = "\u{FEFF}alice@example.com";
+        let spans: Vec<(usize, usize, Option<&str>)> = find_email_candidates(input)
+            .map(|span| (span.start(), span.end(), span.slice(input)))
+            .collect();
+        assert_eq!(spans, vec![(3, 20, Some("alice@example.com"))]);
+
+        for input in [
+            "x\u{FEFF}alice@example.com",
+            "alice@example.com\u{FEFF}",
+            "\u{FEFF}\u{FEFF}alice@example.com",
+        ] {
+            assert_eq!(
+                find_email_candidates(input).count(),
+                0,
+                "unexpected email candidate in {input:?}"
+            );
+        }
+
+        let scanner = Scanner::builder().register(EmailDetector).build()?;
+        let report = scanner.scan("alice@example.co\u{200B}m ali\u{0301}ce@example.com")?;
+        assert!(report.is_complete());
+        assert!(report.findings().is_empty());
+        Ok(())
     }
 
     #[test]
