@@ -1,0 +1,139 @@
+# VeilRAG testing strategy
+
+## T00.1 Strategy
+
+For v0.1.0, prioritize missed findings, silent gaps in scan coverage and disclosure through diagnostics. The [implementation checklist](v0.1.0-checklist.md) assigns the work. T00 defines how to evaluate it. A checked T00 item records a design decision only.
+
+Start with a failing example for each detector or policy change, implement the smallest correction, then refactor with the test passing. Use cheap unit tests for exhaustive cases, integration tests at crate boundaries and a small set of real CLI runs for public outcomes. Choose the mix by risk. A fixed percentage of tests at each level would reward splitting tests.
+
+The [CI workflow](../.github/workflows/ci.yml) runs these checks from the workspace root. Reproduce them locally with the pinned toolchain.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+cargo test --workspace --locked
+```
+
+The existing [CLI tests](../crates/veilrag-cli/tests/version.rs) exercise version flags and usage errors. The scan cases below become executable with T02–T09. T10 adds dependency and release checks. No optional test tool is required for the current suite.
+
+## T00.2 Test design
+
+Choose a level, a way to select inputs and an observable result independently.
+
+| Dimension | Choice | Example |
+| --- | --- | --- |
+| Level | Unit | Compute the DNI letter for all 23 remainders. |
+| Level | Integration | Pass extracted UTF-8 through the public scanner and compare original byte spans. |
+| Level | End-to-end (E2E) | Launch the compiled binary on a temporary directory and inspect both streams, files and status. |
+| Input selection | Black box | Derive clean, invalid and incomplete inputs from the [CLI contract](../README.md). |
+| Input selection | White box | Exercise early returns, failed reads, boundary arithmetic and every status precedence branch. |
+| Assertion | State | Compare findings, counts, severity and completeness after scanning. |
+| Assertion | Behavior | Use a recording reader to prove a limit stops further reads or a failed file leaves its sibling eligible. |
+
+Prefer real components. Use a test double for deterministic failures or interactions that cannot be observed in the final report. Avoid assertions on private call order unless order is part of the contract. Property tests, regressions and privacy checks can apply at any level.
+
+## T00.3 Layout and conventions
+
+| Location | Responsibility |
+| --- | --- |
+| `crates/<package>/src/` | Place private unit tests in adjacent `#[cfg(test)]` modules. |
+| `crates/<package>/tests/*.rs` | Exercise public APIs. Put shared helpers under `tests/common/mod.rs` within the package. |
+| `crates/veilrag-cli/tests/` | Launch `env!("CARGO_BIN_EXE_veilrag")` with `std::process::Command`. Keep version, scan, privacy and exit cases separate. |
+| `tests/corpus/` | Store synthetic data and expectations. A package test must load them explicitly because the workspace root is virtual. |
+
+Use names such as `scan_incomplete_input_overrides_threshold_hit`. Resolve fixtures relative to `CARGO_MANIFEST_DIR`. Isolate writable inputs per test, avoid process-wide environment changes and run without a network dependency. Use explicit seeds for generated inputs and include the seed and case ID in failure reports. Pin fixture bytes or generate them at runtime when CRLF conversion could change offsets.
+
+## T00.4 Acceptance criteria
+
+For each change, specify the input, action, observable result and failure condition before coding. Include a positive, negative and boundary case where applicable. For a CLI change assert the numeric status and both output streams. Match contractual fields so unrelated spacing changes do not break tests.
+
+**First demo (T06.4).** Create a UTF-8 file containing exactly `ID 12345678Z`. The core should return one DNI at byte range `[3, 12)`. The binary should report one analyzed file and one DNI, exit 0 without a threshold and disclose neither the identifier nor the full path. Change only Z to A and expect zero findings, one analyzed file and exit 0. Verify the input bytes after each invocation.
+
+| Scan scenario | Expected status | Required observation |
+| --- | --- | --- |
+| Complete, no threshold or below threshold | 0 | Report all findings, including below-threshold ones. |
+| Complete, severity equal to or above threshold | 1 | Preserve counts at the equality boundary. |
+| Unknown severity or missing path argument | 2 | Emit a usage diagnostic without scanning. |
+| Incomplete with or without a threshold hit | 3 | Identify incomplete coverage and retain readable-file results. |
+| Incomplete with `--allow-incomplete` | 0 or 1 | Keep warnings. Return 1 only when a configured threshold is met. |
+| Internal failure | 4 | Return a safe diagnostic even with `--allow-incomplete`. |
+
+Exercise all pairs in `4 > 2 > 3 > 1 > 0` in the status resolver, including ties and reversed order. Use controlled error injection at the application boundary for status 4 if the binary cannot trigger it reliably. Record that case as integration coverage and keep fault injection out of production flags.
+
+## T00.5 Synthetic data
+
+- Generate data from documented rules. Never copy customer files, production logs, live credentials or real identity records. Use reserved example domains and artificial path markers. A valid checksum establishes syntax only.
+- Keep the first demo under `tests/corpus/dni/`. For each fixture record a stable ID, format, provenance or generator seed, expected completeness and findings in a separate expectation file outside the scanned directory. Use an empty list for known negatives.
+- Label each finding with detector ID and original half-open byte range. For example, the demo label is `{"detector":"dni","start":3,"end":12}`. Review labels independently of the implementation. Never calculate expected labels by calling the detector under test.
+- Keep development cases and a versioned evaluation set separate. Split by template family and seed to prevent near-duplicates. Freeze evaluation labels before measuring. If an evaluation case drives a fix, promote it to regression coverage and replace it in the next independent set.
+- Include multilingual text, repeated identifiers, nearby punctuation, invalid controls, clean lookalikes, escaped fields and malformed inputs. Record the intended outcome for partial files separately from detection labels.
+
+## T00.6 Quality metrics
+
+**Required for the affected change.** All applicable automated checks pass. No known raw marker disclosure, silent incomplete scan or modified input is acceptable. For release, cover every documented status and precedence pair, every defined checksum class and every labeled development regression. A skipped case is a coverage gap to report.
+
+**Initial measurement targets.** Review these after collecting a baseline. They are advisory until the team has representative data and reproducible instrumentation.
+
+| Measure | Target | Method |
+| --- | --- | --- |
+| Line coverage | ≥95% core, ≥85% workspace | Use cargo-llvm-cov on production code. Report uncovered lines and exclusions. |
+| Core mutation score | ≥85% | Use cargo-mutants. Divide caught mutants by caught plus missed. List timeouts, unviable and reviewed equivalent mutants separately. |
+| Precision and recall | ≥99% each per detector | Report counts, corpus version, sample sizes and incomplete files alongside percentages. |
+
+Match predictions one-to-one on file ID, detector ID, start and end. A match is a true positive (TP), an unmatched prediction a false positive (FP) and an unmatched label a false negative (FN). Extra copies count as FP. A wrong span yields both FP and FN. Score all labeled inputs, including missed labels on partial files. Report the fraction of fully analyzed files separately.
+
+Precision = TP / (TP + FP). Recall = TP / (TP + FN). Report a zero denominator as N/A and leave that target unevaluated. For example, two expected findings with one correct prediction repeated twice give TP=1, FP=1, FN=1 and 50% for both metrics. A tiny perfect sample cannot establish real-world accuracy.
+
+## T00.7 Security and privacy
+
+| Risk | Verification |
+| --- | --- |
+| Output disclosure | Plant distinct synthetic markers in content, filename and parent directory. Check stdout, stderr, debug output and captured logs on success and errors. Report only the case ID and affected channel on failure. |
+| Unbounded work | Test limit minus one, exact limit and limit plus one for bytes, candidates, results, nesting and traversal. Verify bounded reads even when size metadata is absent and explicit incomplete status when work is cut short. |
+| Unintended access or writes | Use an isolated temporary tree with a cycle and a sibling outside the scan root. Check that external content is never read and compare names and bytes before and after the scan. |
+| Sensitive buffers | Observe cleanup through a test-owned hook on success and early return. Never inspect freed memory. Document residual copies per the [security design](supply-chain-security.md). |
+| Network access | In T10.7 run the built binary offline and separately observe connection attempts. A successful offline scan alone cannot establish zero attempts. |
+
+Use deterministic read failures for portable CI. Record platform-specific checks separately when symlink creation or network observation requires host support.
+
+## T00.8 Regression and execution policy
+
+1. Reproduce a defect with the smallest synthetic case. Capture expected versus actual behavior and the affected task ID.
+2. Prove the test fails for the intended reason before fixing. Reduce generated failures to a stable input and keep the seed.
+3. Fix the issue, rerun the focused test and run the workspace checks. Keep the case in the regular suite. Review any expectation change against the contract.
+4. For intermittent failures, record the platform and reproduction conditions. A successful retry alone does not close the defect.
+
+Run deterministic regressions on each pull request. T09 adds corpus comparisons to CI. T10 adds cargo-deny on pull requests and daily cargo-audit. Before release, review the independent evaluation, offline evidence and outstanding gaps. Keep longer mutation campaigns separate from the fast suite. Fuzzing and throughput or peak-memory benchmarks belong to v0.4.0 per the [roadmap](roadmap.md). Review any new testing dependency under the same dependency policy as production code.
+
+## T00.9 Component matrix
+
+| Tasks | Component | Primary check | Boundary or failure case |
+| --- | --- | --- | --- |
+| T01 | Workspace and binary | Build and E2E version checks | Missing, extra and unknown arguments |
+| T02 | Core scanner | Unit state and property tests for stable ordering and valid spans | Multibyte boundaries, exhausted budgets |
+| T03 | DNI and NIE | White-box remainder table and generated valid/invalid pairs | Leading zeros, X/Y/Z, embedded tokens, duplicate hits |
+| T04 | Common detectors | Black-box email, IBAN, phone and card fixtures | Punctuation, country lengths, changed controls, longer numbers |
+| T05 | Extraction and traversal | Integration with real files and recording readers | Short reads, limits, invalid UTF-8, cycles and partial failure |
+| T06 | CLI scan | Binary E2E on the demo and nested files | Mixed readable and unreadable files, private paths |
+| T07 | Exit policy | Resolver table and CLI threshold tests | Equality, conflicting failures and allowed incompleteness |
+| T08 | Additional identifiers and formats | NIF/CIF and NUSS tables, Markdown, CSV, JSON and dotenv extraction | Escapes, field boundaries, malformed structure, original byte spans |
+| T09 | Evaluation | Hand-counted metric examples and corpus regression | Duplicate hits, wrong spans, empty denominators, raw markers |
+| T10 | Release | Clean locked build, dependency review and offline run | Unexpected dependencies, attempted connections, missing evidence |
+
+## T00.10 Definition of Done
+
+- [ ] Link the task to its acceptance examples and relevant matrix row.
+- [ ] Exercise the applicable positive, negative and boundary cases at the lowest useful level. Include an integration or binary test for changed public behavior.
+- [ ] Check privacy, limits and failure handling when affected. Add a permanent reproduction for a bug fix.
+- [ ] Run the focused tests and workspace checks for code changes. For documentation changes, verify links, task IDs and consistency with the documented contract.
+- [ ] Update affected documentation, fixture labels and dependency records. Explain any unverified checks and leave unmet acceptance criteria open.
+- [ ] Record evidence in the change description using the template below. Omit raw inputs, paths and captured sensitive output.
+
+```text
+Task and acceptance case |
+Revision, platform, toolchain and corpus version if applicable |
+Commands or review steps |
+Expected and observed results |
+Skipped checks, reason and follow-up |
+```

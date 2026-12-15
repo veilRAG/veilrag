@@ -7,6 +7,9 @@ Development is structured into small, independently shippable, tested releases. 
 ## Open-Source Core Releases
 
 ### `v0.1.0` — Core Engine & Text Scanner *(First Public Release)*
+
+See the [implementation checklist](v0.1.0-checklist.md) for individual tasks, acceptance criteria and the first end-to-end demo.
+
 - Cargo workspace (`veilrag-core`, `veilrag-extract`, `veilrag-cli`) with `rust-toolchain.toml`, `Cargo.lock`, `deny.toml`, `LICENSE-APACHE`, `LICENSE-MIT`, `THREAT_MODEL.md`, and `SECURITY.md`.
 - Plain and structured text formats: `.txt`, `.md`, `.csv`, `.json`, `.env`.
 - Validated Spanish & common European PII detectors (`detectors/common/` + `detectors/spain/`): DNI/NIE (mod-23), CIF/NIF, IBAN (mod-97), NUSS (mod-97), payment cards (Luhn), Spanish phones, emails.
