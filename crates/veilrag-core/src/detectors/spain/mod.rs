@@ -6,7 +6,9 @@ mod nie;
 pub use dni::{DniDetector, dni_check_letter, find_dni_candidates};
 pub use nie::{NieDetector, find_nie_candidates, nie_check_letter, normalize_nie_prefix};
 
-use std::str::CharIndices;
+pub(crate) use crate::detectors::boundary::{
+    AlnumRunStarts, has_valid_left_boundary, has_valid_right_boundary,
+};
 
 /// Official Spanish Ministry of Interior mod-23 check-letter table.
 ///
@@ -29,48 +31,6 @@ pub(crate) fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
         value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
     }
     Some(value)
-}
-
-/// Returns `true` if `end` is at the end of `input` or followed by a non-alphanumeric character.
-pub(crate) fn has_valid_right_boundary(input: &str, end: usize) -> bool {
-    input
-        .get(end..)
-        .is_some_and(|tail| tail.chars().next().is_none_or(|ch| !ch.is_alphanumeric()))
-}
-
-/// Single-pass zero-allocation iterator over the start byte offset of every
-/// maximal `char::is_alphanumeric()` run in `input`.
-pub(crate) struct AlnumRunStarts<'a> {
-    chars: CharIndices<'a>,
-    in_alnum: bool,
-}
-
-impl<'a> AlnumRunStarts<'a> {
-    /// Creates an iterator over alphanumeric run start offsets in `input`.
-    pub(crate) fn new(input: &'a str) -> Self {
-        Self {
-            chars: input.char_indices(),
-            in_alnum: false,
-        }
-    }
-}
-
-impl Iterator for AlnumRunStarts<'_> {
-    type Item = usize;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        for (byte_offset, ch) in self.chars.by_ref() {
-            if ch.is_alphanumeric() {
-                if !self.in_alnum {
-                    self.in_alnum = true;
-                    return Some(byte_offset);
-                }
-            } else {
-                self.in_alnum = false;
-            }
-        }
-        None
-    }
 }
 
 #[cfg(test)]
