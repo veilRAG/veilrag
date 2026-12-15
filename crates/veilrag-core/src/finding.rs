@@ -44,6 +44,33 @@ impl fmt::Display for DetectorId {
     }
 }
 
+/// Validates a static detector identifier at compile time.
+///
+/// Evaluation occurs strictly inside a `const` block so invalid static IDs fail
+/// compilation and can never panic at runtime.
+macro_rules! detector_id {
+    ($lit:literal) => {
+        const {
+            match $crate::finding::DetectorId::new($lit) {
+                ::core::result::Result::Ok(id) => id,
+                ::core::result::Result::Err($crate::finding::DetectorIdError::Empty) => {
+                    ::core::panic!("detector identifier must not be empty")
+                }
+                ::core::result::Result::Err($crate::finding::DetectorIdError::InvalidStartByte) => {
+                    ::core::panic!("detector identifier must start with an ASCII lowercase letter")
+                }
+                ::core::result::Result::Err($crate::finding::DetectorIdError::InvalidByte {
+                    ..
+                }) => {
+                    ::core::panic!("detector identifier contains an invalid byte")
+                }
+            }
+        }
+    };
+}
+
+pub(crate) use detector_id;
+
 /// Error returned when a detector identifier violates `[a-z][a-z0-9_-]*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectorIdError {
@@ -186,6 +213,14 @@ mod tests {
 
     use super::{DetectorId, DetectorIdError, Finding, ParseSeverityError, Severity};
     use crate::span::Span;
+
+    #[test]
+    fn detector_id_macro_constructs_const_identifier() {
+        const DNI: DetectorId = detector_id!("dni");
+        const COMPLEX: DetectorId = detector_id!("es_dni-v1");
+        assert_eq!(DNI.as_str(), "dni");
+        assert_eq!(COMPLEX.as_str(), "es_dni-v1");
+    }
 
     #[test]
     fn detector_id_validation_accepts_valid_and_rejects_invalid() -> Result<(), DetectorIdError> {
