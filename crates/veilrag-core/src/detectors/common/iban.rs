@@ -185,8 +185,8 @@ impl fmt::Debug for IbanCandidate {
 /// Leading or trailing whitespace, punctuation or any other surrounding text
 /// causes `None` to be returned.
 pub fn normalize_iban(raw: &str) -> Option<String> {
-    let candidate = find_iban_candidates(raw).next()?;
-    if candidate.span().start() != 0 || candidate.span().end() != raw.len() {
+    let candidate = parse_iban_at(raw, 0)?;
+    if candidate.span().end() != raw.len() {
         return None;
     }
     Some(candidate.normalized().to_owned())
@@ -661,5 +661,45 @@ mod tests {
 
         let long_alnum = format!("ES91{}", "A".repeat(4_000));
         assert_eq!(find_iban_candidates(&long_alnum).count(), 0);
+    }
+
+    #[test]
+    fn standalone_normalization_rejects_long_leading_input_without_scanning_it() {
+        let input = format!("{}{}", " ".repeat(1_000_000), ES_NORMALIZED);
+        assert_eq!(normalize_iban(&input), None);
+    }
+
+    #[test]
+    fn compact_and_hyphenated_iban_allow_non_iban_following_tokens() {
+        for input in [
+            "IBAN ES9121000418450200051332 2026",
+            "ES9121000418450200051332 100 EUR",
+            "es91-2100-0418-4502-0005-1332 2026",
+            "ES91 2100 0418 4502 0005 1332-ref",
+        ] {
+            assert_eq!(find_iban_candidates(input).count(), 1, "{input}");
+        }
+        assert_eq!(
+            find_iban_candidates("ES91 2100 0418 4502 0005 1332 1234Z").count(),
+            1
+        );
+        assert_eq!(
+            find_iban_candidates("ES91 2100 0418 4502 0005 1332 0000").count(),
+            0
+        );
+        assert_eq!(
+            find_iban_candidates("ES91-2100-0418-4502-0005-1332-0000").count(),
+            0
+        );
+    }
+
+    #[test]
+    fn candidate_iterator_is_lazy() {
+        assert_eq!(
+            find_iban_candidates("ES91 2100 0418 4502 0005 1332")
+                .take(3)
+                .count(),
+            1
+        );
     }
 }

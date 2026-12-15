@@ -6,9 +6,7 @@ mod nie;
 pub use dni::{DniDetector, dni_check_letter, find_dni_candidates};
 pub use nie::{NieDetector, find_nie_candidates, nie_check_letter, normalize_nie_prefix};
 
-pub(crate) use crate::detectors::boundary::{
-    AlnumRunStarts, has_valid_left_boundary, has_valid_right_boundary,
-};
+pub(crate) use crate::detectors::boundary::{AlnumRunStarts, has_valid_right_boundary};
 
 /// Official Spanish Ministry of Interior mod-23 check-letter table.
 ///
