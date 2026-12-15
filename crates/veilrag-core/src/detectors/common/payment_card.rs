@@ -238,7 +238,7 @@ fn validate_candidate(
     {
         return None;
     }
-    if let Some(guard) = right_separator_guard(bytes, end)
+    if let Some(guard) = right_separator_guard(input, end)
         && separator_continues_chain(guard, separator)
     {
         return None;
@@ -313,8 +313,14 @@ fn ceil_char_boundary(input: &str, mut index: usize) -> usize {
 
 fn left_separator_guard(input: &str, start: usize) -> Option<u8> {
     let bytes = input.as_bytes();
-    let separator_index = start.checked_sub(1)?;
-    let separator = *bytes.get(separator_index)?;
+    let prefix = input.get(..start)?;
+    let (separator_index, separator_char) = prefix.char_indices().next_back()?;
+    let separator = match separator_char {
+        ' ' | '\u{00A0}' | '\u{202F}' => b' ',
+        '-' => b'-',
+        '.' => b'.',
+        _ => return None,
+    };
     let mut cursor = separator_index.checked_sub(1)?;
     if !bytes.get(cursor).is_some_and(|byte| byte.is_ascii_digit()) {
         return None;
@@ -340,14 +346,18 @@ fn left_separator_guard(input: &str, start: usize) -> Option<u8> {
     Some(separator)
 }
 
-fn right_separator_guard(bytes: &[u8], end: usize) -> Option<u8> {
-    let separator = *bytes.get(end)?;
-    let after_separator = bytes.get(end + 1)?;
-    if after_separator.is_ascii_digit() {
-        Some(separator)
-    } else {
-        None
-    }
+fn right_separator_guard(input: &str, end: usize) -> Option<u8> {
+    let mut chars = input.get(end..)?.chars();
+    let separator = match chars.next()? {
+        ' ' | '\u{00A0}' | '\u{202F}' => b' ',
+        '-' => b'-',
+        '.' => b'.',
+        _ => return None,
+    };
+    chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_digit())
+        .then_some(separator)
 }
 
 fn separator_continues_chain(separator: u8, candidate_separator: Option<u8>) -> bool {
@@ -639,6 +649,8 @@ mod tests {
             "4000-0000-0000-0000-0002",
             "45320151128303661234",
             "4532015112830366-12",
+            "4532 0151 1283 0366\u{00A0}1234",
+            "4532 0151 1283 0366\u{202F}1234",
         ] {
             assert_eq!(
                 find_payment_card_candidates(input).count(),

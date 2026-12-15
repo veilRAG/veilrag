@@ -257,7 +257,7 @@ fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
     if !has_valid_right_boundary(input, raw.end) {
         return None;
     }
-    if !passes_longer_number_guard(bytes, raw.start, raw.end, raw.nsn_sep) {
+    if !passes_longer_number_guard(input, raw.start, raw.end, raw.nsn_sep) {
         return None;
     }
     if !raw.prefixed
@@ -417,7 +417,8 @@ fn is_separator(byte: u8) -> bool {
     matches!(byte, b' ' | b'-' | b'.')
 }
 
-fn passes_longer_number_guard(bytes: &[u8], start: usize, end: usize, nsn_sep: Option<u8>) -> bool {
+fn passes_longer_number_guard(input: &str, start: usize, end: usize, nsn_sep: Option<u8>) -> bool {
+    let bytes = input.as_bytes();
     let Some(following) = end.checked_add(1) else {
         return false;
     };
@@ -433,16 +434,8 @@ fn passes_longer_number_guard(bytes: &[u8], start: usize, end: usize, nsn_sep: O
             let prefixed_start = bytes
                 .get(start)
                 .is_some_and(|byte| matches!(*byte, b'+' | b'('));
-            let preceded = !prefixed_start
-                && start >= 2
-                && bytes
-                    .get(start - 2)
-                    .is_some_and(|byte| byte.is_ascii_digit())
-                && bytes.get(start - 1).is_some_and(|byte| is_separator(*byte));
-            let followed = bytes.get(end).is_some_and(|byte| is_separator(*byte))
-                && bytes
-                    .get(following)
-                    .is_some_and(|byte| byte.is_ascii_digit());
+            let preceded = !prefixed_start && has_digit_before_number_separator(input, start);
+            let followed = has_number_separator_before_digit(input, end);
             !preceded && !followed
         }
         None => {
@@ -462,6 +455,34 @@ fn passes_longer_number_guard(bytes: &[u8], start: usize, end: usize, nsn_sep: O
             !preceded && !followed
         }
     }
+}
+
+fn is_grouping_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\u{00A0}' | '\u{202F}')
+}
+
+fn has_digit_before_number_separator(input: &str, start: usize) -> bool {
+    let Some(prefix) = input.get(..start) else {
+        return false;
+    };
+    let mut chars = prefix.chars().rev();
+    let Some(separator) = chars.next() else {
+        return false;
+    };
+    let separator_is_valid = is_grouping_space(separator) || matches!(separator, '-' | '.');
+    separator_is_valid && chars.next().is_some_and(|ch| ch.is_ascii_digit())
+}
+
+fn has_number_separator_before_digit(input: &str, end: usize) -> bool {
+    let Some(suffix) = input.get(end..) else {
+        return false;
+    };
+    let mut chars = suffix.chars();
+    let Some(separator) = chars.next() else {
+        return false;
+    };
+    let separator_is_valid = is_grouping_space(separator) || matches!(separator, '-' | '.');
+    separator_is_valid && chars.next().is_some_and(|ch| ch.is_ascii_digit())
 }
 
 const MAX_PREFIX_LOOKBACK: usize = 64;
@@ -690,7 +711,8 @@ fn has_country_prefix_ending_at(input: &str, min: usize, end: usize) -> bool {
 }
 
 fn is_prefix_gap_char(ch: char) -> bool {
-    (ch.is_whitespace() && !is_vertical_separator(ch)) || matches!(ch, '/' | '-' | '.')
+    (ch.is_whitespace() && !is_vertical_separator(ch))
+        || matches!(ch, '/' | '-' | '.' | '\u{200B}' | '\u{2010}'..='\u{2014}')
 }
 
 fn is_vertical_separator(ch: char) -> bool {
@@ -762,7 +784,7 @@ fn classify_prefix_group_interior(interior: &str) -> PrefixGroupKind {
     let mut second_digit = None;
     let mut all_zeros = true;
     for ch in interior.chars() {
-        if is_prefix_gap_char(ch) || matches!(ch, '(' | ')' | '[' | ']') {
+        if is_prefix_gap_char(ch) || matches!(ch, '(' | ')' | '[' | ']' | '{' | '}') {
             continue;
         }
         if ch == '+' {
@@ -818,8 +840,8 @@ fn has_disqualifying_prefix_before(input: &str, start: usize) -> bool {
                         return false;
                     };
                     match classify_prefix_group_interior(interior) {
-                        PrefixGroupKind::Prefix => return true,
-                        PrefixGroupKind::Trunk | PrefixGroupKind::Other => {
+                        PrefixGroupKind::Prefix | PrefixGroupKind::Trunk => return true,
+                        PrefixGroupKind::Other => {
                             chain_tokens += 1;
                             cursor = open;
                         }
@@ -833,6 +855,25 @@ fn has_disqualifying_prefix_before(input: &str, start: usize) -> bool {
                     return false;
                 }
                 if let Some(open) = find_matching_prefix_open(input, min, index, '[', ']') {
+                    let Some(interior) = input.get((open + 1)..index) else {
+                        return false;
+                    };
+                    match classify_prefix_group_interior(interior) {
+                        PrefixGroupKind::Prefix | PrefixGroupKind::Trunk => return true,
+                        PrefixGroupKind::Other => {
+                            chain_tokens += 1;
+                            cursor = open;
+                        }
+                    }
+                } else {
+                    cursor = index;
+                }
+            }
+            '}' => {
+                if chain_tokens >= MAX_PREFIX_CHAIN_TOKENS {
+                    return false;
+                }
+                if let Some(open) = find_matching_prefix_open(input, min, index, '{', '}') {
                     let Some(interior) = input.get((open + 1)..index) else {
                         return false;
                     };
@@ -1457,5 +1498,41 @@ mod tests {
         assert_eq!(find_spain_phone_candidates("+44\t612345678").count(), 0);
         let trunk = "+44 (\n0) 612345678";
         assert_eq!(find_spain_phone_candidates(trunk).count(), 1);
+    }
+
+    #[test]
+    fn longer_number_and_foreign_prefix_guards_cover_unicode_gaps() {
+        for input in [
+            "123\u{00A0}612 345 678",
+            "612 345 678\u{00A0}999",
+            "34\u{00A0}612 345 678",
+            "0\u{00A0}612 345 678",
+            "612 345 678\u{00A0}0",
+            "123\u{202F}612 345 678",
+            "612 345 678\u{202F}9",
+            "(0) 612 345 678",
+            "(0)612345678",
+            "{0} 612 345 678",
+            "+33 {0} 612 345 678",
+            "+34 {0} 612 345 678",
+            "{+33} 612 345 678",
+            "{+34} 612 345 678",
+            "+33} 612 345 678",
+            "+34} 612 345 678",
+            "+33\u{2010}612 345 678",
+            "+33\u{2011}612 345 678",
+            "+33\u{2012}612 345 678",
+            "+33\u{2013}612 345 678",
+            "+33\u{2014}612 345 678",
+            "+33\u{200B}612 345 678",
+        ] {
+            assert_no_spans(input);
+        }
+
+        assert_spans(
+            "Bonjour\u{00A0}+34 612 345 678",
+            &[(9, 24, "+34 612 345 678")],
+        );
+        assert_spans("x 612 345 678", &[(2, 13, "612 345 678")]);
     }
 }

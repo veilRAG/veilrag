@@ -418,12 +418,16 @@ fn rejects_overlong_tail(input: &str, end: usize, separator: Option<u8>) -> bool
                     .is_some_and(|byte| byte.is_ascii_alphanumeric())
         }
         Some(b' ') => {
-            if bytes.get(end) != Some(&b' ') {
+            let Some(separator) = input.get(end..).and_then(|tail| tail.chars().next()) else {
+                return false;
+            };
+            if !matches!(separator, ' ' | '\u{00A0}' | '\u{202F}') {
                 return false;
             }
+            let digit_start = end + separator.len_utf8();
             let mut digits = 0usize;
             while digits < 4 {
-                match bytes.get(end + 1 + digits) {
+                match bytes.get(digit_start + digits) {
                     Some(byte) if byte.is_ascii_digit() => digits += 1,
                     _ => break,
                 }
@@ -431,7 +435,7 @@ fn rejects_overlong_tail(input: &str, end: usize, separator: Option<u8>) -> bool
             if digits == 0 {
                 return false;
             }
-            let group_end = end + 1 + digits;
+            let group_end = digit_start + digits;
             has_valid_right_boundary(input, group_end)
         }
         _ => false,
@@ -802,6 +806,14 @@ mod tests {
         );
         assert_eq!(
             find_iban_candidates("ES91-2100-0418-4502-0005-1332-0000").count(),
+            0
+        );
+        assert_eq!(
+            find_iban_candidates("ES91 2100 0418 4502 0005 1332\u{00A0}9999").count(),
+            0
+        );
+        assert_eq!(
+            find_iban_candidates("ES91 2100 0418 4502 0005 1332\u{202F}9999").count(),
             0
         );
     }
