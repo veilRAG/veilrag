@@ -1,0 +1,18 @@
+[package]
+name = "veilrag-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "veilrag"
+path = "src/main.rs"
+
+[dependencies]
+veilrag-core = { path = "../veilrag-core" }
+veilrag-extract = { path = "../veilrag-extract" }
+
+[lints]
+workspace = true
