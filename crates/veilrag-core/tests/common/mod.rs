@@ -61,7 +61,12 @@ pub fn read_workspace_fixture(relative_path: &str) -> Result<String, Box<dyn Err
 
 /// Loads and parses `tests/corpus/expected-results/dni.json`.
 pub fn load_dni_corpus() -> Result<ExpectedCorpus, Box<dyn Error>> {
-    let json = read_workspace_fixture("tests/corpus/expected-results/dni.json")?;
+    load_corpus("tests/corpus/expected-results/dni.json")
+}
+
+/// Loads and parses a workspace-relative corpus expectation file.
+pub fn load_corpus(path: &str) -> Result<ExpectedCorpus, Box<dyn Error>> {
+    let json = read_workspace_fixture(path)?;
     parse_expected_corpus(&json).map_err(Into::into)
 }
 
