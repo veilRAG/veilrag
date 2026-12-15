@@ -140,6 +140,25 @@ fn has_hidden_right_adjacency(input: &str, end: usize) -> bool {
     })
 }
 
+fn is_disallowed_control(ch: char) -> bool {
+    ch.is_control() && !ch.is_whitespace()
+}
+
+fn has_disallowed_control_left_adjacency(input: &str, start: usize) -> bool {
+    input.get(..start).is_none_or(|prefix| {
+        prefix
+            .chars()
+            .next_back()
+            .is_some_and(is_disallowed_control)
+    })
+}
+
+fn has_disallowed_control_right_adjacency(input: &str, end: usize) -> bool {
+    input
+        .get(end..)
+        .is_none_or(|tail| tail.chars().next().is_some_and(is_disallowed_control))
+}
+
 fn is_email_trigger(bytes: &[u8], at: usize) -> bool {
     if bytes.get(at) != Some(&b'@') {
         return false;
@@ -183,6 +202,9 @@ fn match_email_at(input: &str, at: usize) -> Option<Span> {
     if has_hidden_left_adjacency(input, local_start) {
         return None;
     }
+    if has_disallowed_control_left_adjacency(input, local_start) {
+        return None;
+    }
     if local_start > 0 && matches!(bytes.get(local_start - 1), Some(b'.' | b'@')) {
         return None;
     }
@@ -214,6 +236,9 @@ fn match_email_at(input: &str, at: usize) -> Option<Span> {
         return None;
     }
     if has_hidden_right_adjacency(input, raw_end) {
+        return None;
+    }
+    if has_disallowed_control_right_adjacency(input, raw_end) {
         return None;
     }
     if bytes.get(raw_end) == Some(&b'@') {
@@ -472,6 +497,41 @@ mod tests {
                     "unexpected email candidate in {input:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn find_email_candidates_rejects_non_whitespace_control_truncation() {
+        for control in ['\0', '\u{0007}', '\u{001B}', '\u{007F}', '\u{0090}'] {
+            for input in [
+                format!("alice@example.co{control}m"),
+                format!("ali{control}ce@example.com"),
+                format!("{control}alice@example.com"),
+                format!("alice@example.com{control}evil"),
+                format!("alice@example.com{control}"),
+                format!("alice@example.com.{control}evil"),
+            ] {
+                assert_eq!(
+                    find_email_candidates(&input).count(),
+                    0,
+                    "unexpected email candidate in {input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn find_email_candidates_preserves_whitespace_control_delimiters() {
+        for separator in ["\t", "\n", "\r\n", "\u{000B}", "\u{000C}", "\u{0085}"] {
+            let input = format!("alice@example.com{separator}evil");
+            let spans: Vec<(usize, usize, Option<&str>)> = find_email_candidates(&input)
+                .map(|span| (span.start(), span.end(), span.slice(&input)))
+                .collect();
+            assert_eq!(
+                spans,
+                vec![(0, 17, Some("alice@example.com"))],
+                "input: {input:?}"
+            );
         }
     }
 

@@ -248,6 +248,9 @@ fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
     if raw.is_plus && raw.start.checked_sub(1).and_then(|index| bytes.get(index)) == Some(&b'+') {
         return None;
     }
+    if has_plus_prefix_before(input, raw.start) {
+        return None;
+    }
     if !raw.prefixed && raw.start > 0 && bytes.get(raw.start - 1) == Some(&b'.') {
         return None;
     }
@@ -257,7 +260,10 @@ fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
     if !passes_longer_number_guard(bytes, raw.start, raw.end, raw.nsn_sep) {
         return None;
     }
-    if !raw.prefixed && has_international_prefix_before(input, raw.start) {
+    if !raw.prefixed
+        && (has_international_prefix_before(input, raw.start)
+            || has_disqualifying_prefix_before(input, raw.start))
+    {
         return None;
     }
     let valid_leading = raw
@@ -459,6 +465,7 @@ fn passes_longer_number_guard(bytes: &[u8], start: usize, end: usize, nsn_sep: O
 }
 
 const MAX_PREFIX_LOOKBACK: usize = 64;
+const MAX_PREFIX_CHAIN_TOKENS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParenthesizedPrefix {
@@ -674,6 +681,188 @@ fn has_country_prefix_ending_at(input: &str, min: usize, end: usize) -> bool {
     false
 }
 
+fn is_prefix_gap_char(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '/' | '-' | '.')
+}
+
+fn prev_prefix_char(input: &str, min: usize, cursor: usize) -> Option<(usize, char)> {
+    if cursor <= min {
+        return None;
+    }
+    let prefix = input.get(min..cursor)?;
+    let (offset, ch) = prefix.char_indices().next_back()?;
+    Some((min + offset, ch))
+}
+
+fn skip_prefix_gaps_back_chars(input: &str, min: usize, mut cursor: usize) -> usize {
+    while let Some((index, ch)) = prev_prefix_char(input, min, cursor) {
+        if !is_prefix_gap_char(ch) {
+            break;
+        }
+        cursor = index;
+    }
+    cursor
+}
+
+fn has_plus_prefix_before(input: &str, start: usize) -> bool {
+    let min = prefix_lookback_start(input, start);
+    let cursor = skip_prefix_gaps_back_chars(input, min, start);
+    prev_prefix_char(input, min, cursor).is_some_and(|(_, ch)| ch == '+')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixGroupKind {
+    Prefix,
+    Trunk,
+    Other,
+}
+
+fn find_matching_prefix_open(
+    input: &str,
+    min: usize,
+    close_index: usize,
+    open: char,
+    close: char,
+) -> Option<usize> {
+    let mut cursor = close_index.checked_add(close.len_utf8())?;
+    let mut depth = 0usize;
+    while let Some((index, ch)) = prev_prefix_char(input, min, cursor) {
+        if ch == close {
+            depth = depth.checked_add(1)?;
+        } else if ch == open {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+        cursor = index;
+    }
+    None
+}
+
+fn classify_prefix_group_interior(interior: &str) -> PrefixGroupKind {
+    let mut saw_plus = false;
+    let mut digit_count = 0usize;
+    let mut first_digit = None;
+    let mut second_digit = None;
+    let mut all_zeros = true;
+    for ch in interior.chars() {
+        if is_prefix_gap_char(ch) || matches!(ch, '(' | ')' | '[' | ']') {
+            continue;
+        }
+        if ch == '+' {
+            saw_plus = true;
+            continue;
+        }
+        if !ch.is_ascii_digit() {
+            return PrefixGroupKind::Other;
+        }
+        let byte = ch as u8;
+        if digit_count == 0 {
+            first_digit = Some(byte);
+        } else if digit_count == 1 {
+            second_digit = Some(byte);
+        }
+        digit_count += 1;
+        if byte != b'0' {
+            all_zeros = false;
+        }
+    }
+    if digit_count == 0 {
+        return PrefixGroupKind::Other;
+    }
+    if saw_plus {
+        return PrefixGroupKind::Prefix;
+    }
+    if all_zeros {
+        return PrefixGroupKind::Trunk;
+    }
+    if digit_count >= 3 && first_digit == Some(b'0') && second_digit == Some(b'0') {
+        return PrefixGroupKind::Prefix;
+    }
+    PrefixGroupKind::Other
+}
+
+fn has_disqualifying_prefix_before(input: &str, start: usize) -> bool {
+    let min = prefix_lookback_start(input, start);
+    let mut cursor = start;
+    let mut chain_tokens = 0usize;
+    loop {
+        cursor = skip_prefix_gaps_back_chars(input, min, cursor);
+        let Some((index, ch)) = prev_prefix_char(input, min, cursor) else {
+            return false;
+        };
+        match ch {
+            '+' => return true,
+            ')' => {
+                if chain_tokens >= MAX_PREFIX_CHAIN_TOKENS {
+                    return false;
+                }
+                if let Some(open) = find_matching_prefix_open(input, min, index, '(', ')') {
+                    let Some(interior) = input.get((open + 1)..index) else {
+                        return false;
+                    };
+                    match classify_prefix_group_interior(interior) {
+                        PrefixGroupKind::Prefix => return true,
+                        PrefixGroupKind::Trunk | PrefixGroupKind::Other => {
+                            chain_tokens += 1;
+                            cursor = open;
+                        }
+                    }
+                } else {
+                    cursor = index;
+                }
+            }
+            ']' => {
+                if chain_tokens >= MAX_PREFIX_CHAIN_TOKENS {
+                    return false;
+                }
+                if let Some(open) = find_matching_prefix_open(input, min, index, '[', ']') {
+                    let Some(interior) = input.get((open + 1)..index) else {
+                        return false;
+                    };
+                    match classify_prefix_group_interior(interior) {
+                        PrefixGroupKind::Prefix | PrefixGroupKind::Trunk => return true,
+                        PrefixGroupKind::Other => {
+                            chain_tokens += 1;
+                            cursor = open;
+                        }
+                    }
+                } else {
+                    cursor = index;
+                }
+            }
+            '0'..='9' => {
+                let mut token_start = index;
+                while let Some((previous_index, previous_ch)) =
+                    prev_prefix_char(input, min, token_start)
+                    && previous_ch.is_ascii_digit()
+                {
+                    token_start = previous_index;
+                }
+                let Some(token) = input.get(token_start..cursor) else {
+                    return false;
+                };
+                if token.len() > 5 {
+                    return false;
+                }
+                if !has_valid_left_boundary(input, token_start) {
+                    return false;
+                }
+                if token.starts_with("00") {
+                    return true;
+                }
+                if chain_tokens >= MAX_PREFIX_CHAIN_TOKENS {
+                    return false;
+                }
+                chain_tokens += 1;
+                cursor = token_start;
+            }
+            _ => return false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SpainPhoneDetector, find_spain_phone_candidates, normalize_spain_phone};
@@ -870,6 +1059,110 @@ mod tests {
         ] {
             assert_no_spans(input);
             assert_eq!(normalize_spain_phone(input), None, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn find_spain_phone_candidates_rejects_foreign_e164_and_malformed_spanish_prefix_leaks() {
+        for input in [
+            "+612345678",
+            "+61 234 5678",
+            "+712345678",
+            "+812345678",
+            "+912345678",
+            "+91-234-5678",
+            "+0034612345678",
+            "+0034 612 345 678",
+            "+ 0034 612345678",
+            "+34) 612345678",
+            "+34)612345678",
+            "0034) 612345678",
+            "0034)612345678",
+            "((+34)) 612345678",
+            "((+34))612345678",
+            "((0034)) 612345678",
+            "00 (34) 612345678",
+            "00 (34) 612 345 678",
+            "+34\u{00A0}612345678",
+            "+34\u{00A0}612 345 678",
+            "0034\u{00A0}612345678",
+            "+ 612345678",
+            "00 (33) 612345678",
+            "00 (33) 612 345 678",
+            "00 (33)612345678",
+            "00(33) 612345678",
+            "+33\u{00A0}612345678",
+            "+33\u{00A0}612 345 678",
+            "+33\u{00A0}(0)\u{00A0}612345678",
+            "0033\u{00A0}612345678",
+            "00\u{00A0}33 612345678",
+            "+33 [0] 612345678",
+            "+44 [0] 712345678",
+            "0033 [0] 612345678",
+            "+34 [0] 612345678",
+            "[0] 612345678",
+            "[0]612345678",
+        ] {
+            assert_no_spans(input);
+            assert_eq!(normalize_spain_phone(input), None, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn find_spain_phone_candidates_preserves_actual_spanish_prefixed_forms() {
+        for input in [
+            "0034612345678",
+            "0034 612 345 678",
+            "0034-612-345-678",
+            "0034.612.345.678",
+            "+34612345678",
+            "+34 612 345 678",
+            "+34-612-345-678",
+            "+34.612.345.678",
+            "(+34)612345678",
+            "(+34) 612 345 678",
+            "(+34)-612-345-678",
+            "00 34 612 345 678",
+            "00-34-612-345-678",
+            "00 34-612-345-678",
+            "00-34 612 345 678",
+        ] {
+            let spans: Vec<(usize, usize, Option<&str>)> = find_spain_phone_candidates(input)
+                .map(|span| (span.start(), span.end(), span.slice(input)))
+                .collect();
+            assert_eq!(
+                spans,
+                vec![(0, input.len(), Some(input))],
+                "input={input:?}"
+            );
+        }
+
+        for input in [
+            "Tel 0034 612 345 678",
+            "Tel +34 612 345 678",
+            "Tel (+34) 612 345 678",
+            "Tel 00 34 612 345 678",
+        ] {
+            assert_eq!(
+                find_spain_phone_candidates(input).count(),
+                1,
+                "input={input:?}"
+            );
+        }
+
+        let adjacent_cases: &[(&str, (usize, usize, &str))] = &[
+            ("+34 612 345 678 912345678", (16, 25, "912345678")),
+            ("612 345 678 912345678", (12, 21, "912345678")),
+            ("(+34) 612 345 678 912345678", (18, 27, "912345678")),
+        ];
+        for &(input, expected) in adjacent_cases {
+            let spans: Vec<(usize, usize, Option<&str>)> = find_spain_phone_candidates(input)
+                .map(|span| (span.start(), span.end(), span.slice(input)))
+                .collect();
+            assert!(
+                spans.contains(&(expected.0, expected.1, Some(expected.2))),
+                "input={input:?} spans={spans:?}"
+            );
         }
     }
 
@@ -1082,6 +1375,12 @@ mod tests {
 
         let long_digits = "6123456780".repeat(10_000);
         assert_eq!(find_spain_phone_candidates(&long_digits).count(), 0);
+
+        let malformed_prefixes = "+34) 612345678 ".repeat(2_000);
+        assert_eq!(find_spain_phone_candidates(&malformed_prefixes).count(), 0);
+
+        let foreign_e164 = "+612345678 ".repeat(2_000);
+        assert_eq!(find_spain_phone_candidates(&foreign_e164).count(), 0);
     }
 
     #[test]
