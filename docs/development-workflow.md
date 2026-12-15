@@ -42,6 +42,7 @@ For documentation changes, check links, IDs, examples and consistency with the p
 3. Mark each criterion **PASS**, **FAIL** or **BLOCKED**. PASS requires evidence for the entire criterion. Record the observed mismatch for FAIL and the missing prerequisite for BLOCKED.
 4. Apply the [Definition of Done](testing-strategy.md#t0010-definition-of-done). Record evidence in the change description or a task report. Only check passing items. Leave the parent open while any criterion is unresolved.
 5. Summarize what changed, how it was verified, which improvements were applied and what remains. Keep implementation, local verification and hosted verification distinct.
+6. Open a pull request for the implemented feature once verification is complete. Include a brief description of what was done (summary of changes, verification evidence and any limitations or follow-ups), omitting raw sensitive inputs and private paths. If the environment cannot open a pull request, report the limitation clearly.
 
 ## Example from T01
 
