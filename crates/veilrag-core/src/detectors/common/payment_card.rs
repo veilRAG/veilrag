@@ -210,7 +210,13 @@ fn validate_candidate(
     if bytes.get(start) == Some(&b'0') {
         return None;
     }
-    if preceded_by_iban_group_prefix(input, start) {
+    let card_digits = input
+        .as_bytes()
+        .get(start..end)?
+        .iter()
+        .filter(|byte| byte.is_ascii_digit())
+        .count();
+    if preceded_by_iban_group_prefix(input, start, card_digits) {
         return None;
     }
 
@@ -232,7 +238,7 @@ fn validate_candidate(
     Span::new(input, start, end).ok()
 }
 
-fn preceded_by_iban_group_prefix(input: &str, start: usize) -> bool {
+fn preceded_by_iban_group_prefix(input: &str, start: usize, card_digits: usize) -> bool {
     let bytes = input.as_bytes();
     let Some(prefix_start) = start.checked_sub(10) else {
         return false;
@@ -258,15 +264,21 @@ fn preceded_by_iban_group_prefix(input: &str, start: usize) -> bool {
 
     let separator_ok =
         matches!(first_separator, b' ' | b'-') && second_separator == first_separator;
+    let country_bytes = [country_high, country_low];
     let country_ok = country_high.is_ascii_alphabetic() && country_low.is_ascii_alphabetic();
     let check_digits_ok = check_high.is_ascii_digit() && check_low.is_ascii_digit();
     let bank_code_ok = [bank0, bank1, bank2, bank3]
         .iter()
         .all(|byte| byte.is_ascii_alphanumeric());
+    let country_length_ok = std::str::from_utf8(&country_bytes)
+        .ok()
+        .and_then(super::iban::iban_country_length)
+        .is_some_and(|length| length == 8 + card_digits);
     separator_ok
         && country_ok
         && check_digits_ok
         && bank_code_ok
+        && country_length_ok
         && has_valid_left_boundary(input, prefix_start)
 }
 
@@ -600,6 +612,14 @@ mod tests {
         assert!(report.is_complete());
         assert_eq!(report.candidates_evaluated(), 1);
         assert_eq!(report.findings().len(), 1);
+
+        let non_iban = scanner.scan("ID01 VISA 4532 0151 1283 0366")?;
+        assert!(non_iban.is_complete());
+        assert_eq!(non_iban.findings().len(), 1);
+        assert_eq!(
+            non_iban.findings()[0].detector_id().as_str(),
+            "payment_card"
+        );
         assert_eq!(report.findings()[0].span().as_range(), 6..25);
         Ok(())
     }
