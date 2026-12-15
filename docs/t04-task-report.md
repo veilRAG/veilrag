@@ -28,10 +28,11 @@
 - `cargo test --workspace --locked` — PASS; 73 core unit tests, 16 scanner API tests, 12 Spain integration tests, 3 common detector integration tests, and 5 CLI tests (109 total; zero failures).
 - `git diff --check` — PASS.
 - Hosted CI, coverage/mutation tools, and CLI scan E2E are not applicable/available for this core-only task and remain unclaimed.
+- Independent mechanical verification: OpenCode Go DeepSeek V4.1 Flash 1214 on Windows 11 Core `10.0.26200`, `x86_64-pc-windows-msvc`; Rust/cargo `1.100.1`, rustfmt `1.11.0-stable`, Clippy `0.1.100`. Reproduced all four workspace commands above plus `git diff --check`: **PASS**, 109 passed, 0 failed, clean worktree. The runtime exposed no effort selector, so max reasoning effort could not be independently verified. The reviewed code snapshot was `cd194d5f27492910be5c762b0e6d3342a2c49f20`; subsequent `0a03758` changes only this report.
 
 ## Review and next action
 
 - Candidate judge for IBAN: Gemini 4 Neon, high; selected DeepSeek for contract fidelity and registry coverage, adopted O(1) standalone normalization and added regressions.
 - Candidate judge for phone: Gemini 4 Neon, high; selected DeepSeek after testing 89 adversarial cases; applied its boundary and prefix fixes with regression tests.
-- Independent mechanical verification, black-box validation, and privacy/regression review are running against integrated revision `cd194d5f27492910be5c762b0e6d3342a2c49f20`.
+- Independent mechanical verification passed as above. Black-box validation and privacy/regression review are still running against integrated code revision `cd194d5f27492910be5c762b0e6d3342a2c49f20`.
 - Do not close checklist items or open the PR until those reviews return and any findings are resolved.
