@@ -1,0 +1,35 @@
+{
+  "corpus_version": "0.1.0-dev",
+  "fixtures": [
+    {
+      "id": "dni_valid",
+      "path": "tests/corpus/dni/valid.txt",
+      "format": "txt",
+      "provenance": "synthetic:t00.4-first-demo",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 3,
+          "end": 12
+        }
+      ]
+    },
+    {
+      "id": "dni_wrong_letter",
+      "path": "tests/corpus/dni/wrong_letter.txt",
+      "format": "txt",
+      "provenance": "synthetic:t03.1-wrong-letter",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "dni_embedded",
+      "path": "tests/corpus/dni/embedded.txt",
+      "format": "txt",
+      "provenance": "synthetic:t03.1-embedded-token",
+      "expected_completeness": "complete",
+      "findings": []
+    }
+  ]
+}
