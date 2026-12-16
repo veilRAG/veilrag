@@ -30,7 +30,7 @@ Classify risk once per requested scope using the highest affected risk. Low cove
 
 Plan zero Gemini assignments for low risk, one for medium and two for high or critical risk. Reserve one additional Neon assignment at high effort for a specific unresolved critical risk and record why it is needed. Never switch to Gemini automatically when Astra or DeepSeek is unavailable. Keep all independent roles separate even when they use the same model.
 
-For every OpenCode Go assignment, select the highest reasoning effort supported by that exact model in T3. Check each model separately and record the selected effort. If reasoning is fixed or the provider exposes no selector, report that limitation and use the available setting without claiming a verified maximum.
+For OpenCode Go, use low effort for mechanical verification and medium for routine implementation, tests, fixtures and reviews. Use the highest available effort for complex designs, high or critical risk analysis and competing implementations. Check each model's supported settings in T3 and record the actual effort. If the requested level is unavailable, use the provider default and report the limitation.
 
 Use provider defaults where effort is unspecified. On missing access or rate limits, report the affected role, use only a listed fallback or explicit user override, and leave unsupported steps open. Never silently substitute models or treat self-review as independent validation.
 
@@ -52,16 +52,16 @@ Use these v0.1.0 defaults for requested checklist work. Each number is a subtask
 | T02 | 1-4 | 5 | — |
 | T03 | 1-2, 4-6 | 3 | — |
 | T04 | 1, 3, 5 | 2, 4 | — |
-| T05 | 1, 4, 8 | 5, 7 | 2, 3, 6 |
-| T06 | 1, 2, 4 | 3, 5 | — |
+| T05 | 1, 4, 5, 8 | 2, 7 | 3, 6 |
+| T06 | 1, 2, 4, 5 | 3 | — |
 | T07 | 1-6 | — | — |
-| T08 | 1, 3, 4 | 2, 5, 7 | 6, 8 |
+| T08 | 1, 3, 4, 7 | 2, 5, 6 | 8 |
 | T09 | 1-4 | — | — |
 | T10 | 1-8 | — | — |
 
 For example, T04.2 compares two ways to normalize IBANs while preserving source spans. T04.3 uses one implementation of the specified mod-97 algorithm. T05.6 compares three approaches to symlink containment.
 
-Honor an explicit user count first. Otherwise, use the table for the listed scope and the rubric for new or changed work. Record the count and rationale in the plan. If only one meaningful approach remains after reconciliation, avoid duplicate work and explain the adjustment. Missing providers follow the fallback rules above.
+Honor an explicit user count first. Otherwise, treat the table as a ceiling and use the rubric for new or changed work. Before launching competitors, name the distinct approaches and the test or measurement that can distinguish them. Use one candidate if there is no meaningful comparison. Add Kimi only for a third distinct approach to a critical risk. Record the count and rationale in the plan. Skip candidate judging for single solutions and retain all independent checks. Missing providers follow the fallback rules above.
 
 ## Reuse implementation context
 
