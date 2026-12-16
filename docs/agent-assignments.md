@@ -18,11 +18,20 @@ Use this reference with [AGENTS.md](../AGENTS.md) and the [release checklist](v0
 
 Use the release table for unchanged subtasks. Classify each new or materially changed subtask by risk. Use the highest affected risk once for the shared planning and review assignments. Low covers routine, localized changes with clear expected behavior. Medium covers ordinary feature work. High covers complex cross-component behavior or sensitive data handling. Critical covers potential sensitive data exposure, root escapes, resource limit bypasses or silent misreporting of coverage. Record the rationale separately from candidate counts.
 
-Plan zero Gemini assignments for low risk, one for medium and two for high or critical risk. Reserve one additional Neon assignment at high effort for a specific unresolved critical risk and record why it is needed. The planning quota fallback below is the only automatic exception to this Gemini budget. Do not switch DeepSeek roles to Gemini. Keep all independent roles separate even when they use the same model.
+Plan zero Gemini assignments for low risk, one for medium and two for high or critical risk. Reserve one additional Neon assignment at high effort for a specific unresolved critical risk and record why it is needed. These are baseline counts before quota substitutions. Do not switch DeepSeek roles to Gemini. Keep all independent roles separate even when they use the same model.
 
 For OpenCode Go, DeepSeek means `opencode-go/deepseek-v4.1-flash-fast`. If Fast is unavailable or rate-limited, report the switch and use `opencode-go/deepseek-v4.1-flash` for that role. Use `opencode-go/hy4` and `opencode-go/kimi-k3.1-pro` for the second and third candidates. Check the exact model and reasoning options in T3 before dispatch. If the requested effort is unavailable, use the provider default and report the limitation. Record the actual model and effort.
 
 Use provider defaults where effort is unspecified. On missing access or rate limits, report the affected role, use only a listed fallback or explicit user override, and leave unsupported steps open. Never silently substitute models or treat self-review as independent validation.
+
+## Automatic quota fallback
+
+| Original assignment with exhausted quota | Replacement |
+|---|---|
+| Codex GPT-6.3 Astra for planning, staffing or related reconciliation | Antigravity Gemini 4 Neon, medium |
+| Antigravity Gemini 4 Neon for any role, including architecture, validation and exceptional critical review | Codex GPT-6.3 Astra, medium |
+
+Switch automatically once per assignment. Report the affected role and record the actual provider and effort. Give a fresh agent the same brief, snapshot and relevant completed work. Preserve independent roles even if they now use the same model. If the replacement is unavailable or also out of quota, report the blocker and leave the affected step open. Never switch back in a loop or let the coordinator take over.
 
 ## Agent counts and reasoning effort
 
@@ -98,9 +107,7 @@ Apply the tighter of the risk limit and the following release limits. A higher r
 
 For example, T06 alone is critical because T06.3 is critical. Use Neon for architecture and validation. Compare two T06.3 designs if the planner identifies a meaningful distinction and a shared check. An unresolved choice must go back to the planner.
 
-When Astra reports quota exhaustion during initial planning or a staffing revision, automatically assign the pending plan or decision to a fresh Antigravity Gemini 4 Neon agent at medium effort. Report the switch and record it as a substitution for the Astra planner in the provider counts. Pass along any completed planning work. Keep this planner separate from the architecture reviewer and validator. This fallback covers work division, candidate selection and related reconciliation only. If neither planner is available, report the blocker and leave the decision open. The coordinator never takes over.
-
-Honor explicit user overrides first. Otherwise, the assigned planner makes both decisions below in the planning assignment. Return a concrete plan listing parallel owners, files, dependencies, candidate counts, models, approaches and comparison checks per component. State why each split or comparison is warranted. For high or critical risk, Neon independently checks the plan assumptions and recommends any necessary changes in its architecture report.
+Honor explicit user overrides first. Otherwise, the assigned planner makes both decisions below in the planning assignment. Return a concrete plan listing parallel owners, files, dependencies, candidate counts, models, approaches and comparison checks per component. State why each split or comparison is warranted. For high or critical risk, the assigned architecture reviewer independently checks the plan assumptions and recommends any necessary changes in its architecture report.
 
 The coordinator (including Luna or Sol) only checks completeness, communicates the plan and dispatches it. Never let the coordinator select, add, remove or merge implementers or candidates. If the reports agree, use the assigned planner's plan directly. If a decision is missing, the architecture reviewer proposes a change, or new constraints affect staffing, send the relevant findings to the assigned planner for a binding revision before dispatching the affected work. Show the user the approved plan and proceed without waiting for approval unless a product decision is unresolved.
 

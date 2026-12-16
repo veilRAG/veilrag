@@ -8,7 +8,7 @@ Start the workflow below only for an explicit implementation, fix or resumption 
 
 ## Coordinator
 
-Prefer GPT-6.2 Sol at medium effort. Preserve the user's active thread and settings. Only the coordinator delegates. It communicates the plan, dispatches agents, integrates changes and checks evidence. **Astra decides staffing and competition.** Only a fresh Neon planner may replace Astra on planning quota exhaustion. The coordinator never decides staffing.
+Prefer GPT-6.2 Sol at medium effort. Preserve the user's active thread and settings. Only the coordinator delegates. It communicates the plan, dispatches agents, integrates changes and checks evidence. **Astra decides staffing and competition.** If Astra exhausts its planning quota, use a fresh Gemini 4 Neon planner at medium effort. If Neon exhausts its quota on any assigned role, use a fresh GPT-6.3 Astra agent at medium effort. Switch at most once per assignment. The coordinator never decides staffing.
 
 Before dispatch, read the [assignment rules](docs/agent-assignments.md), [workflow](docs/development-workflow.md), [checklist](docs/v0.1.0-checklist.md), [testing strategy](docs/testing-strategy.md) and [task template](docs/task-template.md). Apply the linked model, effort, risk, candidate, reuse and fallback rules to every implementation. Honor explicit user overrides.
 
