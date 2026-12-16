@@ -138,4 +138,23 @@ On the DeepSeek mapping and JSON snapshot, each CSV/dotenv pair passed six focus
 | Hy4 | 11 CLI pass. Test compilation needs a `ParseLimits::default()` test adapter | 33 focused extract and 11 CLI pass after isolating absent-registry test | 28 focused extract and 11 CLI pass with absent-registry adjustment and test-only error trait |
 | Kimi | 9 focused extract and 11 CLI pass | Production and test compilation blocked by `SegmentBudget` and test default limits constant | 9 focused extract and 11 CLI pass |
 
-JSON swaps used the Hy4 CSV/dotenv pair. Only adjacent parser files and mechanical registration or test-only overlays changed in the worktrees. Every applicable binary run filters the positive NUSS case pending CLI registration. The judge has all nine combinations for comparison. No winner has been integrated.
+JSON swaps used the Hy4 CSV/dotenv pair. Only adjacent parser files and mechanical registration or test-only overlays changed in the worktrees. Each isolated binary run filtered the positive NUSS case because those snapshots preceded CLI registration.
+
+## Independent candidate decision
+
+Gemini 4 Neon medium evaluated all candidates on `00881b4`, with the shared baseline and matrix above. Performance received no score because runtime latency, throughput, and peak memory were unmeasured. The remaining documented weights were normalized equally for each candidate.
+
+| Component | Independent selection | Normalized scores and result |
+| --- | --- | --- |
+| CIF | `b3a897f`, integrated as `77de8e3` | 9.39 vs 8.72. Selected implementation suppresses repeated overlapping CIF interpretations and preserves a valid candidate after a failed checksum. |
+| Personal NIF | `aaa444b`, integrated as `3f242c0` | 9.39 vs 9.22. Checked range arithmetic and stronger fused-chain coverage. |
+| Mapping | `8e34e89` as correction input | 7.86 vs 7.00 among streaming options. `cf33036` rejected for materializing the full file before scan and breaking early consumer stop. No unmodified mapping qualifies for integration. |
+| JSON | `f21c0c7` parser only, integrated as `5d8bb46` | 9.50 vs 8.78. `7fce8aa` rejected for production coupling to a non-contract type and intermediate decoded storage without wiping. `f3fa9d9` charges escape metadata across the whole file rather than per live segment. |
+| CSV | `7a51059`, integrated as `e6435e4` | 9.39 vs 8.94. Correctly distinguishes an artificial byte cap splitting CRLF from malformed true EOF. |
+| Dotenv | `df588c2`, integrated as `8378c78` | 9.28 vs 8.61. Commits values at the validated line boundary, including inline comments, and handles split CRLF. |
+
+The mandatory mapping correction covers wiped replacement of sensitive allocations, reuse of wiped scratch, enforcement of the segment cap, and actual checkpoint capacity bounded independently of logical charges. Count escape checkpoints only and preserve the original source for mapping validation. A fresh implementation assignment is working on the correction from `5d8bb46`; independent qualification remains pending.
+
+Coordinator commit `29ce564` registers CIF, NIF and NUSS with their thresholds and adds their counts to totals. The three count rows are rendered when nonzero, preserving the existing summary layout for other files. The focused binary verified NUSS detection and mutation rejection and the CIF/NIF difference at the High threshold. Format, locked Clippy, locked build, and the 287 currently applicable workspace tests passed. Eleven structured cases were filtered at this intermediate revision, including nine CLI cases and two fixture tests. Re-run the unfiltered suite after mapping integration.
+
+The distinct failures found in candidate comparison include premature dotenv commits, incorrect CSV truncation status, unbounded live decoded segments, non-contract JSON coupling, and cross-segment metadata charging. OpenCode and Antigravity quota deltas, comparable elapsed candidate time, and observed resource differences remain unmeasured.
