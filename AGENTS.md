@@ -26,7 +26,7 @@ The user chooses the active thread model and can override any assignment. Prefer
 | Independent black-box validation | Fresh DeepSeek V4.1 Flash 1214 agent for low risk, fresh Gemini 4 Neon agent at medium for medium, high and critical risk |
 | Independent improvement, privacy and regression review | Fresh DeepSeek V4.1 Flash 1214 agent |
 
-Classify risk once per requested scope using the highest affected risk. Low covers routine, localized changes with clear expected behavior. Medium covers ordinary feature work. High covers complex cross-component behavior or sensitive data handling. Critical covers the failure modes in the three-candidate rubric below. Record the rationale separately from candidate counts.
+Classify each affected subtask by risk. Use the highest affected risk once for the shared planning and review assignments. Low covers routine, localized changes with clear expected behavior. Medium covers ordinary feature work. High covers complex cross-component behavior or sensitive data handling. Critical covers potential sensitive data exposure, root escapes, resource limit bypasses or silent misreporting of coverage. Record the rationale separately from candidate counts.
 
 Plan zero Gemini assignments for low risk, one for medium and two for high or critical risk. Reserve one additional Neon assignment at high effort for a specific unresolved critical risk and record why it is needed. Never switch to Gemini automatically when Astra or DeepSeek is unavailable. Keep all independent roles separate even when they use the same model.
 
@@ -49,7 +49,7 @@ Count delegated assignments across the whole requested scope, excluding the exis
 | Independent black-box validator | 1 | DeepSeek medium for low risk, Neon medium otherwise |
 | Independent improvement, privacy and regression reviewer | 1 | DeepSeek medium, maximum for high/critical risk analysis |
 
-Risk changes the provider allocation, independently of the number of implementation candidates.
+Scope risk determines the shared provider allocation. Each subtask's own risk limits its candidates. A critical sibling never increases another subtask's candidate count.
 
 | Scope risk | Astra assignments | Neon assignments | OpenCode assignments with one implementer | Total delegated assignments |
 |---|---|---|---|---|
@@ -64,11 +64,12 @@ For two implementation candidates, add one Hy4 implementer and one DeepSeek judg
 
 Count independent solutions to the same subtask. Exclude planners, reviewers and verifiers. For a parent task, classify each component separately. Keep one integration owner per component. Direct requests above never enter this selection process.
 
-| Candidates | When to use | Models |
+| Subtask risk | Allowed candidates | Model order |
 |---|---|---|
-| 1 | A single clear approach, such as a standard checksum, configuration, fixtures, tests or a localized fix | DeepSeek V4.1 Flash 1214 |
-| 2 | Two plausible designs with measurable trade-offs in correctness, parsing, resource use or maintainability | DeepSeek V4.1 Flash 1214 + Hy4 |
-| 3 | Distinct designs for a critical boundary where failure could expose sensitive data, escape the input root, bypass resource limits or silently misreport coverage | DeepSeek V4.1 Flash 1214 + Hy4 + Kimi K3.1 Pro |
+| Low | 1 | DeepSeek V4.1 Flash 1214 |
+| Medium | 1 | DeepSeek V4.1 Flash 1214 |
+| High | 1 or 2 | DeepSeek, then Hy4 |
+| Critical | 1, 2 or 3 | DeepSeek, then Hy4, then Kimi K3.1 Pro |
 
 | Candidate count | Implementer assignments | Judge assignments | Other delegated roles | Total delegated assignments | Including existing coordinator |
 |---|---|---|---|---|---|
@@ -76,26 +77,36 @@ Count independent solutions to the same subtask. Exclude planners, reviewers and
 | 2 | 2 | 1 | 5 | 8 | 9 |
 | 3 | 3 | 1 | 5 | 9 | 10 |
 
-Use these v0.1.0 defaults for requested checklist work. Each number is a subtask suffix, so 2 in row T04 means T04.2. Ranges are inclusive. T00 is the shared testing strategy. Do not reopen completed work.
+## v0.1.0 subtask risk and candidate limits
 
-| Task | One candidate | Two candidates | Three candidates | Grouped implementers | Delegated assignments |
-|---|---|---|---|---|---|
-| T01 | 1-7 | — | — | 1 | 6 |
-| T02 | 1-4 | 5 | — | 2 | 8 |
-| T03 | 1-2, 4-6 | 3 | — | 2 | 8 |
-| T04 | 1, 3, 5 | 2, 4 | — | 2 | 8 |
-| T05 | 1, 4, 5, 8 | 2, 7 | 3, 6 | 3 | 9 |
-| T06 | 1, 2, 4, 5 | 3 | — | 2 | 8 |
-| T07 | 1-6 | — | — | 1 | 6 |
-| T08 | 1, 3, 4, 7 | 2, 5, 6 | 8 | 3 | 9 |
-| T09 | 1-4 | — | — | 1 | 6 |
-| T10 | 1-8 | — | — | 1 | 6 |
+Each entry is a subtask suffix. Ranges are inclusive. T00 is the shared testing strategy. Do not reopen completed work.
 
-The final two columns assume all listed components are requested together and retain their candidate ceilings, with compatible work grouped into one implementer per model and one judge where needed. Recalculate for the actual pending scope. These are first-pass planning estimates. A single subtask with one candidate needs six delegated assignments regardless of competing work elsewhere in its parent task.
+| Task | Low | Medium | High | Critical | Grouped implementers at ceiling | Delegated assignments at ceiling |
+|---|---|---|---|---|---|---|
+| T01 | 1-2, 4-6 | 3, 7 | — | — | 1 | 6 |
+| T02 | 3 | 1, 4 | — | 2, 5 | 2 | 8 |
+| T03 | 1-2, 5 | 4, 6 | 3 | — | 2 | 8 |
+| T04 | — | 1, 3, 5 | 2, 4 | — | 2 | 8 |
+| T05 | — | 5 | 1, 4, 8 | 2, 3, 6, 7 | 3 | 9 |
+| T06 | 4 | 1 | 2, 5 | 3 | 2 | 8 |
+| T07 | 1 | 2-3, 6 | — | 4-5 | 1 | 6 |
+| T08 | 1 | 3-4 | 2, 5, 7 | 6, 8 | 3 | 9 |
+| T09 | 1 | 2-3 | 4 | — | 1 | 6 |
+| T10 | 1 | 2, 4-5, 8 | 3, 6-7 | — | 1 | 6 |
 
-For example, T04.2 compares two ways to normalize IBANs while preserving source spans. T04.3 uses one implementation of the specified mod-97 algorithm. T05.6 compares three approaches to symlink containment.
+Apply the tighter of the risk limit and the following release limits. A higher review risk alone does not justify duplicate implementations.
 
-Honor an explicit user count first. Otherwise, treat the table as a ceiling and use the rubric for new or changed work. Before launching competitors, name the distinct approaches and the test or measurement that can distinguish them. Use one candidate if there is no meaningful comparison. Add Kimi only for a third distinct approach to a critical risk. Record the count and rationale in the plan. Skip candidate judging for single solutions and retain all independent checks. Missing providers follow the fallback rules above.
+| Candidate ceiling | Eligible v0.1.0 subtasks |
+|---|---|
+| 3 | T05.3, T05.6, T08.8 |
+| 2 | T02.5, T03.3, T04.2, T04.4, T05.2, T05.7, T06.3, T08.2, T08.5, T08.6 |
+| 1 | All remaining listed subtasks |
+
+Honor an explicit user count first. For new or materially changed work, classify the actual risk and use the risk limits. Start with one solution. Add Hy4 only when two distinct designs have a measurable trade-off. Add Kimi only for a third distinct approach to a critical risk. Record the approaches, distinguishing checks and actual count before dispatch. Skip judging single solutions and retain independent checks. Missing providers follow the fallback rules above.
+
+For example, T07.4 is critical because the exit code can mask incomplete coverage. Its explicit precedence rule needs one implementation and independent validation. T05.6 allows up to three distinct containment designs. If requested together, both receive critical review while T07.4 keeps one candidate.
+
+The final two columns assume all listed components are requested together at their ceilings, with compatible work grouped by model and one judge where needed. Recalculate for the pending scope and justified alternatives. One candidate needs six delegated assignments on the first pass.
 
 ## Reuse implementation context
 
