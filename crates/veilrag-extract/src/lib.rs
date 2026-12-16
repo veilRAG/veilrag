@@ -31,5 +31,5 @@ pub use fs::extract_file;
 pub use read::{ExtractionConfig, ExtractionOutcome, UnreadableReason, extract_reader};
 pub use traverse::{
     IncompletenessSignals, RootError, TraversalBudget, TraversalCounters, TraversalReport,
-    traverse_root,
+    traverse_root, visit_root,
 };

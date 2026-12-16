@@ -6,15 +6,22 @@
 
 Detecta información sensible, sanea documentos, verifica su integridad con manifiestos SHA-256 y traza qué datos llegan a tus sistemas de IA: todo en local, sin APIs externas ni telemetría.
 
-> 🚧 **Fase de diseño (Pre-`v0.1.0`)** — Este repositorio contiene actualmente solo documentación arquitectónica y de diseño (sin implementación ni CI activos todavía).
+> 🚧 **Pre-`v0.1.0`** — La CLI local `veilrag scan` para archivos y directorios `.txt` UTF-8 ya es ejecutable; los formatos estructurados, las opciones de umbral y el endurecimiento de release siguen planificados.
 
 ---
 
-## Inicio rápido *(CLI planificada)*
+## Inicio rápido
 
 ```bash
-# v0.1.0 — Escanear archivos de texto/estructurados en busca de PII española y europea validada
+# v0.1.0 (actual) — Escanear un archivo o directorio .txt UTF-8
+veilrag scan tests/corpus/dni/valid.txt
 veilrag scan ./documentos
+veilrag scan -- -archivo-que-empieza-por-guion.txt
+veilrag --version
+veilrag --help
+veilrag scan --help
+
+# Planificado — política de umbral (T07) y formatos estructurados adicionales (T08)
 veilrag scan ./documentos --fail-on high
 
 # v0.2.0 — Secretos, manifiesto con IA destino declarada, saneamiento Pre-RAG y verificación
@@ -26,6 +33,8 @@ veilrag scan ./documentos \
 veilrag sanitize ./documentos --output-dir ./procesados --manifest ./manifest.json
 veilrag verify ./manifest.json --source ./documentos
 ```
+
+Actualmente `scan` acepta exactamente una ruta no vacía y ninguna opción salvo `-h`/`--help`; usa `--` antes de una ruta que empiece por `-`. Opciones como `--fail-on` (T07) y formatos distintos de `.txt` (T08) están planificados. Un análisis incompleto imprime el resumen en stdout, una advertencia por cada motivo activo en stderr y devuelve `3`.
 
 ### Ejemplo de salida *(Ilustrativo — alcance documental de `v0.3.0`+)*
 
@@ -64,19 +73,19 @@ Para publicar primero una base pequeña, auditada y bien probada, **`v0.1.0`** s
 
 ---
 
-## Códigos de salida *(Especificación planificada)*
+## Códigos de salida
 
-### Precedencia en `scan`: `4 > 2 > 3 > 1 > 0`
+### Códigos de salida de `scan` (actuales y planificados)
 
 | Código | Significado |
 | ---: | :--- |
-| `0` | Análisis completado sin alcanzar el umbral de `--fail-on` (o sin `--fail-on` y con cobertura completa) |
-| `1` | Análisis completado y hallazgos iguales o superiores al umbral de `--fail-on` |
-| `2` | Argumentos o configuración incorrectos |
-| `3` | Análisis incompleto (archivos ilegibles, cifrados o solo imagen bajo la política estricta por defecto) |
-| `4` | Error interno |
+| `0` | Análisis completado con cobertura completa |
+| `1` | Planificado para T07: hallazgos iguales o superiores a `--fail-on` |
+| `2` | Argumentos incorrectos o raíz de análisis inválida |
+| `3` | Análisis incompleto (archivos truncados, ilegibles, no soportados u omitidos, límites de recorrido o presupuesto del escáner agotado) |
+| `4` | Error interno o de salida |
 
-*Sin `--fail-on`, `scan` informa de todos los hallazgos y devuelve `0` si la cobertura es completa, o `3` si algún archivo no pudo analizarse por completo.*
+Comportamiento actual de `scan`: los análisis completos imprimen el resumen en stdout y salen con `0`; los incompletos imprimen el resumen en stdout y una línea `Warning: incomplete scan - <reason>.` por cada motivo activo en stderr, y salen con `3`. Una raíz de análisis inválida imprime solo `Error: invalid scan root.` en stderr y sale con `2`. Un error interno o de salida intenta imprimir `Error: internal failure.` en stderr y sale con `4`. `--fail-on` y `--allow-incomplete` siguen planificados para T07, incluida la precedencia `4 > 2 > 3 > 1 > 0`.
 
 ### Códigos de salida en `verify` (`v0.2.0`)
 
