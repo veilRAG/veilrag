@@ -137,13 +137,21 @@ impl FileSystem for StdFileSystem {
     }
 }
 
-pub(crate) fn has_txt_extension(path: &Path) -> bool {
+/// Classifies whether one path uses a supported whole-file UTF-8 format.
+///
+/// Plain text (`.txt`) and whole-file Markdown (`.md`) share the same bounded
+/// UTF-8 read path and preserve original bytes and byte offsets. Extensions are
+/// matched case-insensitively; every other extension remains unsupported and is
+/// rejected before opening.
+pub(crate) fn has_supported_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md")
+        })
 }
 
-/// Reads one local `.txt` file and returns a self-wiping outcome.
+/// Reads one supported local UTF-8 file and returns a self-wiping outcome.
 ///
 /// The path is checked with `symlink_metadata` before open so a static
 /// symlink, junction or other reparse point is rejected without following it.
@@ -177,7 +185,7 @@ pub(crate) fn extract_regular_file<F: FileSystem>(
     path: &Path,
     config: ExtractionConfig,
 ) -> ExtractionOutcome {
-    if !has_txt_extension(path) {
+    if !has_supported_extension(path) {
         return ExtractionOutcome::Unsupported;
     }
     match fs.open_reader(path) {

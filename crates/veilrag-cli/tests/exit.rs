@@ -996,7 +996,7 @@ fn build_mixed_tree(label: &str, sibling: MixedSibling) -> Result<MixedTree, Box
 
     let (sibling_relative, sibling_bytes, unreadable, unsupported, warning) = match sibling {
         MixedSibling::Unsupported => (
-            format!("{PARENT_MARKER}/root/unsupported/{FILENAME_MARKER}_notes.md"),
+            format!("{PARENT_MARKER}/root/unsupported/{FILENAME_MARKER}_notes.bin"),
             format!("marker={CONTENT_MARKER}\nID 00123456S\n").into_bytes(),
             0usize,
             1usize,

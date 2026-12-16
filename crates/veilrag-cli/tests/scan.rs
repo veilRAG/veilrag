@@ -384,9 +384,9 @@ fn scan_unsupported_file_reports_incomplete_and_keeps_readable_results()
     let temp = TempDir::new("unsupported-mixed")?;
     let root = temp.create_dir("root")?;
     let txt_bytes = b"ID 12345678Z";
-    let md_bytes = b"ID 00123456S";
+    let bin_bytes = b"ID 00123456S";
     let txt = temp.write("root/a-valid.txt", txt_bytes)?;
-    let md = temp.write("root/z-notes.md", md_bytes)?;
+    let bin = temp.write("root/z-notes.bin", bin_bytes)?;
 
     let output = run_veilrag([OsStr::new("scan"), root.as_os_str()], None)?;
     let expected = Summary {
@@ -407,17 +407,17 @@ fn scan_unsupported_file_reports_incomplete_and_keeps_readable_results()
     );
 
     assert_bytes_unchanged("unsupported_mixed_txt", &txt, txt_bytes)?;
-    assert_bytes_unchanged("unsupported_mixed_md", &md, md_bytes)?;
+    assert_bytes_unchanged("unsupported_mixed_bin", &bin, bin_bytes)?;
     Ok(())
 }
 
 #[test]
 fn scan_unsupported_root_file_reports_incomplete_without_analysis() -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new("unsupported-root")?;
-    let md_bytes = b"ID 12345678Z";
-    let md = temp.write("notes.md", md_bytes)?;
+    let bin_bytes = b"ID 12345678Z";
+    let bin = temp.write("notes.bin", bin_bytes)?;
 
-    let output = run_veilrag([OsStr::new("scan"), md.as_os_str()], None)?;
+    let output = run_veilrag([OsStr::new("scan"), bin.as_os_str()], None)?;
     let expected = Summary {
         discovered: 1,
         analyzed: 0,
@@ -432,7 +432,68 @@ fn scan_unsupported_root_file_reports_incomplete_without_analysis() -> Result<()
         3,
         "Warning: incomplete scan - unsupported file.\n",
     );
-    assert_bytes_unchanged("unsupported_root", &md, md_bytes)?;
+    assert_bytes_unchanged("unsupported_root", &bin, bin_bytes)?;
+    Ok(())
+}
+
+#[test]
+fn scan_markdown_direct_file_scans_headings_paragraphs_and_fenced_text()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("markdown-direct")?;
+    let markdown = "# Título 12345678Z\r\n\r\nPárrafo con Email: alice@example.com\r\n\r\n```text\r\nID 00123456S\r\n```\r\n";
+    let file = temp.write("root/notes.md", markdown.as_bytes())?;
+
+    let output = run_veilrag([OsStr::new("scan"), file.as_os_str()], None)?;
+    let expected = Summary {
+        discovered: 1,
+        analyzed: 1,
+        dni: 2,
+        email: 1,
+        total: 3,
+        ..Summary::complete()
+    }
+    .render();
+    assert_result(&output, &expected, 0, "");
+
+    let path_text = file.to_string_lossy();
+    for raw in [
+        "12345678Z",
+        "00123456S",
+        "alice@example.com",
+        path_text.as_ref(),
+    ] {
+        assert!(
+            !output.stdout.contains(raw),
+            "output must not disclose matched values or paths"
+        );
+    }
+    assert_bytes_unchanged("markdown_direct", &file, markdown.as_bytes())?;
+    Ok(())
+}
+
+#[test]
+fn scan_markdown_nested_directory_reports_findings_and_preserves_inputs()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("markdown-nested")?;
+    let root = temp.create_dir("root")?;
+    let heading_bytes = b"# Heading\r\n\r\nDNI: 12345678Z\r\n";
+    let fence_bytes = b"```text\r\nID 00123456S\r\n```\r\n";
+    let heading = temp.write("root/a.md", heading_bytes)?;
+    let fence = temp.write("root/nested/deeper/b.MD", fence_bytes)?;
+
+    let output = run_veilrag([OsStr::new("scan"), root.as_os_str()], None)?;
+    let expected = Summary {
+        discovered: 2,
+        analyzed: 2,
+        dni: 2,
+        total: 2,
+        ..Summary::complete()
+    }
+    .render();
+    assert_result(&output, &expected, 0, "");
+
+    assert_bytes_unchanged("markdown_nested_heading", &heading, heading_bytes)?;
+    assert_bytes_unchanged("markdown_nested_fence", &fence, fence_bytes)?;
     Ok(())
 }
 

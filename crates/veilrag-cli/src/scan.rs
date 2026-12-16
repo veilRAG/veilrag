@@ -526,7 +526,7 @@ mod tests {
     fn directory_scan_combines_traversal_and_scanner_signals() -> Result<(), Box<dyn Error>> {
         let tree = TempTree::new("combined-signals")?;
         tree.write("a.txt", b"ID 12345678Z ID 12345678Z")?;
-        tree.write("b.md", b"ID 12345678Z")?;
+        tree.write("b.bin", b"ID 12345678Z")?;
         let scanner = build_scanner(ScanBudget::new(1, 100))?;
 
         let outcome = run_with_scanner(tree.path(), &scanner)?;
