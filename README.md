@@ -6,15 +6,19 @@
 
 Detect sensitive information, sanitize documents, verify integrity with SHA-256 manifests, and track what data reaches your AI systems—locally, without external APIs or telemetry.
 
-> 🚧 **Pre-`v0.1.0`** — The local `veilrag scan` CLI for UTF-8 `.txt` files and directories, including the `--fail-on` and `--allow-incomplete` exit contract, is executable; structured formats and release hardening remain planned.
+> 🚧 **Pre-`v0.1.0`** — The local `veilrag scan` CLI is executable for UTF-8 text/Markdown (`.txt`, `.md`), CSV, JSON and dotenv files and directories, including the `--fail-on` and `--allow-incomplete` exit contract; independent review, release hardening and remaining checklist items are still in progress.
 
 ---
 
 ## Quick Start
 
 ```bash
-# v0.1.0 (current) — Scan a UTF-8 .txt file or directory
+# v0.1.0 (current, pre-release) — Scan UTF-8 text, Markdown, CSV, JSON and dotenv files or directories
 veilrag scan tests/corpus/dni/valid.txt
+veilrag scan tests/corpus/t08-acceptance/markdown/coverage.md
+veilrag scan tests/corpus/t08-acceptance/csv/quoted_multiline.csv
+veilrag scan tests/corpus/t08-acceptance/json/coverage.json
+veilrag scan tests/corpus/t08-acceptance/dotenv/literal/.env
 veilrag scan ./documents
 veilrag scan ./documents --fail-on high
 veilrag scan --fail-on=critical --allow-incomplete ./documents
@@ -23,9 +27,7 @@ veilrag --version
 veilrag --help
 veilrag scan --help
 
-# Planned — additional structured formats (T08)
-
-# v0.2.0 — Secrets, declared target AI manifest, Pre-RAG sanitization & verification
+# v0.2.0 (planned) — Secrets, declared target AI manifest, Pre-RAG sanitization & verification
 veilrag scan ./documents \
   --target-ai "support-rag-v1" \
   --output ./manifest.json \
@@ -35,7 +37,18 @@ veilrag sanitize ./documents --output-dir ./sanitized --manifest ./manifest.json
 veilrag verify ./manifest.json --source ./documents
 ```
 
-`scan` accepts exactly one non-empty path and supports `--fail-on LEVEL`, `--fail-on=LEVEL`, `--allow-incomplete`, and `-h`/`--help`. Levels are ASCII case-insensitive (`low`, `medium`, `high` or `critical`); an unknown or missing level exits `2` without scanning. Options may appear before or after the single path, and `--` ends option parsing before a path that starts with `-`. Formats other than `.txt` (T08) remain planned. Output is safe: only summary counts, warnings and fixed diagnostics are printed, never matched text or scanned paths. An incomplete scan prints the summary to stdout, one warning per active reason to stderr, and exits `3` unless `--allow-incomplete` is passed; that flag suppresses only exit `3`, preserving warnings and leaving errors `2` and `4` intact. Exit status precedence is `4 > 2 > 3 > 1 > 0`.
+`scan` accepts exactly one non-empty path and supports `--fail-on LEVEL`, `--fail-on=LEVEL`, `--allow-incomplete`, and `-h`/`--help`. Levels are ASCII case-insensitive (`low`, `medium`, `high` or `critical`); an unknown or missing level exits `2` without scanning. Options may appear before or after the single path, and `--` ends option parsing before a path that starts with `-`.
+
+### Supported Inputs, Coverage and Output
+
+- **Text and Markdown (`.txt`, `.md`):** Bounded UTF-8 whole-file reads. Markdown headings, paragraphs and fenced text are scanned as text.
+- **CSV (`.csv`):** All cells are scanned, including quoted delimiters and multiline cells.
+- **JSON (`.json`):** Keys, string values and numbers (numeric tokens) are scanned; string escapes map back to the original source. An empty JSON file is malformed.
+- **Dotenv (`.env`, `*.env`, `.env.*` with a non-empty suffix):** Values only are scanned and comments are ignored. Dotenv naming takes priority over other extensions, so `.env.json` is treated as dotenv.
+
+Structured files are processed field by field. If a syntax error or structured resource limit interrupts a file, findings from earlier fully validated fields are retained, the provisional field is discarded, the file counts as requiring review rather than analyzed, and the scan is marked incomplete. Other files continue. An incomplete scan prints the summary to stdout, emits one static `Warning: incomplete scan - <reason>.` line per active reason to stderr, and exits `3` unless `--allow-incomplete` is passed; that flag suppresses only exit `3`, preserving warnings and leaving argument/root errors (`2`) and internal/output errors (`4`) intact. Exit status precedence is `4 > 2 > 3 > 1 > 0`.
+
+Output is privacy-safe: stdout contains only summary counts and `Status` (`COMPLETE` or `INCOMPLETE`), while stderr contains only fixed warnings and diagnostics. Neither stream prints raw identifiers, matched text or scanned paths. `CIF`, `NIF` and `NUSS` summary rows appear only when their count is nonzero; the other finding rows remain present, including zero counts.
 
 ### Example Output *(Illustrative — `v0.3.0`+ rich-document scope)*
 
@@ -63,13 +76,13 @@ Invocation: `veilrag scan ./documents --target-ai "support-rag-v1" --output ./ma
   Manifest                 manifest.json
 ```
 
-> By default, incomplete coverage (such as unreadable or image-only PDFs) returns **exit code `3`**, which takes precedence over threshold findings (`1`) so coverage blind spots are never silently masked. Passing `--allow-incomplete` suppresses only exit `3`: warnings remain, the status becomes `1` when a configured `--fail-on` threshold is met, or `0` otherwise, while argument/root errors (`2`) and internal/output errors (`4`) are unchanged.
+> By default, incomplete coverage (such as unreadable files, image-only PDFs, or malformed structured input) returns **exit code `3`**, which takes precedence over threshold findings (`1`) so coverage blind spots are never silently masked. Passing `--allow-incomplete` suppresses only exit `3`: warnings remain, the exit code becomes `1` when a configured `--fail-on` threshold is met, or `0` otherwise, while argument/root errors (`2`) and internal/output errors (`4`) are unchanged.
 
 ### First Release Scope (`v0.1.0`)
 
 To ship a small, audited, well-tested foundation first, **`v0.1.0`** focuses strictly on:
 - Single-binary Rust CLI + plain/structured text formats (`.txt`, `.md`, `.csv`, `.json`, `.env`).
-- Validated Spanish & common European PII detectors (`DNI/NIE`, `CIF/NIF`, `IBAN`, `NUSS`, `Luhn` cards, ES phones, emails).
+- Validated Spanish & common European PII detectors (`DNI/NIE`, entity `CIF`, personal numeric `K/L/M` NIF, `IBAN`, `NUSS`, `Luhn` cards, ES phones, emails).
 - Documented exit codes, reproducible synthetic corpus (`tests/corpus/`), `THREAT_MODEL.md`, `SECURITY.md`, and CI (`cargo test`, `clippy`, `cargo-deny`, `cargo-audit`).
 
 ---
@@ -90,14 +103,19 @@ Detector severities, ordered lowest to highest (`low < medium < high < critical`
 
 | Detector | Severity |
 | :--- | :--- |
+| `cif` | `medium` |
 | `dni` | `high` |
 | `email` | `medium` |
 | `es_phone` | `medium` |
 | `iban` | `critical` |
 | `nie` | `high` |
+| `nif` | `high` |
+| `nuss` | `high` |
 | `payment_card` | `critical` |
 
-`scan` behavior: stdout contains only the summary counts; incomplete scans add one `Warning: incomplete scan - <reason>.` line per active reason to stderr, and exit `3` unless `--allow-incomplete` is passed. `--fail-on LEVEL` and `--fail-on=LEVEL` (ASCII case-insensitive) compare the threshold against the highest severity among retained findings, including findings kept from partial scans; absent thresholds and absent findings never trigger exit `1`. `--allow-incomplete` suppresses only exit `3`, preserving warnings and returning `0` or `1` according to the threshold, while errors `2` and `4` remain intact. An invalid scan root prints only `Error: invalid scan root.` to stderr and exits `2`. An internal or output error makes a best-effort write of `Error: internal failure.` to stderr and exits `4`. Neither stream prints matched text or scanned paths. Precedence is `4 > 2 > 3 > 1 > 0`. Other formats besides `.txt` remain planned for T08.
+`cif` is the entity NIF/CIF detector (`medium`); `nif` covers personal numeric `K/L/M` NIF (`high`, seven-digit numeric subset); and `nuss` covers NUSS (`high`).
+
+`scan` behavior: stdout contains only summary counts and `Status`; incomplete scans add one static `Warning: incomplete scan - <reason>.` line per active reason to stderr and exit `3` unless `--allow-incomplete` is passed. `--fail-on LEVEL` and `--fail-on=LEVEL` (ASCII case-insensitive) compare the threshold against the highest severity among retained findings, including findings kept from partial structured scans; absent thresholds and absent findings never trigger exit `1`. `--allow-incomplete` suppresses only exit `3`, preserving warnings and returning `0` or `1` according to the threshold, while errors `2` and `4` remain intact. An invalid scan root prints only `Error: invalid scan root.` to stderr and exits `2`. An internal or output error makes a best-effort write of `Error: internal failure.` to stderr and exits `4`. Neither stream prints raw identifiers, matched text or scanned paths. Precedence is `4 > 2 > 3 > 1 > 0`.
 
 ### `verify` Exit Codes (`v0.2.0`)
 
@@ -128,8 +146,8 @@ Detector severities, ordered lowest to highest (`low < medium < high < critical`
 
 | Capability | Status | Target Version |
 | :--- | :---: | :---: |
-| CLI + plain/structured text (`.txt`, `.md`, `.csv`, `.json`, `.env`) | 📋 Planned | `v0.1.0` |
-| Validated Spanish/EU PII detectors (`common/` + `spain/`) | 📋 Planned | `v0.1.0` |
+| CLI + plain/structured text (`.txt`, `.md`, `.csv`, `.json`, `.env`) | 🚧 In progress | `v0.1.0` |
+| Validated Spanish/EU PII detectors (`common/` + `spain/`) | 🚧 In progress | `v0.1.0` |
 | Technical secrets, Shannon entropy & GDPR Art. 9 heuristics | 📋 Planned | `v0.2.0` |
 | Pre-RAG sanitization & pseudonymization (`sanitize --output-dir`) | 📋 Planned | `v0.2.0` |
 | SHA-256 manifests (*declared* lineage) & `verify` subcommand | 📋 Planned | `v0.2.0` |
@@ -152,7 +170,7 @@ Detector severities, ordered lowest to highest (`low < medium < high < critical`
 
 ## Detection Categories
 
-1. **Personal Data:** Spanish DNI/NIE (mod-23), CIF/NIF, Spanish phone numbers, email addresses.
+1. **Personal Data:** Spanish DNI/NIE (mod-23), entity NIF/CIF (mod-10), personal numeric K/L/M NIF (mod-23), Spanish phone numbers, email addresses.
 2. **Financial & Employment Data:** Spanish/EU IBAN (ISO 7064 mod-97), NUSS (mod-97), payment cards (Luhn), payroll/salary contextual indicators.
 3. **GDPR Special Categories (Art. 9 contextual heuristics):** Health/medical indicators, union membership, genetic/biometric references.
 4. **Technical Secrets:** API keys & tokens (OpenAI, Anthropic, AWS, Stripe, GitHub, JWT, PEM private keys, connection strings) + Shannon entropy scoring.
@@ -189,7 +207,7 @@ crates/
 ├── veilrag-core/        # Detectors, sanitizer, policy, manifest (sync-only, no Axum/SQLite)
 │   └── src/detectors/
 │       ├── common/      # EU IBAN, Luhn cards, emails, technical secrets, entropy
-│       ├── spain/       # Initial specialization: DNI, NIE, CIF, NUSS, ES phones
+│       ├── spain/       # Initial specialization: DNI, NIE, CIF, NIF (K/L/M), NUSS, ES phones
 │       ├── portugal/    # Planned / community-extensible
 │       ├── france/      # Planned / community-extensible
 │       ├── germany/     # Planned / community-extensible
@@ -202,6 +220,7 @@ crates/
 - [Architecture & Open-Core Workspace](docs/architecture.md)
 - [Planned Security & Supply Chain Controls](docs/supply-chain-security.md)
 - [Compliance Mapping, Lineage Levels & Manifest Schema](docs/compliance-mapping.md)
+- [Spanish Identifier Coverage](docs/identifier-coverage.md)
 - [Incremental Release Roadmap](docs/roadmap.md)
 
 ---
@@ -212,7 +231,7 @@ crates/
 
 - **Synthetic corpus (`tests/corpus/`):** `valid-identifiers/`, `invalid-identifiers/`, `false-positives/`, `synthetic-invoices/`, `synthetic-payrolls/`, `mixed-documents/`, and `expected-results/` (strictly synthetic, never real personal data).
 - **Metrics planned per release:** throughput (MB/s), peak RAM, binary size, startup time, direct/transitive dependency count, precision/recall per detector, extraction coverage, partially analyzed ratio, and residual findings after sanitization.
-- **Known limitations:** Image-only scanned PDFs are flagged as coverage gaps (no embedded OCR); early releases use deterministic validation/heuristics rather than ML-based NER (planned as optional local ONNX in `v3.0.0`); references to GDPR / EU AI Act are technical support indicators, not legal advice.
+- **Known limitations:** Image-only scanned PDFs are flagged as coverage gaps (no embedded OCR); entity CIF follows the documented T08 compatibility control policy and personal `K/L/M` NIF covers the seven-ASCII-digit numeric subset only; early releases use deterministic validation/heuristics rather than ML-based NER (planned as optional local ONNX in `v3.0.0`); references to GDPR / EU AI Act are technical support indicators, not legal advice.
 
 ---
 
