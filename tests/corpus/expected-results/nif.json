@@ -1,0 +1,209 @@
+{
+  "corpus_version": "0.1.0-dev",
+  "fixtures": [
+    {
+      "id": "nif_klm_compact_valid",
+      "path": "tests/corpus/nif/nif_klm_compact_valid.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.1-nif-klm-compact-valid",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "nif",
+          "start": 4,
+          "end": 13
+        },
+        {
+          "detector": "nif",
+          "start": 14,
+          "end": 23
+        },
+        {
+          "detector": "nif",
+          "start": 24,
+          "end": 33
+        }
+      ]
+    },
+    {
+      "id": "nif_klm_leading_zeros_valid",
+      "path": "tests/corpus/nif/nif_klm_leading_zeros_valid.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.1-nif-klm-leading-zeros-valid",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "nif",
+          "start": 4,
+          "end": 13
+        },
+        {
+          "detector": "nif",
+          "start": 14,
+          "end": 23
+        },
+        {
+          "detector": "nif",
+          "start": 24,
+          "end": 33
+        }
+      ]
+    },
+    {
+      "id": "nif_klm_zero_value_valid",
+      "path": "tests/corpus/nif/nif_klm_zero_value_valid.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.1-nif-klm-zero-value-valid",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "nif",
+          "start": 4,
+          "end": 13
+        },
+        {
+          "detector": "nif",
+          "start": 14,
+          "end": 23
+        },
+        {
+          "detector": "nif",
+          "start": 24,
+          "end": 33
+        }
+      ]
+    },
+    {
+      "id": "nif_klm_hyphen_lowercase_valid",
+      "path": "tests/corpus/nif/nif_klm_hyphen_lowercase_valid.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.1-nif-klm-hyphen-lowercase-valid",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "nif",
+          "start": 4,
+          "end": 15
+        },
+        {
+          "detector": "nif",
+          "start": 16,
+          "end": 27
+        },
+        {
+          "detector": "nif",
+          "start": 28,
+          "end": 38
+        },
+        {
+          "detector": "nif",
+          "start": 39,
+          "end": 49
+        },
+        {
+          "detector": "nif",
+          "start": 50,
+          "end": 59
+        }
+      ]
+    },
+    {
+      "id": "nif_embedded_negatives",
+      "path": "tests/corpus/nif/nif_embedded_negatives.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.1-nif-embedded-negatives",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "nif_prefix_rejections",
+      "path": "tests/corpus/nif/nif_prefix_rejections.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.1-nif-prefix-rejections",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "nif_wrong_checksum",
+      "path": "tests/corpus/nif/nif_wrong_checksum.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.1-nif-wrong-checksum",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "nif_mutation",
+      "path": "tests/corpus/nif/nif_mutation.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.1-nif-mutation",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "nif",
+          "start": 4,
+          "end": 13
+        },
+        {
+          "detector": "nif",
+          "start": 34,
+          "end": 43
+        }
+      ]
+    },
+    {
+      "id": "nif_unicode_nfc_separated",
+      "path": "tests/corpus/nif/nif_unicode_nfc_separated.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.1-nif-unicode-nfc-separated",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "nif",
+          "start": 6,
+          "end": 15
+        }
+      ]
+    },
+    {
+      "id": "nif_unicode_nfd_separated",
+      "path": "tests/corpus/nif/nif_unicode_nfd_separated.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.1-nif-unicode-nfd-separated",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "nif",
+          "start": 7,
+          "end": 16
+        }
+      ]
+    },
+    {
+      "id": "nif_unicode_nfc_attached",
+      "path": "tests/corpus/nif/nif_unicode_nfc_attached.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.1-nif-unicode-nfc-attached",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "nif_unicode_nfd_attached",
+      "path": "tests/corpus/nif/nif_unicode_nfd_attached.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.1-nif-unicode-nfd-attached",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "nif",
+          "start": 6,
+          "end": 15
+        },
+        {
+          "detector": "nif",
+          "start": 16,
+          "end": 25
+        }
+      ]
+    }
+  ]
+}
