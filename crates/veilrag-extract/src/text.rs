@@ -7,6 +7,8 @@ pub(crate) mod csv;
 pub(crate) mod dotenv;
 pub(crate) mod json;
 mod segment;
+#[cfg(test)]
+mod t08_parser_tests;
 
 pub use segment::StructuredSegment;
 

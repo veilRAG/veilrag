@@ -5,9 +5,23 @@ use std::collections::BTreeSet;
 use std::error::Error;
 
 use common::{load_corpus, read_workspace_fixture};
-use veilrag_core::detectors::spain::DniDetector;
+use veilrag_core::detectors::spain::{CifDetector, DniDetector, NieDetector, NifDetector};
 use veilrag_core::{IncompleteReason, ScanBudget, ScanReport, ScanStatus, Scanner, Severity, Span};
 
+const IDENTIFIER_LABEL_CORPORA: &[(&str, &str, usize, usize)] = &[
+    (
+        "tests/corpus/expected-results/t08-identifiers.json",
+        "tests/corpus/t08-identifiers/",
+        27,
+        51,
+    ),
+    (
+        "tests/corpus/expected-results/nif.json",
+        "tests/corpus/nif/",
+        12,
+        20,
+    ),
+];
 const LABELS_PATH: &str = "tests/corpus/expected-results/t08-acceptance.json";
 const MARKDOWN_FIXTURE: &str = "tests/corpus/t08-acceptance/markdown/coverage.md";
 const NUSS_VALID_FIXTURE: &str = "tests/corpus/t08-acceptance/nuss/valid_controls.txt";
@@ -172,6 +186,23 @@ fn build_dni_scanner(budget: ScanBudget) -> Result<Scanner, Box<dyn Error>> {
         .build()?)
 }
 
+fn build_identifier_scanner() -> Result<Scanner, Box<dyn Error>> {
+    Ok(Scanner::builder()
+        .register(DniDetector)
+        .register(NieDetector)
+        .register(CifDetector)
+        .register(NifDetector)
+        .build()?)
+}
+
+fn expected_identifier_severity(detector: &str) -> Result<Severity, Box<dyn Error>> {
+    match detector {
+        "dni" | "nie" | "nif" => Ok(Severity::High),
+        "cif" => Ok(Severity::Medium),
+        other => Err(format!("unexpected identifier detector label: {other}").into()),
+    }
+}
+
 fn assert_dni_report_spans(case_id: &str, report: &ScanReport, expected: &[(usize, usize)]) {
     assert_eq!(
         report.findings().len(),
@@ -197,6 +228,115 @@ fn assert_dni_report_spans(case_id: &str, report: &ScanReport, expected: &[(usiz
             "unexpected span case={case_id} index={index}"
         );
     }
+}
+
+#[test]
+fn t08_identifier_corpus_labels_match_closed_world_scanner_output() -> Result<(), Box<dyn Error>> {
+    let scanner = build_identifier_scanner()?;
+    let mut total_fixtures = 0usize;
+    let mut total_findings = 0usize;
+
+    for &(labels_path, fixture_prefix, expected_fixtures, expected_findings) in
+        IDENTIFIER_LABEL_CORPORA
+    {
+        let corpus = load_corpus(labels_path)?;
+        assert_eq!(
+            corpus.corpus_version, "0.1.0-dev",
+            "unexpected corpus version labels={labels_path}"
+        );
+        assert_eq!(
+            corpus.fixtures.len(),
+            expected_fixtures,
+            "unexpected fixture count labels={labels_path}"
+        );
+
+        let mut corpus_findings = 0usize;
+        let mut unique_ids = BTreeSet::new();
+        let mut unique_paths = BTreeSet::new();
+        for fixture in &corpus.fixtures {
+            assert!(
+                unique_ids.insert(fixture.id.as_str()),
+                "duplicate fixture id={} labels={labels_path}",
+                fixture.id
+            );
+            assert!(
+                unique_paths.insert(fixture.path.as_str()),
+                "duplicate fixture path={} labels={labels_path}",
+                fixture.path
+            );
+            assert!(
+                fixture.path.starts_with(fixture_prefix),
+                "fixture path escaped identifier corpus: {}",
+                fixture.id
+            );
+            assert_eq!(
+                fixture.expected_completeness, "complete",
+                "unexpected completeness label for fixture: {}",
+                fixture.id
+            );
+            assert_eq!(
+                fixture.format, "txt",
+                "unexpected format label for fixture: {}",
+                fixture.id
+            );
+
+            let content = read_workspace_fixture(&fixture.path)?;
+            let report = scanner.scan(&content)?;
+            assert_eq!(
+                report.status(),
+                ScanStatus::Complete,
+                "closed-world scan was not complete for fixture={} labels={labels_path}",
+                fixture.id
+            );
+
+            let mut expected = Vec::with_capacity(fixture.findings.len());
+            for finding in &fixture.findings {
+                let severity = expected_identifier_severity(&finding.detector)?;
+                let span = Span::new(&content, finding.start, finding.end)?;
+                assert!(
+                    span.slice(&content).is_some(),
+                    "label span does not slice fixture={} detector={}",
+                    fixture.id,
+                    finding.detector
+                );
+                expected.push((
+                    finding.detector.as_str(),
+                    finding.start,
+                    finding.end,
+                    severity,
+                ));
+            }
+
+            let actual: Vec<(&str, usize, usize, Severity)> = report
+                .findings()
+                .iter()
+                .map(|finding| {
+                    (
+                        finding.detector_id().as_str(),
+                        finding.span().start(),
+                        finding.span().end(),
+                        finding.severity(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "closed-world finding mismatch fixture={} labels={labels_path}",
+                fixture.id
+            );
+            corpus_findings += actual.len();
+        }
+        assert_eq!(
+            corpus_findings, expected_findings,
+            "unexpected finding count labels={labels_path}"
+        );
+        total_findings += corpus_findings;
+        total_fixtures += corpus.fixtures.len();
+    }
+
+    assert_eq!(total_fixtures, 39);
+    assert_eq!(total_findings, 71);
+    Ok(())
 }
 
 #[test]

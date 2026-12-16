@@ -72,6 +72,12 @@ fn assert_detector_counts(
     fields: &HashMap<String, String>,
     detector_counts: &[(&str, usize)],
 ) -> Result<(), Box<dyn Error>> {
+    let expected_count = |field: &str| {
+        detector_counts
+            .iter()
+            .find(|(name, _)| *name == field)
+            .map_or(0, |(_, value)| *value)
+    };
     for field in [
         "DNI",
         "Email",
@@ -80,15 +86,25 @@ fn assert_detector_counts(
         "NIE",
         "Payment card",
     ] {
-        let expected = detector_counts
-            .iter()
-            .find(|(name, _)| *name == field)
-            .map_or(0, |(_, value)| *value);
         assert_eq!(
             summary_usize(fields, field)?,
-            expected,
+            expected_count(field),
             "unexpected summary field={field}"
         );
+    }
+    for field in ["CIF", "NIF", "NUSS"] {
+        let expected = expected_count(field);
+        match fields.get(field) {
+            Some(rendered) => assert_eq!(
+                rendered.parse::<usize>()?,
+                expected,
+                "unexpected summary field={field}"
+            ),
+            None => assert_eq!(
+                expected, 0,
+                "missing summary field={field} with nonzero expectation"
+            ),
+        }
     }
     Ok(())
 }
@@ -156,6 +172,13 @@ fn assert_incomplete_counts(
         discovered - analyzed,
         "unexpected review count in case={case_id}"
     );
+    for field in ["Files unreadable", "Files unsupported", "Files truncated"] {
+        assert_eq!(
+            summary_usize(&fields, field)?,
+            0,
+            "unexpected summary field={field} in case={case_id}"
+        );
+    }
     assert_detector_counts(&fields, expected)?;
     let total = expected
         .iter()
