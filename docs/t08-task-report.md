@@ -110,12 +110,14 @@ Use the same frozen reference sink and expectations across candidates. Validate 
 | Architecture and privacy | Gemini 4 Neon, medium | Report delivered |
 | T08.1 identifier boundary fixtures | DeepSeek V4.1 Flash, high | Candidate `554a7e1` integrated as `3ab6d71`. The author reported 243 passing workspace tests. Coordinator independently checked 13 labeled byte ranges across 12 fixtures. CIF and K/L/M follow-up `de2795c` integrated as `8644bfb`. Coordinator independently recomputed 58 checksum and raw byte labels across the 27 new fixtures. |
 | T08.4 Markdown | DeepSeek V4.1 Flash, max | Candidate `ba67718` integrated as `90e1112`. Coordinator reran the four workspace gates on `90e1112`. All 250 tests passed, including direct and nested Markdown scanning, UTF-8 offsets and limits, byte preservation, and output privacy. Independent review remains pending. |
-| Shared acceptance harness | DeepSeek V4.1 Flash, max | Initial work dispatched against starting revision |
-| Entity CIF and personal K/L/M NIF | DeepSeek V4.1 Flash max and Hy4 high | Planned, separate selectable commits |
-| NUSS and Spain detector exports | DeepSeek V4.1 Flash, max | Planned |
-| Segment mapping and JSON | DeepSeek V4.1 Flash max, Hy4 high, Kimi K3.1 Pro max | Planned, separate selectable commits |
+| Shared acceptance harness | DeepSeek V4.1 Flash, max | Three patches integrated through candidate baseline `5fd2179`. Six focused core/extract tests passed. The CLI suite passed Markdown and the negative NUSS case and recorded ten expected failures for unimplemented behavior. |
+| Entity CIF and personal K/L/M NIF | DeepSeek V4.1 Flash max and Hy4 high | Both dispatched against clean `5fd2179`, separate selectable commits |
+| NUSS and Spain detector exports | DeepSeek V4.1 Flash, max | Dispatched against clean `5fd2179`. The current shared NUSS fixtures use long serials. The implementation brief includes independently calculated vectors on both sides of the short-serial boundary. |
+| Segment mapping and JSON | DeepSeek V4.1 Flash max, Hy4 high, Kimi K3.1 Pro max | All three dispatched against clean `5fd2179`, separate selectable commits |
 | CSV and dotenv | DeepSeek V4.1 Flash max and Hy4 high | Planned, separate selectable commits |
 | Candidate comparison | Gemini 4 Neon, medium | Planned, independent |
 | Mechanical, black-box, and privacy review | DeepSeek V4.1 Flash low, Gemini 4 Neon medium, DeepSeek V4.1 Flash max | Planned, independent |
 
 Windows with Rust 1.100.1 passed formatting, locked Clippy with warnings denied, locked build, and locked workspace tests at the starting revision. Implementation evidence, candidate scores, elapsed time, quota measurements, and independent results remain pending. No T08 criteria are closed.
+
+The shared acceptance baseline is `5fd21799ed6cb1085cc3914492154a446488e6c0`. SHA-256 for the reference sink is `d7998f4386b18dcc5069cfbf78a7c3f33300a29bb8e97673c4dddf03e9f2465`, for parser comparisons `cf95229acb3b7251e6cd6ab15b909f858d56a582176546c0f67f9f800746d519`, and for the acceptance labels `df0d7d9197d8bbbfba336f5ab142a0027092367a4e719ac7bbE4d2057ecf1226`.
