@@ -34,6 +34,12 @@ For OpenCode Go, use low effort for mechanical verification and medium for routi
 
 Use provider defaults where effort is unspecified. On missing access or rate limits, report the affected role, use only a listed fallback or explicit user override, and leave unsupported steps open. Never silently substitute models or treat self-review as independent validation.
 
+## Delegated permissions
+
+Set `runtimeMode: "inherit"` on every T3 delegation, including reviews, retries and replacements. Preserve the coordinator's permission mode unless the user explicitly requests a more restrictive mode. Keep read-only assignments read-only through their briefs. Do not select `auto-accept-edits` as a substitute for inheritance.
+
+Run routine in-scope terminal commands directly within the permissions granted, including file inspection, formatting, builds, linting and tests. Ask the user about unresolved technical decisions that change behavior, scope or security guarantees. Respect platform approval requirements. If a delegate is blocked, check the actual pending action and effective mode before reporting a blocker. A coordinator waiting for a running delegate does not imply a pending approval.
+
 ## Agent counts and reasoning effort
 
 Count delegated assignments across the whole requested scope, excluding the existing coordinator thread. The following counts describe the first pass with compatible work grouped by model. They are neither simultaneous agent counts nor a separate team for every subtask. Corrections normally reuse the implementer. Fresh reviews, context handoffs, necessary splits and exceptional escalations add assignments and must be recorded.
