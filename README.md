@@ -6,7 +6,7 @@
 
 Detect sensitive information, sanitize documents, verify integrity with SHA-256 manifests, and track what data reaches your AI systems—locally, without external APIs or telemetry.
 
-> 🚧 **Pre-`v0.1.0`** — The local `veilrag scan` CLI for UTF-8 `.txt` files and directories is executable; structured formats, threshold flags and release hardening remain planned.
+> 🚧 **Pre-`v0.1.0`** — The local `veilrag scan` CLI for UTF-8 `.txt` files and directories, including the `--fail-on` and `--allow-incomplete` exit contract, is executable; structured formats and release hardening remain planned.
 
 ---
 
@@ -16,13 +16,14 @@ Detect sensitive information, sanitize documents, verify integrity with SHA-256 
 # v0.1.0 (current) — Scan a UTF-8 .txt file or directory
 veilrag scan tests/corpus/dni/valid.txt
 veilrag scan ./documents
+veilrag scan ./documents --fail-on high
+veilrag scan --fail-on=critical --allow-incomplete ./documents
 veilrag scan -- -name-starting-with-dash.txt
 veilrag --version
 veilrag --help
 veilrag scan --help
 
-# Planned — threshold policy (T07) and additional structured formats (T08)
-veilrag scan ./documents --fail-on high
+# Planned — additional structured formats (T08)
 
 # v0.2.0 — Secrets, declared target AI manifest, Pre-RAG sanitization & verification
 veilrag scan ./documents \
@@ -34,7 +35,7 @@ veilrag sanitize ./documents --output-dir ./sanitized --manifest ./manifest.json
 veilrag verify ./manifest.json --source ./documents
 ```
 
-`scan` currently accepts exactly one non-empty path and no flags besides `-h`/`--help`; use `--` before a path that starts with `-`. Options such as `--fail-on` (T07) and formats other than `.txt` (T08) are planned. An incomplete scan prints the summary to stdout, one warning per active reason to stderr, and exits `3`.
+`scan` accepts exactly one non-empty path and supports `--fail-on LEVEL`, `--fail-on=LEVEL`, `--allow-incomplete`, and `-h`/`--help`. Levels are ASCII case-insensitive (`low`, `medium`, `high` or `critical`); an unknown or missing level exits `2` without scanning. Options may appear before or after the single path, and `--` ends option parsing before a path that starts with `-`. Formats other than `.txt` (T08) remain planned. Output is safe: only summary counts, warnings and fixed diagnostics are printed, never matched text or scanned paths. An incomplete scan prints the summary to stdout, one warning per active reason to stderr, and exits `3` unless `--allow-incomplete` is passed; that flag suppresses only exit `3`, preserving warnings and leaving errors `2` and `4` intact. Exit status precedence is `4 > 2 > 3 > 1 > 0`.
 
 ### Example Output *(Illustrative — `v0.3.0`+ rich-document scope)*
 
@@ -62,7 +63,7 @@ Invocation: `veilrag scan ./documents --target-ai "support-rag-v1" --output ./ma
   Manifest                 manifest.json
 ```
 
-> By default, incomplete coverage (such as unreadable or image-only PDFs) returns **exit code `3`**, which takes precedence over threshold findings (`1`) so coverage blind spots are never silently masked. Passing `--allow-incomplete` downgrades incomplete files to warnings and returns `1` (or `0` if below `--fail-on`).
+> By default, incomplete coverage (such as unreadable or image-only PDFs) returns **exit code `3`**, which takes precedence over threshold findings (`1`) so coverage blind spots are never silently masked. Passing `--allow-incomplete` suppresses only exit `3`: warnings remain, the status becomes `1` when a configured `--fail-on` threshold is met, or `0` otherwise, while argument/root errors (`2`) and internal/output errors (`4`) are unchanged.
 
 ### First Release Scope (`v0.1.0`)
 
@@ -75,17 +76,28 @@ To ship a small, audited, well-tested foundation first, **`v0.1.0`** focuses str
 
 ## Exit Codes
 
-### `scan` Exit Codes (Current and Planned)
+### `scan` Exit Codes
 
 | Code | Meaning |
 | ---: | :--- |
-| `0` | Scan completed cleanly with complete coverage |
-| `1` | Planned for T07: findings met or exceeded `--fail-on` |
-| `2` | Invalid CLI arguments or invalid scan root |
-| `3` | Incomplete scan (truncated, unreadable, unsupported or skipped inputs, traversal limits, or scanner budget exhaustion) |
-| `4` | Internal or output error |
+| `0` | Complete scan with no configured threshold met, or incomplete scan with `--allow-incomplete` and no configured threshold met |
+| `1` | Complete scan with a finding at or above `--fail-on`, or incomplete scan with `--allow-incomplete` whose retained findings meet the threshold |
+| `2` | Invalid CLI arguments (including an unknown or missing `--fail-on` level) or invalid scan root |
+| `3` | Incomplete scan (truncated, unreadable, unsupported or skipped inputs, traversal limits, or scanner budget exhaustion), unless `--allow-incomplete` is passed; overrides `1` |
+| `4` | Internal or output error; highest precedence, even with `--allow-incomplete` |
 
-Current `scan` behavior: complete scans print the summary to stdout and exit `0`; incomplete scans print the summary to stdout and one `Warning: incomplete scan - <reason>.` line per active reason to stderr, then exit `3`. An invalid scan root prints only `Error: invalid scan root.` to stderr and exits `2`. An internal or output error makes a best-effort write of `Error: internal failure.` to stderr and exits `4`. `--fail-on` and `--allow-incomplete` remain planned for T07, including the precedence `4 > 2 > 3 > 1 > 0`.
+Detector severities, ordered lowest to highest (`low < medium < high < critical`):
+
+| Detector | Severity |
+| :--- | :--- |
+| `dni` | `high` |
+| `email` | `medium` |
+| `es_phone` | `medium` |
+| `iban` | `critical` |
+| `nie` | `high` |
+| `payment_card` | `critical` |
+
+`scan` behavior: stdout contains only the summary counts; incomplete scans add one `Warning: incomplete scan - <reason>.` line per active reason to stderr, and exit `3` unless `--allow-incomplete` is passed. `--fail-on LEVEL` and `--fail-on=LEVEL` (ASCII case-insensitive) compare the threshold against the highest severity among retained findings, including findings kept from partial scans; absent thresholds and absent findings never trigger exit `1`. `--allow-incomplete` suppresses only exit `3`, preserving warnings and returning `0` or `1` according to the threshold, while errors `2` and `4` remain intact. An invalid scan root prints only `Error: invalid scan root.` to stderr and exits `2`. An internal or output error makes a best-effort write of `Error: internal failure.` to stderr and exits `4`. Neither stream prints matched text or scanned paths. Precedence is `4 > 2 > 3 > 1 > 0`. Other formats besides `.txt` remain planned for T08.
 
 ### `verify` Exit Codes (`v0.2.0`)
 
