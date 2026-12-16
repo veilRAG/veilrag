@@ -42,15 +42,15 @@ Run routine in-scope terminal commands directly within the permissions granted, 
 
 ## Agent counts and reasoning effort
 
-Count delegated assignments across the whole requested scope, excluding the existing coordinator thread. The following counts describe the first pass with compatible work grouped by model. They are neither simultaneous agent counts nor a separate team for every subtask. Corrections normally reuse the implementer. Fresh reviews, context handoffs, necessary splits and exceptional escalations add assignments and must be recorded.
+Count delegated assignments across the whole requested scope, excluding the existing coordinator thread. The tables give first-pass estimates. Count five shared roles (planner, architecture reviewer, verifier, validator and improvement reviewer), plus the actual implementers and independent judges. Record extra assignments for corrections, handoffs, reviews and escalations separately.
 
 | Role | Assignments per scope | Reasoning effort |
 |---|---|---|
 | Coordinator and reconciliation | 0 new agents | Preserve active thread settings |
 | Astra planner | 1 | Medium |
 | Architecture, security and specification refinement | 1 | DeepSeek medium for low/medium risk, Neon medium for high/critical risk |
-| Implementers, including tests and fixtures | 1-3 grouped by model | DeepSeek medium for routine work, maximum for complex or competing implementations |
-| Independent candidate judge | 0 with one candidate, otherwise 1 across compatible comparisons | DeepSeek medium, maximum for high/critical risk analysis |
+| Implementers, including tests and fixtures | One DeepSeek per independent workstream, plus justified competitors | Medium for routine work, maximum for complex or competing implementations |
+| Independent candidate judge | 0 without competition, otherwise 1 across compatible comparisons | DeepSeek medium, maximum for high/critical risk analysis |
 | Independent mechanical verifier | 1 | DeepSeek low |
 | Independent black-box validator | 1 | DeepSeek medium for low risk, Neon medium otherwise |
 | Independent improvement, privacy and regression reviewer | 1 | DeepSeek medium, maximum for high/critical risk analysis |
@@ -64,7 +64,7 @@ Scope risk determines the shared provider allocation. Each subtask's own risk li
 | High | 1 | 2 | 3 | 6 |
 | Critical | 1 | 2 | 3 | 6 |
 
-For two implementation candidates, add one Hy4 implementer and one DeepSeek judge to the relevant row. For three, also add one Kimi implementer. The reserved exceptional Neon assignment adds one only when justified. The maximum OpenCode effort rule above also applies to complex design or high/critical analysis within an architecture assignment.
+Add one OpenCode assignment for each additional component owner, competitor or judge. For example, three DeepSeek owners on distinct components need eight delegated assignments in total. Add Hy4 on one of those components and a judge, and the total becomes ten. The reserved exceptional Neon assignment adds one only when justified.
 
 ## Number of implementation candidates
 
@@ -77,7 +77,7 @@ Count independent solutions to the same subtask. Exclude planners, reviewers and
 | High | 1 or 2 | DeepSeek, then Hy4 |
 | Critical | 1, 2 or 3 | DeepSeek, then Hy4, then Kimi K3.1 Pro |
 
-| Candidate count | Implementer assignments | Judge assignments | Other delegated roles | Total delegated assignments | Including existing coordinator |
+| Candidates for a single component | Implementer assignments | Judge assignments | Other delegated roles | Total delegated assignments | Including existing coordinator |
 |---|---|---|---|---|---|
 | 1 | 1 | 0 | 5 | 6 | 7 |
 | 2 | 2 | 1 | 5 | 8 | 9 |
@@ -87,7 +87,7 @@ Count independent solutions to the same subtask. Exclude planners, reviewers and
 
 Each entry is a subtask suffix. Ranges are inclusive. T00 is the shared testing strategy. Do not reopen completed work.
 
-| Task | Low | Medium | High | Critical | Grouped implementers at ceiling | Delegated assignments at ceiling |
+| Task | Low | Medium | High | Critical | Most candidates per component | Delegated roles for that component alone |
 |---|---|---|---|---|---|---|
 | T01 | 1-2, 4-6 | 3, 7 | — | — | 1 | 6 |
 | T02 | 3 | 1, 4 | — | 2, 5 | 2 | 8 |
@@ -108,15 +108,17 @@ Apply the tighter of the risk limit and the following release limits. A higher r
 | 2 | T02.5, T03.3, T04.2, T04.4, T05.2, T05.7, T06.3, T08.2, T08.5, T08.6 |
 | 1 | All remaining listed subtasks |
 
-Honor an explicit user count first. For new or materially changed work, classify the actual risk and use the risk limits. Start with one solution. Add Hy4 only when two distinct designs have a measurable trade-off. Add Kimi only for a third distinct approach to a critical risk. Record the approaches, distinguishing checks and actual count before dispatch. Skip judging single solutions and retain independent checks. Missing providers follow the fallback rules above.
+Honor an explicit user count first. For new or materially changed work, classify the actual risk and use the risk limits. For eligible high or critical components, actively look for distinct designs during planning. Assign Hy4 alongside DeepSeek when a test or measurement can distinguish the alternatives, especially for failure handling, resource accounting or privacy. Add Kimi for a third meaningful approach to an eligible critical risk. Record the comparison and checks, or briefly explain why one approach suffices. Skip judging single solutions and retain independent checks. Missing providers follow the fallback rules above.
 
 For example, T07.4 is critical because the exit code can mask incomplete coverage. Its explicit precedence rule needs one implementation and independent validation. T05.6 allows up to three distinct containment designs. If requested together, both receive critical review while T07.4 keeps one candidate.
 
-The final two columns assume all listed components are requested together at their ceilings, with compatible work grouped by model and one judge where needed. Recalculate for the pending scope and justified alternatives. One candidate needs six delegated assignments on the first pass.
+The final two columns describe the most competitive single component in each row. Estimate the full task from actual ownership and comparisons, counting shared roles once.
 
 ## Reuse implementation context
 
-Plan assignments by model and compatible scope. By default, give one implementer several features of the same task, including their tests and fixtures, in a single brief. List the allowed files and acceptance cases per subtask. Reuse that implementer for related fixes when the session and checkout still support it. Split work when isolation, dependencies, conflicting ownership or context limits require it.
+For multi-component tasks, prefer two or three parallel OpenCode owners when the work can be tested independently. A shared crate or model alone is insufficient reason to group everything. Agree on interfaces first, give shared files to one owner and list files, tests and acceptance cases per assignment. Keep tightly coupled edits together. If a broad task needs a single implementer, explain the concrete dependency. Reuse each owner for related fixes when possible.
+
+For example, T05 can split into bounded reads and buffer cleanup (T05.1–4), directory traversal and budgets (T05.5–8), and separate integration tests for nested limits, partial failures and ordering. The test author uses the agreed public contract and separate test files. This is implementation work and cannot replace independent validation. Consider a competing traversal design if the same checks can compare resource accounting across error paths.
 
 Preserve the candidate count and model lineup for each component. For example, one DeepSeek agent can implement T04.2 and T04.4 in one isolated worktree while one Hy4 agent implements both independently in another from the same baseline. Keep changes and test evidence separable so the judge can choose a different winner for each component. For three-candidate components, Kimi supplies the third independent solution. Keep independent reviewers separate from authors and follow the fresh review requirements below.
 
@@ -131,6 +133,10 @@ When an agent reports context compaction, tell the user which assignment was aff
 5. Run workspace checks before dispatching fresh, independent verification, validation and improvement review in parallel on the same stable snapshot. The verifier reproduces commands. The validator derives adversarial cases from the original criteria independently of the authors, specification reviewer and candidate judge. Collect all findings before changing the snapshot. Record optional improvements for the user. Batch defect fixes with regression tests, rerun workspace checks and repeat affected independent reviews with fresh DeepSeek agents. Include affected interactions and expand coverage if the impact is uncertain. Escalate unresolved defects after two correction rounds to Astra.
 6. Track assignments, snapshot, evidence, status and next action in the task record. Use `PASS`, `FAIL` or `BLOCKED` per criterion. The coordinator checks the evidence and Definition of Done before closure. Update only verified checklist entries. Explain the result, limitations and remaining work in the user's language.
 7. When the feature is complete, open a pull request for the implemented feature with a concise description of what was done (summary of changes, verification evidence and any remaining items), omitting personal data and secrets. If a pull request cannot be opened, state the limitation.
+
+## Coordinator's closing message
+
+At the end of every implementation run, including partial or blocked runs, tell the user what happened in their language. Lead with a short paragraph of three to five sentences. Describe what changed for the user, the main obstacle and how it was resolved or why it remains open. Include a concrete verification result and any remaining limitation or PR status. Mention an alternative or correction only if it affected the outcome. Use the actual evidence and never invent an obstacle. Keep detailed checklists and agent logs in the task record.
 
 ## Every assigned agent
 
