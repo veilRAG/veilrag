@@ -6,6 +6,8 @@ T08 adds Spanish entity NIF/CIF, personal NIF with K/L/M prefixes, NUSS, and Mar
 
 Entity NIF/CIF is Medium. Accept numeric controls for A/B/E/H, alphabetic controls for N/P/Q/R/S/W, and either form for C/D/F/G/J/U/V as the T08 compatibility policy. The corresponding official classification uses numeric controls for the latter group. Personal NIF K/L/M and NUSS are High. K/L/M coverage follows the AEAT technical specification for seven numeric characters and the personal mod-23 check. The regulation describes the middle characters as alphanumeric. The planned detector covers the verifiable numeric subset. [Eustat control specification](https://www.eustat.eus/documentos/datos/CT_fusion_cas.pdf#page=25) · [AEAT identifier specification](https://www.caib.es/sites/civitasmanualsisuport/f/41519#page=9) · [RD 1065/2007, arts. 19–20](https://www.boe.es/buscar/act.php?id=BOE-A-2007-15984#a19)
 
+For NUSS, the TGSS first-affiliation table lists codes 01–53, 56, and 99. It reserves 00 as a missing-data value in the sample. The checksum reference documents the mod-97 calculation using the two-digit code and eight-digit serial. Multiply the code by 10,000,000 when the serial is below 10,000,000, and by 100,000,000 otherwise. Add the serial and compare the remainder to the two-digit control. The checksum formula has secondary-source evidence, while the code table comes directly from TGSS. [TGSS first-affiliation table](https://www.seg-social.es/wps/wcm/connect/wss/320b09c6-dc33-42be-b532-08880e618742/MCVLGuia20180725.pdf?MOD=AJPERES#page=23) · [Published NUSS checksum formula](https://www.letranif.com/formula-para-calcular-nuss-naf/)
+
 Markdown uses the existing bounded UTF-8 read path. CSV scans every cell, JSON scans keys, string values, and numeric lexemes, and dotenv scans values in `.env`, `*.env`, and `.env.*` with a nonempty suffix. Dotenv classification takes priority for names such as `.env.json`. Comments are ignored. An empty JSON file is malformed.
 
 Keep findings from fields validated before a syntax error or structured limit. The current provisional field is discarded. Other files continue, and each incomplete file stays out of the fully analyzed count. T07 status precedence still applies. An incomplete scan with a threshold hit exits 3 by default and 1 with `--allow-incomplete`. CLI output retains counts and uses static diagnostics.
@@ -106,7 +108,7 @@ Use the same frozen reference sink and expectations across candidates. Validate 
 | --- | --- | --- |
 | Planning, staffing, reconciliation, and contract | GPT-6.3 Astra, medium | Reports delivered |
 | Architecture and privacy | Gemini 4 Neon, medium | Report delivered |
-| T08.1 identifier boundary fixtures | DeepSeek V4.1 Flash, high | Dispatched against starting revision |
+| T08.1 identifier boundary fixtures | DeepSeek V4.1 Flash, high | Candidate `554a7e1` integrated as `3ab6d71`. The author reported 243 passing workspace tests. Coordinator independently checked 13 labeled byte ranges across 12 fixtures. CIF and K/L/M label follow-up dispatched. |
 | T08.4 Markdown | DeepSeek V4.1 Flash, max | Dispatched against starting revision |
 | Shared acceptance harness | DeepSeek V4.1 Flash, max | Initial work dispatched against starting revision |
 | Entity CIF and personal K/L/M NIF | DeepSeek V4.1 Flash max and Hy4 high | Planned, separate selectable commits |
