@@ -108,7 +108,7 @@ Use the same frozen reference sink and expectations across candidates. Validate 
 | --- | --- | --- |
 | Planning, staffing, reconciliation, and contract | GPT-6.3 Astra, medium | Reports delivered |
 | Architecture and privacy | Gemini 4 Neon, medium | Report delivered |
-| T08.1 identifier boundary fixtures | DeepSeek V4.1 Flash, high | Candidate `554a7e1` integrated as `3ab6d71`. The author reported 243 passing workspace tests. Coordinator independently checked 13 labeled byte ranges across 12 fixtures. CIF and K/L/M label follow-up dispatched. |
+| T08.1 identifier boundary fixtures | DeepSeek V4.1 Flash, high | Candidate `554a7e1` integrated as `3ab6d71`. The author reported 243 passing workspace tests. Coordinator independently checked 13 labeled byte ranges across 12 fixtures. CIF and K/L/M follow-up `de2795c` integrated as `8644bfb`. Coordinator independently recomputed 58 checksum and raw byte labels across the 27 new fixtures. |
 | T08.4 Markdown | DeepSeek V4.1 Flash, max | Candidate `ba67718` integrated as `90e1112`. Coordinator reran the four workspace gates on `90e1112`. All 250 tests passed, including direct and nested Markdown scanning, UTF-8 offsets and limits, byte preservation, and output privacy. Independent review remains pending. |
 | Shared acceptance harness | DeepSeek V4.1 Flash, max | Initial work dispatched against starting revision |
 | Entity CIF and personal K/L/M NIF | DeepSeek V4.1 Flash max and Hy4 high | Planned, separate selectable commits |
