@@ -492,7 +492,7 @@ fn t08_nuss_binary_accepts_valid_controls_with_leading_zeros() -> Result<(), Box
         &relative,
         "tests/corpus/t08-acceptance/nuss/valid_controls.txt",
         &[("Total findings", 3)],
-        &["010000000177", "123456789002", "281234567840"],
+        &["011234567884", "123456789002", "281234567840"],
     )
 }
 
@@ -505,6 +505,6 @@ fn t08_nuss_binary_rejects_single_digit_mutations() -> Result<(), Box<dyn Error>
         &relative,
         "tests/corpus/t08-acceptance/nuss/mutations.txt",
         &[("Total findings", 0)],
-        &["020000000177", "010000000197", "010000000178"],
+        &["021234567884", "011234567894", "011234567885"],
     )
 }

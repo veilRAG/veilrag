@@ -1,3 +1,3 @@
-body-mutation 020000000177
-control-tens 010000000197
-control-ones 010000000178
+body-mutation 021234567884
+control-tens 011234567894
+control-ones 011234567885

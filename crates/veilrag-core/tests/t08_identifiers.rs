@@ -88,7 +88,7 @@ const EXPECTED_LABEL_SLICES: &[ExpectedFixtureLabels] = &[
     (
         "nuss_valid_controls",
         &[
-            ("nuss", 17, 29, "010000000177"),
+            ("nuss", 17, 29, "011234567884"),
             ("nuss", 46, 58, "123456789002"),
             ("nuss", 68, 80, "281234567840"),
         ],
@@ -97,15 +97,15 @@ const EXPECTED_LABEL_SLICES: &[ExpectedFixtureLabels] = &[
 ];
 
 const NUSS_VALID_TOKENS: &[(&str, u32)] = &[
-    ("010000000177", 77),
+    ("011234567884", 84),
     ("123456789002", 2),
     ("281234567840", 40),
 ];
 
 const NUSS_MUTATION_TOKENS: &[(&str, u32)] = &[
-    ("020000000177", 77),
-    ("010000000197", 97),
-    ("010000000178", 78),
+    ("021234567884", 84),
+    ("011234567894", 94),
+    ("011234567885", 85),
 ];
 
 fn parse_ascii_decimal(bytes: &[u8]) -> Option<u64> {
