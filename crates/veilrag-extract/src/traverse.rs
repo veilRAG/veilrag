@@ -335,12 +335,57 @@ pub fn traverse_root(
     traverse_root_with_fs(&StdFileSystem, root, extraction, budget)
 }
 
+/// Traverses a root regular file or directory in stable sorted depth-first
+/// order, handing each file outcome to `visit` as soon as it is produced.
+///
+/// The callback takes ownership of the [`ExtractionOutcome`] and runs before
+/// traversal opens any subsequent candidate file, so a caller can drop the
+/// outcome immediately to wipe extracted text. Outcomes are not retained by
+/// the traversal. Root discovery and root directory listing errors are
+/// returned as [`RootError`] without invoking `visit`. Ordering, policies,
+/// limits, counters and incompleteness signals match [`traverse_root`].
+pub fn visit_root(
+    root: &Path,
+    extraction: ExtractionConfig,
+    budget: TraversalBudget,
+    visit: impl FnMut(ExtractionOutcome),
+) -> Result<(TraversalCounters, IncompletenessSignals), RootError> {
+    visit_root_with_fs(&StdFileSystem, root, extraction, budget, visit)
+}
+
 fn traverse_root_with_fs<F: FileSystem>(
     fs: &F,
     root: &Path,
     extraction: ExtractionConfig,
     budget: TraversalBudget,
 ) -> Result<TraversalReport, RootError> {
+    let mut outcomes = Vec::new();
+    let mut visit = |outcome| outcomes.push(outcome);
+    let (counters, signals) = traverse_with_fs(fs, root, extraction, budget, &mut visit)?;
+    Ok(TraversalReport {
+        outcomes,
+        counters,
+        signals,
+    })
+}
+
+fn visit_root_with_fs<F: FileSystem, V: FnMut(ExtractionOutcome)>(
+    fs: &F,
+    root: &Path,
+    extraction: ExtractionConfig,
+    budget: TraversalBudget,
+    mut visit: V,
+) -> Result<(TraversalCounters, IncompletenessSignals), RootError> {
+    traverse_with_fs(fs, root, extraction, budget, &mut visit)
+}
+
+fn traverse_with_fs<F: FileSystem, V: FnMut(ExtractionOutcome)>(
+    fs: &F,
+    root: &Path,
+    extraction: ExtractionConfig,
+    budget: TraversalBudget,
+    visit: &mut V,
+) -> Result<(TraversalCounters, IncompletenessSignals), RootError> {
     let metadata = fs
         .symlink_metadata(root)
         .map_err(|error| RootError::Io(error.kind()))?;
@@ -349,7 +394,7 @@ fn traverse_root_with_fs<F: FileSystem>(
         EntryKind::LinkOrReparse => Err(RootError::RejectedLink),
         EntryKind::Special => Err(RootError::NonRegular),
         EntryKind::File => {
-            let mut state = TraversalState::new(fs, extraction, budget, PathBuf::new());
+            let mut state = TraversalState::new(fs, extraction, budget, PathBuf::new(), visit);
             if budget.max_files == 0 {
                 state.signals.max_files_exceeded = true;
                 state.counters.skipped_over_file_limit = 1;
@@ -361,13 +406,14 @@ fn traverse_root_with_fs<F: FileSystem>(
                 };
                 state.record_outcome(outcome);
             }
-            Ok(state.into_report())
+            Ok(state.into_totals())
         }
         EntryKind::Directory => {
             let canonical_root = fs
                 .canonicalize(root)
                 .map_err(|error| RootError::Io(error.kind()))?;
-            let mut state = TraversalState::new(fs, extraction, budget, canonical_root.clone());
+            let mut state =
+                TraversalState::new(fs, extraction, budget, canonical_root.clone(), visit);
             state.visited.insert(canonical_root);
             let listing = state
                 .read_listing(root)
@@ -377,29 +423,30 @@ fn traverse_root_with_fs<F: FileSystem>(
             }
             state.counters.directories_visited += 1;
             state.process_listing(0, listing);
-            Ok(state.into_report())
+            Ok(state.into_totals())
         }
     }
 }
 
-struct TraversalState<'a, F: FileSystem> {
+struct TraversalState<'a, F: FileSystem, V: FnMut(ExtractionOutcome)> {
     fs: &'a F,
     extraction: ExtractionConfig,
     budget: TraversalBudget,
     canonical_root: PathBuf,
     visited: BTreeSet<PathBuf>,
-    outcomes: Vec<ExtractionOutcome>,
+    visit: &'a mut V,
     counters: TraversalCounters,
     signals: IncompletenessSignals,
     stop: bool,
 }
 
-impl<'a, F: FileSystem> TraversalState<'a, F> {
+impl<'a, F: FileSystem, V: FnMut(ExtractionOutcome)> TraversalState<'a, F, V> {
     fn new(
         fs: &'a F,
         extraction: ExtractionConfig,
         budget: TraversalBudget,
         canonical_root: PathBuf,
+        visit: &'a mut V,
     ) -> Self {
         Self {
             fs,
@@ -407,19 +454,15 @@ impl<'a, F: FileSystem> TraversalState<'a, F> {
             budget,
             canonical_root,
             visited: BTreeSet::new(),
-            outcomes: Vec::new(),
+            visit,
             counters: TraversalCounters::default(),
             signals: IncompletenessSignals::default(),
             stop: false,
         }
     }
 
-    fn into_report(self) -> TraversalReport {
-        TraversalReport {
-            outcomes: self.outcomes,
-            counters: self.counters,
-            signals: self.signals,
-        }
+    fn into_totals(self) -> (TraversalCounters, IncompletenessSignals) {
+        (self.counters, self.signals)
     }
 
     fn record_outcome(&mut self, outcome: ExtractionOutcome) {
@@ -449,7 +492,7 @@ impl<'a, F: FileSystem> TraversalState<'a, F> {
                 }
             }
         }
-        self.outcomes.push(outcome);
+        (self.visit)(outcome);
     }
 
     /// Reads one directory with only the unspent portion of the global entry
@@ -599,7 +642,7 @@ mod tests {
 
     use super::{
         ExtractionConfig, ExtractionOutcome, RootError, TraversalBudget, UnreadableReason,
-        traverse_root_with_fs,
+        traverse_root_with_fs, visit_root_with_fs,
     };
     use crate::fs::{DirectoryEntry, DirectoryListing, EntryKind, EntryMetadata, FileSystem};
 
@@ -1511,6 +1554,221 @@ mod tests {
         assert!(report.signals().max_files_exceeded);
         assert_eq!(report.counters().skipped_over_file_limit(), 1);
         assert!(fs.opened().is_empty());
+        Ok(())
+    }
+
+    fn assert_visit_parity(
+        fs: &FakeFs,
+        root: &str,
+        budget: TraversalBudget,
+    ) -> Result<(), Box<dyn Error>> {
+        assert_visit_parity_with_config(fs, root, ExtractionConfig::default(), budget)
+    }
+
+    fn assert_visit_parity_with_config(
+        fs: &FakeFs,
+        root: &str,
+        extraction: ExtractionConfig,
+        budget: TraversalBudget,
+    ) -> Result<(), Box<dyn Error>> {
+        let expected = traverse_root_with_fs(fs, Path::new(root), extraction, budget);
+        let mut visited = Vec::new();
+        let actual = visit_root_with_fs(fs, Path::new(root), extraction, budget, |outcome| {
+            visited.push(outcome)
+        });
+        match (expected, actual) {
+            (Ok(report), Ok((counters, signals))) => {
+                assert_eq!(visited, report.outcomes());
+                assert_eq!(counters, report.counters());
+                assert_eq!(signals, report.signals());
+                Ok(())
+            }
+            (Err(expected), Err(actual)) => {
+                assert_eq!(expected, actual);
+                assert!(visited.is_empty());
+                Ok(())
+            }
+            (Ok(_), Err(actual)) => {
+                Err(format!("expected traversal success, visit returned {actual:?}").into())
+            }
+            (Err(expected), Ok(_)) => {
+                Err(format!("expected traversal error {expected:?}, visit succeeded").into())
+            }
+        }
+    }
+
+    #[test]
+    fn t06_5_visit_root_parity_covers_root_files_and_errors() -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_file("ok.txt", b"ok", None);
+        fs.add_file("empty.txt", b"", None);
+        fs.add_file("unsupported.md", b"unsupported", None);
+        fs.add_file("invalid.txt", &[0xFF, 0xFE], None);
+        fs.add_file(
+            "unreadable.txt",
+            b"synthetic",
+            Some(ErrorKind::PermissionDenied),
+        );
+        fs.add_file("truncated.txt", b"abcdef", None);
+        fs.add_link("link-root");
+        fs.add_special("special-root");
+        fs.add_dir_with_error("broken-root", &[], ErrorKind::PermissionDenied);
+        fs.add_dir_with_iteration_error(
+            "partial-root",
+            &["partial-root/a.txt"],
+            ErrorKind::PermissionDenied,
+        );
+        fs.add_file("partial-root/a.txt", b"a", None);
+
+        assert_visit_parity(&fs, "ok.txt", TraversalBudget::default())?;
+        assert_visit_parity(&fs, "empty.txt", TraversalBudget::default())?;
+        assert_visit_parity(&fs, "unsupported.md", TraversalBudget::default())?;
+        assert_visit_parity(&fs, "invalid.txt", TraversalBudget::default())?;
+        assert_visit_parity(&fs, "unreadable.txt", TraversalBudget::default())?;
+        assert_visit_parity_with_config(
+            &fs,
+            "truncated.txt",
+            ExtractionConfig::new(2),
+            TraversalBudget::default(),
+        )?;
+        assert_visit_parity(&fs, "link-root", TraversalBudget::default())?;
+        assert_visit_parity(&fs, "special-root", TraversalBudget::default())?;
+        assert_visit_parity(&fs, "missing-root", TraversalBudget::default())?;
+        assert_visit_parity(&fs, "broken-root", TraversalBudget::default())?;
+        assert_visit_parity(&fs, "partial-root", TraversalBudget::default())?;
+
+        let mut empty_fs = FakeFs::new();
+        empty_fs.add_dir("empty-root", &[]);
+        assert_visit_parity(&empty_fs, "empty-root", TraversalBudget::default())?;
+        Ok(())
+    }
+
+    #[test]
+    fn t06_5_visit_root_parity_covers_nested_order_failures_links_and_cycles()
+    -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_dir(
+            "root",
+            &[
+                "root/z.txt",
+                "root/sub",
+                "root/b.md",
+                "root/special",
+                "root/link",
+                "root/broken",
+                "root/inside.txt",
+                "root/broken.txt",
+            ],
+        );
+        fs.add_file("root/inside.txt", b"inside", None);
+        fs.add_file("root/z.txt", b"z", None);
+        fs.add_file("root/b.md", b"md", None);
+        fs.add_file("root/broken.txt", b"x", Some(ErrorKind::PermissionDenied));
+        fs.add_link("root/link");
+        fs.add_special("root/special");
+        fs.add_dir_with_error("root/broken", &[], ErrorKind::PermissionDenied);
+        fs.add_dir("root/sub", &["root/sub/deep.txt", "root/sub/bad.txt"]);
+        fs.add_file("root/sub/deep.txt", b"deep", None);
+        fs.add_file("root/sub/bad.txt", b"bad", None);
+        assert_visit_parity(&fs, "root", TraversalBudget::default())?;
+
+        let mut cycle_fs = FakeFs::new();
+        cycle_fs.add_dir("root", &["root/escape", "root/a", "root/b"]);
+        cycle_fs.add_dir("root/escape", &["root/escape/secret.txt"]);
+        cycle_fs.add_file("root/escape/secret.txt", b"outside", None);
+        cycle_fs.set_canonical("root/escape", "outside/escape");
+        cycle_fs.add_dir("root/a", &["root/a/one.txt"]);
+        cycle_fs.add_file("root/a/one.txt", b"one", None);
+        cycle_fs.set_canonical("root/a", "root/a");
+        cycle_fs.add_dir("root/b", &["root/b/two.txt"]);
+        cycle_fs.add_file("root/b/two.txt", b"two", None);
+        cycle_fs.set_canonical("root/b", "root/a");
+        assert_visit_parity(&cycle_fs, "root", TraversalBudget::default())?;
+        Ok(())
+    }
+
+    #[test]
+    fn t06_5_visit_root_parity_covers_budgets_and_limits() -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_dir(
+            "root",
+            &["root/a.txt", "root/b.txt", "root/c.txt", "root/sub"],
+        );
+        fs.add_file("root/a.txt", b"a", None);
+        fs.add_file("root/b.txt", b"b", None);
+        fs.add_file("root/c.txt", b"c", None);
+        fs.add_dir("root/sub", &["root/sub/deep.txt"]);
+        fs.add_file("root/sub/deep.txt", b"deep", None);
+        let defaults = TraversalBudget::default();
+
+        assert_visit_parity(&fs, "root/a.txt", defaults.with_max_files(0))?;
+        assert_visit_parity(&fs, "root", defaults.with_max_files(3))?;
+        assert_visit_parity(&fs, "root", defaults.with_max_files(4))?;
+        assert_visit_parity(&fs, "root", defaults.with_max_depth(0))?;
+        assert_visit_parity(&fs, "root", defaults.with_max_depth(1))?;
+        assert_visit_parity(&fs, "root", defaults.with_max_depth(2))?;
+        assert_visit_parity(&fs, "root", defaults.with_max_directory_entries(3))?;
+        assert_visit_parity(&fs, "root", defaults.with_max_directory_entries(4))?;
+        assert_visit_parity(&fs, "root", defaults.with_max_directory_entries(5))?;
+        assert_visit_parity_with_config(&fs, "root", ExtractionConfig::new(2), defaults)?;
+
+        let mut partial_fs = FakeFs::new();
+        partial_fs.add_dir("root", &["root/d1", "root/d2"]);
+        partial_fs.add_dir_with_iteration_error(
+            "root/d1",
+            &["root/d1/a.txt"],
+            ErrorKind::PermissionDenied,
+        );
+        partial_fs.add_file("root/d1/a.txt", b"a", None);
+        partial_fs.add_dir_with_iteration_error(
+            "root/d2",
+            &["root/d2/b.txt"],
+            ErrorKind::PermissionDenied,
+        );
+        partial_fs.add_file("root/d2/b.txt", b"b", None);
+        assert_visit_parity(&partial_fs, "root", defaults.with_max_directory_entries(2))?;
+        assert_visit_parity(&partial_fs, "root", defaults.with_max_directory_entries(3))?;
+        Ok(())
+    }
+
+    #[test]
+    fn t06_5_visit_callback_runs_before_subsequent_file_open() -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_dir("root", &["root/z.txt", "root/sub", "root/b.md"]);
+        fs.add_dir("root/sub", &["root/sub/one.txt"]);
+        fs.add_file("root/sub/one.txt", b"one", None);
+        fs.add_file("root/b.md", b"unsupported", None);
+        fs.add_file("root/z.txt", b"z", None);
+
+        let mut visits = Vec::new();
+        let (counters, signals) = visit_root_with_fs(
+            &fs,
+            Path::new("root"),
+            ExtractionConfig::default(),
+            TraversalBudget::default(),
+            |outcome| {
+                let opened_before = fs.opened();
+                let text = outcome.text().map(str::to_owned);
+                visits.push((opened_before, text));
+                drop(outcome);
+            },
+        )?;
+
+        let one = FakeFs::path("root/sub/one.txt");
+        let z = FakeFs::path("root/z.txt");
+        assert_eq!(
+            visits,
+            vec![
+                (vec![], None),
+                (vec![one.clone()], Some(String::from("one"))),
+                (vec![one.clone(), z.clone()], Some(String::from("z"))),
+            ]
+        );
+        assert_eq!(fs.opened(), vec![one, z]);
+        assert_eq!(counters.files_discovered(), 3);
+        assert_eq!(counters.files_extracted(), 2);
+        assert_eq!(counters.files_unsupported(), 1);
+        assert!(signals.unsupported_file);
         Ok(())
     }
 }

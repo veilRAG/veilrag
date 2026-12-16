@@ -6,15 +6,22 @@
 
 Detect sensitive information, sanitize documents, verify integrity with SHA-256 manifests, and track what data reaches your AI systems—locally, without external APIs or telemetry.
 
-> 🚧 **Pre-`v0.1.0` Design Stage** — This repository currently contains architectural and design documentation only (no implementation or active CI yet).
+> 🚧 **Pre-`v0.1.0`** — The local `veilrag scan` CLI for UTF-8 `.txt` files and directories is executable; structured formats, threshold flags and release hardening remain planned.
 
 ---
 
-## Quick Start *(Planned CLI)*
+## Quick Start
 
 ```bash
-# v0.1.0 — Scan text/structured files for validated Spanish & EU PII
+# v0.1.0 (current) — Scan a UTF-8 .txt file or directory
+veilrag scan tests/corpus/dni/valid.txt
 veilrag scan ./documents
+veilrag scan -- -name-starting-with-dash.txt
+veilrag --version
+veilrag --help
+veilrag scan --help
+
+# Planned — threshold policy (T07) and additional structured formats (T08)
 veilrag scan ./documents --fail-on high
 
 # v0.2.0 — Secrets, declared target AI manifest, Pre-RAG sanitization & verification
@@ -26,6 +33,8 @@ veilrag scan ./documents \
 veilrag sanitize ./documents --output-dir ./sanitized --manifest ./manifest.json
 veilrag verify ./manifest.json --source ./documents
 ```
+
+`scan` currently accepts exactly one non-empty path and no flags besides `-h`/`--help`; use `--` before a path that starts with `-`. Options such as `--fail-on` (T07) and formats other than `.txt` (T08) are planned. An incomplete scan prints the summary to stdout, one warning per active reason to stderr, and exits `3`.
 
 ### Example Output *(Illustrative — `v0.3.0`+ rich-document scope)*
 
@@ -64,19 +73,19 @@ To ship a small, audited, well-tested foundation first, **`v0.1.0`** focuses str
 
 ---
 
-## Exit Codes *(Planned Specification)*
+## Exit Codes
 
-### `scan` Precedence: `4 > 2 > 3 > 1 > 0`
+### `scan` Exit Codes (Current and Planned)
 
 | Code | Meaning |
 | ---: | :--- |
-| `0` | Scan completed cleanly; no findings met or exceeded `--fail-on` (or `--fail-on` was omitted and coverage was complete) |
-| `1` | Scan completed cleanly and findings met or exceeded `--fail-on` |
-| `2` | Invalid CLI arguments or configuration error |
-| `3` | Incomplete scan (unreadable, encrypted, or image-only files under default strict coverage policy) |
-| `4` | Internal error |
+| `0` | Scan completed cleanly with complete coverage |
+| `1` | Planned for T07: findings met or exceeded `--fail-on` |
+| `2` | Invalid CLI arguments or invalid scan root |
+| `3` | Incomplete scan (truncated, unreadable, unsupported or skipped inputs, traversal limits, or scanner budget exhaustion) |
+| `4` | Internal or output error |
 
-*Without `--fail-on`, `scan` reports all findings and exits `0` when coverage is complete, or `3` if files could not be fully analyzed.*
+Current `scan` behavior: complete scans print the summary to stdout and exit `0`; incomplete scans print the summary to stdout and one `Warning: incomplete scan - <reason>.` line per active reason to stderr, then exit `3`. An invalid scan root prints only `Error: invalid scan root.` to stderr and exits `2`. An internal or output error makes a best-effort write of `Error: internal failure.` to stderr and exits `4`. `--fail-on` and `--allow-incomplete` remain planned for T07, including the precedence `4 > 2 > 3 > 1 > 0`.
 
 ### `verify` Exit Codes (`v0.2.0`)
 
