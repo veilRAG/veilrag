@@ -171,17 +171,23 @@ On `d2556b8`, formatting, locked Clippy, build, and 344 unfiltered tests passed.
 
 The permanent test patch `7645064` was integrated as `3d56c7c`. Commit `224af45` shares a single reference sink across the parser tests. The frozen corpus, labels, and adapter source are unchanged. Standard workspace tests now check all 39 tax identifier fixtures and 71 expected findings, the public scanning and source mapping pipeline on 13 structured fixtures, per-detector CLI counts, and all four parser comparison cases.
 
-DeepSeek V4.1 Flash low independently verified formatting, locked Clippy, locked build, 350 tests with no failures or skips, README links and CLI help on `224af45`. DeepSeek V4.1 Flash max rechecked the four findings, independently exercised the grouped NUSS and lone-CR dotenv corrections in the CLI, and found no regressions. The separate DeepSeek V4.1 Flash high black-box recheck failed twice at provider startup with account authentication unavailable. Neither run produced a review or requested approval. The previous black-box review passed all criteria on `e28884d`; the changed NUSS and dotenv behavior still awaits the required recheck in that separate role.
+DeepSeek V4.1 Flash low independently verified formatting, locked Clippy, locked build, 350 tests with no failures or skips, README links, and CLI help on `224af45`. DeepSeek V4.1 Flash max rechecked the four findings, independently exercised the grouped NUSS and lone-CR dotenv corrections in the CLI, and found no regressions. The separate DeepSeek V4.1 Flash high black-box recheck failed twice at provider startup because account authentication was unavailable. The user authorized a fresh Gemini 4 Neon medium validator, which passed the recheck on `408a2dd`. The diff from `224af45` contained only this report.
 
 | Criterion | Evidence on reviewed snapshots | Status |
 | --- | --- | --- |
 | T08.1 | Documented variant mapping, Unicode boundaries, and overlap. Independent original black-box review and permanent exact-span DNI/NIE/CIF/K/L/M corpus checks pass. | PASS |
 | T08.2 | All three CIF control classes and K/L/M coverage and severity pass independent original black-box review and final corpus and attribution rechecks. | PASS |
-| T08.3 | Original boundary, mutation, and code coverage passed. Corrected grouped adjacency passes workspace tests and privacy review probes. Dedicated black-box recheck is blocked by provider authentication. | BLOCKED |
+| T08.3 | The final validator passed 35 binary probes for codes, serial and checksum boundaries, mutations, grouped adjacency, and longer digit chains. | PASS |
 | T08.4 | Headings, paragraphs, fenced text, direct/nested paths, and privacy pass the original black-box review and current workspace suite. | PASS |
 | T08.5 | Quoted delimiters, multiline fields, and malformed partial handling pass independent binary and current parser checks. | PASS |
 | T08.6 | Nested values, original escape ranges, malformed tails, and depth boundaries pass independent binary, pipeline, and parser checks. | PASS |
-| T08.7 | Naming, quotes, and comments passed the original black-box review. Corrected lone carriage returns pass workspace tests and privacy review probes. Dedicated black-box recheck is blocked by provider authentication. | BLOCKED |
+| T08.7 | The final validator passed 21 binary probes for naming, quotes, comments, lone CR, split CRLF at the byte cap, retention, privacy, and exit precedence. | PASS |
 | T08.8 | Independent original-byte and isolation probes passed. Permanent public structured pipeline and parser comparisons enforce those results on the current reviewed code. | PASS |
 
-The branch remains local and T08 remains open while the final independent gate is blocked. The repository's assignment rules specify no provider substitution for DeepSeek authentication failures without an explicit user override.
+The final validator also reproduced the five repository quick-start examples and verified the independent CIF, NIF, and NUSS counts and severity thresholds. Input hashes matched before and after the probes. The mechanical, privacy, and black-box evidence together satisfy the T00 Definition of Done for T08. Hosted CI remains a separate check on the pull request.
+
+## Competition assessment
+
+The additional candidates exposed distinct defects in truncation, per-segment limits, plaintext lifetime, and source mapping. They provided independent alternatives that kept the structured scan streaming and eliminated parser coupling. CIF, CSV, and dotenv also had simpler candidates that preserved the required behavior. The selected mapping still required one correction after candidate comparison, followed by one integrated review correction round.
+
+These results support retaining competing candidates for critical work. To evaluate the cost of the same approach on high-risk components, record comparable elapsed time, provider quota deltas, and allocation measurements in future comparisons. This run established the benefit in defects found and complexity avoided. Its cost and performance difference were unmeasured.
