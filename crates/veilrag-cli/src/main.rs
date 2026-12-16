@@ -21,7 +21,7 @@ const HELP_TEXT: &str = "\
 Usage: veilrag <--version | --help | scan <path>>
 
 Commands:
-  scan <path>   Scan a .txt file or directory
+  scan <path>   Scan a supported UTF-8 file or directory
   --version     Print version information
   --help        Show this help
 
@@ -30,7 +30,8 @@ Use --help after scan for scan usage.
 const SCAN_HELP_TEXT: &str = "\
 Usage: veilrag scan [--fail-on <level>] [--allow-incomplete] [--] <path>
 
-Scan one UTF-8 .txt file or directory in stable order.
+Scan one supported UTF-8 file or directory in stable order.
+Formats: .txt, .md, .csv, .json and dotenv (.env, *.env, .env.*).
 Use --fail-on <level> or --fail-on=<level> to exit 1 when findings meet or
 exceed low, medium, high or critical (case-insensitive).
 Use --allow-incomplete to preserve warnings but return 0 or 1 instead of 3.

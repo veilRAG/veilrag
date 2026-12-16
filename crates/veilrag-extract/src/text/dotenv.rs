@@ -73,16 +73,8 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                 continue 'lines;
             }
             if bytes[pos] == b'\r' {
-                if pos + 1 < len && bytes[pos + 1] == b'\n' {
-                    pos += 2;
-                    continue 'lines;
-                }
-                if pos + 1 >= len {
-                    return match self.input_end {
-                        InputEnd::Truncated => Err(ParseError::Limit(LimitKind::FileBytes)),
-                        InputEnd::Eof => Ok(()),
-                    };
-                }
+                pos = self.crlf_end(bytes, pos)?;
+                continue 'lines;
             }
 
             if bytes[pos] == b'#' {
@@ -96,13 +88,8 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                         continue 'lines;
                     }
                     if bytes[i] == b'\r' {
-                        if i + 1 < len && bytes[i + 1] == b'\n' {
-                            pos = i + 2;
-                            continue 'lines;
-                        }
-                        if i + 1 >= len && self.input_end == InputEnd::Truncated {
-                            return Err(ParseError::Limit(LimitKind::FileBytes));
-                        }
+                        pos = self.crlf_end(bytes, i)?;
+                        continue 'lines;
                     }
                     i += 1;
                 }
@@ -160,15 +147,11 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                 continue 'lines;
             }
             if first == b'\r' {
-                if pos + 1 < len && bytes[pos + 1] == b'\n' {
-                    self.begin_segment(SegmentKind::DotenvValue, pos)?;
-                    self.sink.end(pos)?;
-                    pos += 2;
-                    continue 'lines;
-                }
-                if pos + 1 >= len && self.input_end == InputEnd::Truncated {
-                    return Err(ParseError::Limit(LimitKind::FileBytes));
-                }
+                let next = self.crlf_end(bytes, pos)?;
+                self.begin_segment(SegmentKind::DotenvValue, pos)?;
+                self.sink.end(pos)?;
+                pos = next;
+                continue 'lines;
             }
 
             let outcome = if first == b'"' || first == b'\'' {
@@ -219,12 +202,8 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                     return Err(ParseError::Syntax);
                 }
                 if byte == b'\r' {
-                    if i + 1 < len && bytes[i + 1] == b'\n' {
-                        return Err(ParseError::Syntax);
-                    }
-                    if i + 1 >= len && self.input_end == InputEnd::Truncated {
-                        return Err(ParseError::Limit(LimitKind::FileBytes));
-                    }
+                    self.crlf_end(bytes, i)?;
+                    return Err(ParseError::Syntax);
                 }
                 self.add_decoded(&mut decoded, 1)?;
                 i += 1;
@@ -267,12 +246,8 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                 return Err(ParseError::Syntax);
             }
             if byte == b'\r' {
-                if i + 1 < len && bytes[i + 1] == b'\n' {
-                    return Err(ParseError::Syntax);
-                }
-                if i + 1 >= len && self.input_end == InputEnd::Truncated {
-                    return Err(ParseError::Limit(LimitKind::FileBytes));
-                }
+                self.crlf_end(bytes, i)?;
+                return Err(ParseError::Syntax);
             }
             self.add_decoded(&mut decoded, 1)?;
             i += 1;
@@ -317,13 +292,9 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                     return Ok(LineOutcome::NextLine(k + 1));
                 }
                 if bytes[k] == b'\r' {
-                    if k + 1 < len && bytes[k + 1] == b'\n' {
-                        self.sink.end(value_end)?;
-                        return Ok(LineOutcome::NextLine(k + 2));
-                    }
-                    if k + 1 >= len && self.input_end == InputEnd::Truncated {
-                        return Err(ParseError::Limit(LimitKind::FileBytes));
-                    }
+                    let next = self.crlf_end(bytes, k)?;
+                    self.sink.end(value_end)?;
+                    return Ok(LineOutcome::NextLine(next));
                 }
                 k += 1;
             }
@@ -334,14 +305,9 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
             return Ok(LineOutcome::NextLine(j + 1));
         }
         if bytes[j] == b'\r' {
-            if j + 1 < len && bytes[j + 1] == b'\n' {
-                self.sink.end(value_end)?;
-                return Ok(LineOutcome::NextLine(j + 2));
-            }
-            if j + 1 >= len && self.input_end == InputEnd::Truncated {
-                return Err(ParseError::Limit(LimitKind::FileBytes));
-            }
-            return Err(ParseError::Syntax);
+            let next = self.crlf_end(bytes, j)?;
+            self.sink.end(value_end)?;
+            return Ok(LineOutcome::NextLine(next));
         }
         Err(ParseError::Syntax)
     }
@@ -373,13 +339,9 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                 return Ok(LineOutcome::NextLine(i + 1));
             }
             if byte == b'\r' {
-                if i + 1 < len && bytes[i + 1] == b'\n' {
-                    self.commit_value(start, value_end)?;
-                    return Ok(LineOutcome::NextLine(i + 2));
-                }
-                if i + 1 >= len && self.input_end == InputEnd::Truncated {
-                    return Err(ParseError::Limit(LimitKind::FileBytes));
-                }
+                let next = self.crlf_end(bytes, i)?;
+                self.commit_value(start, value_end)?;
+                return Ok(LineOutcome::NextLine(next));
             }
 
             if byte == b'#' && (i == start || is_horizontal_whitespace(bytes[i - 1])) {
@@ -399,13 +361,9 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                         return Ok(LineOutcome::NextLine(j + 1));
                     }
                     if bytes[j] == b'\r' {
-                        if j + 1 < len && bytes[j + 1] == b'\n' {
-                            self.commit_value(start, value_end)?;
-                            return Ok(LineOutcome::NextLine(j + 2));
-                        }
-                        if j + 1 >= len && self.input_end == InputEnd::Truncated {
-                            return Err(ParseError::Limit(LimitKind::FileBytes));
-                        }
+                        let next = self.crlf_end(bytes, j)?;
+                        self.commit_value(start, value_end)?;
+                        return Ok(LineOutcome::NextLine(next));
                     }
                     j += 1;
                 }
@@ -425,6 +383,16 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
             self.sink.borrowed(start..end)?;
         }
         self.sink.end(end)
+    }
+
+    fn crlf_end(&self, bytes: &[u8], cr: usize) -> Result<usize, ParseError> {
+        match bytes.get(cr + 1) {
+            Some(b'\n') => Ok(cr + 2),
+            None if self.input_end == InputEnd::Truncated => {
+                Err(ParseError::Limit(LimitKind::FileBytes))
+            }
+            _ => Err(ParseError::Syntax),
+        }
     }
 
     fn end_of_input(&self) -> ParseResult {
@@ -763,6 +731,29 @@ mod tests {
         );
         assert_eq!(sink.segments, vec![value(2, 4, "ok", &[(2, 4, None)])]);
         Ok(())
+    }
+
+    #[test]
+    fn dotenv_lone_carriage_return_is_a_syntax_error_in_every_line_context() {
+        for line in [
+            "\r",
+            "# comment\rB=ignored",
+            "B=\r",
+            "B=ok\r# comment",
+            "B=\"a\rb\"",
+            "B='a\rb'",
+            "B=\"ok\"\r",
+            "B=\"ok\" # comment\rB=ignored",
+            "B=ok # comment\rB=ignored",
+        ] {
+            let source = format!("A=1\r\n{line}");
+            let mut sink = RecordingSink::new(&source);
+            assert_eq!(
+                parse(&source, InputEnd::Eof, LIMITS, &mut sink),
+                Err(ParseError::Syntax)
+            );
+            assert_eq!(sink.segments, vec![value(2, 3, "1", &[(2, 3, None)])]);
+        }
     }
 
     #[test]

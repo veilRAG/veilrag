@@ -166,38 +166,21 @@ fn is_group_separator(byte: u8) -> bool {
     matches!(byte, b' ' | b'-' | b'/')
 }
 
-fn is_grouping_space(ch: char) -> bool {
-    matches!(ch, ' ' | '\u{00A0}' | '\u{202F}')
-}
-
-fn is_grouped_guard_separator(ch: char) -> bool {
-    is_grouping_space(ch) || matches!(ch, '-' | '/' | '.')
-}
-
-fn is_compact_guard_separator(ch: char) -> bool {
-    matches!(ch, '-' | '/' | '.')
-}
-
-fn has_digit_before_separator(input: &str, start: usize, is_separator: fn(char) -> bool) -> bool {
-    let Some(prefix) = input.get(..start) else {
+fn extends_digit_chain(mut chars: impl Iterator<Item = char>, grouped: bool) -> bool {
+    let (Some(separator), Some(digit)) = (chars.next(), chars.next()) else {
         return false;
     };
-    let mut chars = prefix.chars().rev();
-    let Some(separator) = chars.next() else {
+    if !digit.is_ascii_digit() {
         return false;
-    };
-    is_separator(separator) && chars.next().is_some_and(|ch| ch.is_ascii_digit())
-}
-
-fn has_separator_before_digit(input: &str, end: usize, is_separator: fn(char) -> bool) -> bool {
-    let Some(suffix) = input.get(end..) else {
-        return false;
-    };
-    let mut chars = suffix.chars();
-    let Some(separator) = chars.next() else {
-        return false;
-    };
-    is_separator(separator) && chars.next().is_some_and(|ch| ch.is_ascii_digit())
+    }
+    match separator {
+        '-' | '/' | '.' => true,
+        '\u{00A0}' | '\u{202F}' => grouped,
+        // A regular space can separate complete identifiers or numbers in prose.
+        // Keep rejecting an ambiguous single digit appended to a grouped token.
+        ' ' => grouped && chars.next().is_none_or(|next| !next.is_ascii_digit()),
+        _ => false,
+    }
 }
 
 fn has_comma_before_digit(input: &str, end: usize) -> bool {
@@ -212,13 +195,12 @@ fn passes_longer_digit_guard(input: &str, start: usize, end: usize, grouped: boo
     if has_comma_before_digit(input, end) {
         return false;
     }
-    let is_separator = if grouped {
-        is_grouped_guard_separator as fn(char) -> bool
-    } else {
-        is_compact_guard_separator as fn(char) -> bool
-    };
-    !has_digit_before_separator(input, start, is_separator)
-        && !has_separator_before_digit(input, end, is_separator)
+    !input
+        .get(..start)
+        .is_some_and(|prefix| extends_digit_chain(prefix.chars().rev(), grouped))
+        && !input
+            .get(end..)
+            .is_some_and(|suffix| extends_digit_chain(suffix.chars(), grouped))
 }
 
 #[cfg(test)]
@@ -229,6 +211,27 @@ mod tests {
     use crate::scanner::{ScanBudget, ScanStatus, Scanner};
 
     type ExpectedSpan<'a> = (usize, usize, &'a str);
+
+    #[test]
+    fn grouped_nuss_survives_adjacent_numbers_and_identifiers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(NussDetector).build()?;
+        for (input, expected) in [
+            ("01 12345678 84 28 12345678 40", vec![(0, 14), (15, 29)]),
+            ("01 12345678 84 2026", vec![(0, 14)]),
+            ("2026 01 12345678 84", vec![(5, 19)]),
+        ] {
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete());
+            let spans: Vec<_> = report
+                .findings()
+                .iter()
+                .map(|finding| (finding.span().start(), finding.span().end()))
+                .collect();
+            assert_eq!(spans, expected);
+        }
+        Ok(())
+    }
 
     fn assert_spans(input: &str, expected: &[ExpectedSpan<'_>]) {
         let actual: Vec<(usize, usize, Option<&str>)> = find_nuss_candidates(input)

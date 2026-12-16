@@ -1,20 +1,20 @@
-# Spanish identifier coverage: DNI, NIE, entity NIF/CIF, and personal NIF K/L/M
+# Spanish identifier coverage
 
 ## Scope and baseline
 
-This document characterizes the existing `dni` and `nie` detector behavior against the clean `origin/main` baseline `2b7820b50ebb1ff6ebc257c9f66e5e1b0f88f6cc` (2026-12-16). It also freezes the source-backed synthetic fixture labels and target contract for the planned entity NIF/CIF detector (`cif`, severity `medium`) and personal NIF K/L/M detector (`nif`, severity `high`). The planned detectors are not part of the baseline runtime; their fixtures and labels are frozen for T08.2 implementation. This document does not change production detection rules, fixtures from earlier tasks, NUSS behavior, or existing overlap behavior.
+This document describes the Spanish tax identifiers and NUSS detected by `veilrag scan`. The DNI and NIE fixtures characterize the behavior at `2b7820b5`. T08 adds source-backed synthetic fixtures for entity NIF/CIF and the numeric forms of personal NIF K/L/M.
 
 The source specifications for the frozen contract are the [Eustat control specification](https://www.eustat.eus/documentos/datos/CT_fusion_cas.pdf#page=25), the [AEAT identifier specification](https://www.caib.es/sites/civitasmanualsisuport/f/41519#page=9), and [RD 1065/2007, arts. 19–20](https://www.boe.es/buscar/act.php?id=BOE-A-2007-15984#a19), as recorded in the [T08 task report](t08-task-report.md).
 
 ## Supported variants and detector mapping
 
-The baseline runtime registers `dni` and `nie`. The `cif` and `nif` rows below define the frozen fixture contract for the pending detectors. Each standalone variant maps to exactly one detector.
+Each standalone variant maps to one detector.
 
 | Variant | Detector ID | Severity | Accepted form | Validation | Notes |
 | --- | --- | --- | --- | --- | --- |
 | DNI | `dni` | `high` | `[0-9]{8}-?[A-Za-z]` | Parse exactly 8 ASCII digits, preserving leading zeros. The expected uppercase letter is the mod-23 table entry `TRWAGMYFPDXBNJZSQVHLCKE[number % 23]`. The input letter is compared ASCII case-insensitively. | One optional ASCII hyphen is allowed between the digits and the letter. Current baseline detector. |
 | NIE | `nie` | `high` | `[XYZxyz]-?[0-9]{7}-?[A-Za-z]` | Normalize the prefix `X`/`x` to `0`, `Y`/`y` to `1`, and `Z`/`z` to `2`; preserve leading zeros in the 7 digits to form an 8-digit number; apply the same mod-23 letter table and case-insensitive comparison. | One optional ASCII hyphen is allowed after the prefix and before the final letter. Only the `X`, `Y`, and `Z` prefixes are accepted. Current baseline detector. |
-| Entity NIF/CIF | `cif` | `medium` | Compact uppercase entity token: entity prefix from the groups below + 7 ASCII digits + one control character | Mod-10 control over the 7 digits; control value maps to numeric `0`–`9` or alphabetic `JABCDEFGHI[value]`. The accepted control form depends on the entity prefix group. | Frozen fixture contract for T08.2. The either-form compatibility policy for `C`/`D`/`F`/`G`/`J`/`U`/`V` differs from the strict published entity table; see below. |
+| Entity NIF/CIF | `cif` | `medium` | Entity prefix, seven ASCII digits, and one control character. Accepts ASCII case variants and optional hyphens after the prefix and before the control. | Mod-10 over the seven digits with prefix-specific control rules. | The corpus pins compact uppercase forms. |
 | Personal NIF K/L/M | `nif` | `high` | `[KLMklm]-?[0-9]{7}-?[A-Za-z]` | Take the 7-digit decimal value without any prefix weight; apply the mod-23 table `TRWAGMYFPDXBNJZSQVHLCKE[number % 23]`; compare the final ASCII letter case-insensitively. | Separate detector ID `nif`. One optional ASCII hyphen is allowed after the prefix and before the final letter. Frozen fixture contract for T08.2 and limited to seven ASCII digits. |
 
 The mod-23 check-letter table has 23 letters and excludes `I`, `Ñ`, `O`, and `U`. Token contents are ASCII: whitespace, dots, and repeated hyphens inside a token do not match.
@@ -48,13 +48,11 @@ The check letter uses the personal mod-23 table `TRWAGMYFPDXBNJZSQVHLCKE[number 
 
 **Scope limit versus the regulation.** RD 1065/2007 describes the middle characters of these personal identifiers as alphanumeric. This frozen contract follows the AEAT technical specification's verifiable seven-ASCII-digit subset only. It does not claim general acceptance of alphanumeric middle characters, does not claim full regulatory coverage for those forms, and these fixtures must not be cited as coverage for that broader regulatory description.
 
-### Explicitly not claimed here
+### Social Security number (NUSS)
 
-- Lowercase or hyphenated entity CIF tokens are not pinned by the CIF fixture labels; the frozen labels cover compact uppercase entity forms under the compatibility policy above.
-- NUSS rules are pending T08.3. No NUSS policy or fixtures are included this turn because province policy is still being reconciled with official TGSS documentation. No NUSS behavior is characterized or claimed here.
-- NIE prefixes beyond `X`, `Y`, and `Z` are not supported variants. `K`, `L`, and `M` belong to the separate `nif` detector and are not accepted as NIE prefixes.
-- Personal NIF K/L/M acceptance of alphanumeric middle characters is not claimed; only seven ASCII digits are covered.
-- Structured-text extraction is outside this characterization.
+`nuss` has severity `high`. It accepts twelve ASCII digits in compact form or as groups of two, eight, and two digits. A single space, hyphen, or slash can separate each pair of groups. It uses the TGSS code table and the short- and long-serial mod-97 rules documented in the [T08 task report](t08-task-report.md).
+
+An ASCII space can separate a grouped NUSS from another complete identifier or multi-digit number. A single ASCII digit immediately outside a grouped token, separated by one space, is treated as an ambiguous extension. The detector also protects against nearby digit chains joined by punctuation or nonbreaking grouping spaces.
 
 ## Current boundary, Unicode, and overlap behavior
 
@@ -69,7 +67,7 @@ The detectors are ASCII-only inside a candidate token, but they classify neighbo
 
 The frozen CIF and K/L/M fixtures use these same Unicode alphanumeric boundary rules, including NFC and NFD separated and attached neighbors with raw-byte offsets.
 
-### Cross-detector and within-NIE overlap policy
+### Cross-detector and within-detector overlap policy
 
 The detectors run independently and findings are never deduplicated across detector IDs. The scanner orders findings canonically by `(start, end, detector_id, severity)`.
 
@@ -78,7 +76,7 @@ The detectors run independently and findings are never deduplicated across detec
 - **Current policy within the NIE detector:** after the NIE detector emits a checksum-valid finding, a later NIE candidate that starts before the emitted finding's end is skipped. An earlier checksum-invalid candidate does not suppress a later valid candidate. The `fused_nie_overlap` fixture pins this greedy overlap suppression when two valid NIE interpretations share a letter.
 - **CIF and K/L/M separation:** entity NIF/CIF (`cif`) and personal NIF K/L/M (`nif`) are separate detector IDs and token families. Entity prefixes `A`/`B`/`E`/`H`, `N`/`P`/`Q`/`R`/`S`/`W`, and `C`/`D`/`F`/`G`/`J`/`U`/`V` belong to `cif`; `K`/`L`/`M` belong to `nif` and are not valid entity CIF prefixes. A standalone CIF token must not also emit `nif`, `dni`, or `nie`, and a standalone K/L/M token must not also emit `cif`, `dni`, or `nie`. Closed-world corpus comparison registers all four detector IDs so a token cannot be double-counted through another detector identity. Existing DNI/NIE overlap behavior above is unchanged.
 
-This patch documents and pins the frozen fixture contract; it does not change the overlap policy or production code.
+The same cross-detector rule applies when a personal NIF shares its final letter with the start of a valid NIE. The CIF and personal NIF detectors use greedy within-detector overlap suppression after a checksum-valid finding.
 
 ## Fixture and expectation conventions
 
@@ -90,7 +88,7 @@ Expectations live outside the scanned fixture directories in `tests/corpus/expec
 - Each fixture has `id`, workspace-root-relative POSIX-style `path`, `format` (`txt`), `provenance` (`synthetic:t08.1-...`), `expected_completeness` (`complete`), and `findings`.
 - Each finding has `detector` (`dni`, `nie`, `cif`, or `nif`), `start`, and `end`. `start` and `end` are decimal half-open UTF-8 raw-byte offsets into the fixture file. No unknown fields are added, so the existing corpus JSON parser conventions remain usable.
 - Findings are listed in canonical scanner order `(start, end, detector_id, severity)`. A known negative has an empty `findings` list. There are no duplicate finding entries, and each fixture ID and path is unique.
-- Closed-world harness comparison: for each fixture ID, read the exact raw UTF-8 bytes, scan with the public scanner registering the Spanish identifier detectors (`DniDetector`, `NieDetector`, and, once available, the planned `CifDetector` and K/L/M `NifDetector`), require `ScanStatus::Complete`, and compare expected and actual findings one-to-one on fixture ID, detector ID, start, and end. Require no missing, unexpected, or duplicate predictions. Do not filter out other detectors for the chain or cross-detector fixtures. Standalone fixtures expect only their mapped detector and must produce zero findings from the other detectors. The CIF and K/L/M labels are frozen target expectations for the pending T08.2 detectors; the DNI/NIE labels characterize the existing detectors.
+- Closed-world harness comparison registers DNI, NIE, CIF, and personal NIF together. Each fixture must complete and match its labels one-to-one on detector ID and original byte range. The chain fixtures expect findings from both participating detectors. Each standalone fixture expects a finding from its assigned detector.
 
 ## Fixture catalog
 

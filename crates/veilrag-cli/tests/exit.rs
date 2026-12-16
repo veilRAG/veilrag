@@ -253,6 +253,12 @@ fn scan_help_and_separator_behavior_remains_standalone() -> Result<(), Box<dyn E
             output.stdout.contains("scan"),
             "expected scan command in case={case_id} channel=stdout"
         );
+        for format in [".txt", ".md", ".csv", ".json", ".env", "*.env", ".env.*"] {
+            assert!(
+                output.stdout.contains(format),
+                "missing {format} in {case_id}"
+            );
+        }
         assert_no_markers(case_id, "stdout", &output.stdout, "");
         assert_no_markers(case_id, "stderr", &output.stderr, "");
     }

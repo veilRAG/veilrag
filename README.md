@@ -44,7 +44,7 @@ veilrag verify ./manifest.json --source ./documents
 - **Text and Markdown (`.txt`, `.md`):** Bounded UTF-8 whole-file reads. Markdown headings, paragraphs and fenced text are scanned as text.
 - **CSV (`.csv`):** All cells are scanned, including quoted delimiters and multiline cells.
 - **JSON (`.json`):** Keys, string values and numbers (numeric tokens) are scanned; string escapes map back to the original source. An empty JSON file is malformed.
-- **Dotenv (`.env`, `*.env`, `.env.*` with a non-empty suffix):** Values only are scanned and comments are ignored. Dotenv naming takes priority over other extensions, so `.env.json` is treated as dotenv.
+- **Dotenv (`.env`, `*.env`, `.env.*` with a non-empty suffix):** Scans values and skips comments. Accepts LF and CRLF line endings. A lone carriage return is malformed. Dotenv names take priority over other extensions, so `.env.json` is treated as dotenv.
 
 Structured files are processed field by field. If a syntax error or structured resource limit interrupts a file, findings from earlier fully validated fields are retained, the provisional field is discarded, the file counts as requiring review rather than analyzed, and the scan is marked incomplete. Other files continue. An incomplete scan prints the summary to stdout, emits one static `Warning: incomplete scan - <reason>.` line per active reason to stderr, and exits `3` unless `--allow-incomplete` is passed; that flag suppresses only exit `3`, preserving warnings and leaving argument/root errors (`2`) and internal/output errors (`4`) intact. Exit status precedence is `4 > 2 > 3 > 1 > 0`.
 
