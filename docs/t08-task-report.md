@@ -1,0 +1,119 @@
+# T08 · Complete v0.1.0 coverage
+
+## Scope and plan
+
+T08 adds Spanish entity NIF/CIF, personal NIF with K/L/M prefixes, NUSS, and Markdown, CSV, JSON, and dotenv coverage. Work started on `feature/t08-complete-v010-coverage` at clean `origin/main` revision `2b7820b50ebb1ff6ebc257c9f66e5e1b0f88f6cc`. The shared risk is critical because extraction errors can hide findings, misstate coverage, or report incorrect source locations. Use the [release criteria](v0.1.0-checklist.md) and [T00](testing-strategy.md) for closure.
+
+Entity NIF/CIF is Medium. Accept numeric controls for A/B/E/H, alphabetic controls for N/P/Q/R/S/W, and either form for C/D/F/G/J/U/V as the T08 compatibility policy. The corresponding official classification uses numeric controls for the latter group. Personal NIF K/L/M and NUSS are High. K/L/M coverage follows the AEAT technical specification for seven numeric characters and the personal mod-23 check. The regulation describes the middle characters as alphanumeric. The planned detector covers the verifiable numeric subset. [Eustat control specification](https://www.eustat.eus/documentos/datos/CT_fusion_cas.pdf#page=25) · [AEAT identifier specification](https://www.caib.es/sites/civitasmanualsisuport/f/41519#page=9) · [RD 1065/2007, arts. 19–20](https://www.boe.es/buscar/act.php?id=BOE-A-2007-15984#a19)
+
+Markdown uses the existing bounded UTF-8 read path. CSV scans every cell, JSON scans keys, string values, and numeric lexemes, and dotenv scans values in `.env`, `*.env`, and `.env.*` with a nonempty suffix. Dotenv classification takes priority for names such as `.env.json`. Comments are ignored. An empty JSON file is malformed.
+
+Keep findings from fields validated before a syntax error or structured limit. The current provisional field is discarded. Other files continue, and each incomplete file stays out of the fully analyzed count. T07 status precedence still applies. An incomplete scan with a threshold hit exits 3 by default and 1 with `--allow-incomplete`. CLI output retains counts and uses static diagnostics.
+
+## Candidate contract
+
+The shared parser signature in `veilrag-extract/src/text/{csv,json,dotenv}.rs` takes the original UTF-8, an `InputEnd` distinguishing true EOF from truncation, `ParseLimits`, and a fallible `SegmentSink`. The sink commits on `end`, after `begin` and any `borrowed(Range<usize>)` or `decoded(char, Range<usize>)` calls. Source runs partition each field's content and exclude its surrounding syntax. An escaped scalar maps to the whole original escape, including both halves of a surrogate pair. Parser failures and scanner consumer stops are distinct. A sink error ends parsing immediately.
+
+```rust
+use core::ops::Range;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InputEnd {
+    Eof,
+    Truncated,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SegmentKind {
+    CsvCell,
+    JsonKey,
+    JsonString,
+    JsonNumber,
+    DotenvValue,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LimitKind {
+    FileBytes,
+    JsonDepth,
+    Segments,
+    Checkpoints,
+    DecodedBytes,
+    MetadataBytes,
+    Allocation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ParseError {
+    Syntax,
+    Limit(LimitKind),
+    ConsumerStopped,
+    InvalidMapping,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ParseLimits {
+    pub max_json_depth: usize,
+    pub max_segments: usize,
+    pub max_checkpoints: usize,
+    pub max_decoded_bytes: usize,
+    pub max_metadata_bytes: usize,
+}
+
+pub(crate) type ParseResult = Result<(), ParseError>;
+
+pub(crate) trait SegmentSink {
+    fn begin(&mut self, kind: SegmentKind, start: usize) -> ParseResult;
+    fn borrowed(&mut self, source: Range<usize>) -> ParseResult;
+    fn decoded(&mut self, scalar: char, source: Range<usize>) -> ParseResult;
+    fn end(&mut self, end: usize) -> ParseResult;
+}
+```
+
+Each parser exports the same signature in its own module.
+
+```rust
+pub(crate) fn parse<S: SegmentSink + ?Sized>(
+    source: &str,
+    input_end: InputEnd,
+    limits: ParseLimits,
+    sink: &mut S,
+) -> ParseResult;
+```
+
+CSV commits at commas, record terminators, or true EOF. Support empty and trailing cells, LF/CRLF, variable row widths, doubled quotes, and multiline quoted content. A bare quote in an unquoted cell or junk following a closing quote is malformed.
+
+JSON commits keys after a colon and scalar values after confirming a legal structural boundary for their context. Validate literals without emitting them. For example, `[123,` commits the number before the malformed tail, while `[123` lacks a valid nested boundary. Validate strict single-root syntax with an iterative, depth-bounded stack.
+
+Dotenv commits a value after validating the assignment through the line ending or true EOF. Accept optional `export`, ASCII identifier keys, horizontal whitespace around `=`, empty values, and quoted or unquoted values. Single quotes are literal. Double quotes decode `\\`, `\"`, `\n`, `\r`, and `\t`. Reject unsupported escapes, unterminated quotes, and non-comment junk after a closing quote. Leave expansion and execution out of parsing.
+
+Skip a leading UTF-8 BOM for structured grammar and retain its original offset. A truncated prefix preserves segments with independent boundaries, excludes an incomplete final UTF-8 code point, and reports `Limit(FileBytes)` at the artificial endpoint. A syntax error established before that point remains a syntax error. Existing invalid UTF-8 and I/O handling applies.
+
+| Default | Scope |
+| --- | --- |
+| 10 MiB | Original file byte cap and per-segment decoded byte cap |
+| 128 | Simultaneously open JSON containers |
+| 100,000 | Segments per file, including empty emitted segments |
+| 65,536 | Escape checkpoints per segment |
+| 4 MiB | Live mapping metadata, charging each checkpoint 32 logical bytes and bounding actual allocation |
+| 100,000 candidates and 10,000 results | Shared scanner budget per file |
+
+Use the same frozen reference sink and expectations across candidates. Validate field boundaries, malformed tails, truncation, escapes, original byte spans, cross-field isolation, shared budgets, wiping, static diagnostics, and unchanged inputs. Check the three mapping backends against all three JSON parsers and both CSV and dotenv candidates. Select a qualifying candidate per component before integration.
+
+## Agent assignments and evidence
+
+| Scope | Assignment | State |
+| --- | --- | --- |
+| Planning, staffing, reconciliation, and contract | GPT-6.3 Astra, medium | Reports delivered |
+| Architecture and privacy | Gemini 4 Neon, medium | Report delivered |
+| T08.1 identifier boundary fixtures | DeepSeek V4.1 Flash, high | Dispatched against starting revision |
+| T08.4 Markdown | DeepSeek V4.1 Flash, max | Dispatched against starting revision |
+| Shared acceptance harness | DeepSeek V4.1 Flash, max | Initial work dispatched against starting revision |
+| Entity CIF and personal K/L/M NIF | DeepSeek V4.1 Flash max and Hy4 high | Planned, separate selectable commits |
+| NUSS and Spain detector exports | DeepSeek V4.1 Flash, max | Planned |
+| Segment mapping and JSON | DeepSeek V4.1 Flash max, Hy4 high, Kimi K3.1 Pro max | Planned, separate selectable commits |
+| CSV and dotenv | DeepSeek V4.1 Flash max and Hy4 high | Planned, separate selectable commits |
+| Candidate comparison | Gemini 4 Neon, medium | Planned, independent |
+| Mechanical, black-box, and privacy review | DeepSeek V4.1 Flash low, Gemini 4 Neon medium, DeepSeek V4.1 Flash max | Planned, independent |
+
+Windows with Rust 1.100.1 passed formatting, locked Clippy with warnings denied, locked build, and locked workspace tests at the starting revision. Implementation evidence, candidate scores, elapsed time, quota measurements, and independent results remain pending. No T08 criteria are closed.
