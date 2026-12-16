@@ -16,8 +16,8 @@ The user chooses the active thread model and can override any assignment. Prefer
 
 | Role | Default assignment |
 |---|---|
-| Planning and exceptional technical decisions | Codex GPT-6.3 Astra, medium |
-| Technical reconciliation | Active coordinator, in the same thread |
+| Planning, implementation staffing, technical reconciliation and exceptional decisions | Codex GPT-6.3 Astra, medium |
+| Dispatch and progress tracking | Active coordinator, following the approved plan |
 | Architecture, security and specification refinement | OpenCode Go DeepSeek V4.1 Flash Fast for low and medium risk, Antigravity Gemini 4 Neon at medium for high and critical risk |
 | Implementation, tests, synthetic fixtures and corrections | OpenCode Go DeepSeek V4.1 Flash Fast |
 | Additional competing solutions | OpenCode Go Hy4 second, Kimi K3.1 Pro third |
@@ -46,8 +46,8 @@ Count delegated assignments across the whole requested scope, excluding the exis
 
 | Role | Assignments per scope | Reasoning effort |
 |---|---|---|
-| Coordinator and reconciliation | 0 new agents | Preserve active thread settings |
-| Astra planner | 1 | Medium |
+| Coordinator and dispatch | 0 new agents | Preserve active thread settings |
+| Astra planner and staffing decision | 1 | Medium |
 | Architecture, security and specification refinement | 1 | DeepSeek high for low/medium risk, Neon medium for high/critical risk |
 | Implementers, including tests and fixtures | One DeepSeek per independent workstream, plus justified competitors | DeepSeek high for low/medium risk and routine fixtures, max for high/critical risk, complex tests, competing implementations and corrections. Hy4 and Kimi use their highest supported effort |
 | Independent candidate judge | 0 without competition, otherwise 1 across compatible comparisons | DeepSeek max |
@@ -108,9 +108,11 @@ Apply the tighter of the risk limit and the following release limits. A higher r
 | 2 | T02.5, T03.3, T04.2, T04.4, T05.2, T05.7, T06.3, T08.2, T08.5, T08.6 |
 | 1 | All remaining listed subtasks |
 
-## Decide before dispatch
+## Astra decides the implementation plan before dispatch
 
-Honor explicit user overrides first. Otherwise, make both decisions below during reconciliation. Show the user the planned owners, candidate models per component and the reason for each comparison or reduction before launching implementers. Proceed without waiting for approval unless a product decision is unresolved.
+Honor explicit user overrides first. Otherwise, Astra makes both decisions below in the planning assignment. Return a concrete plan listing parallel owners, files, dependencies, candidate counts, models, approaches and comparison checks per component. State why each split or comparison is warranted. For high or critical risk, Neon independently checks the plan assumptions and recommends any necessary changes in its architecture report.
+
+The coordinator (including Luna or Sol) only checks completeness, communicates the plan and dispatches it. Never let the coordinator select, add, remove or merge implementers or candidates. If the reports agree, use Astra's plan directly. If a decision is missing, Neon proposes a change, or new constraints affect staffing, send the relevant findings to Astra for a binding revision before dispatching the affected work. If Astra is unavailable, report the blocker and keep that decision open. Show the user the approved plan and proceed without waiting for approval unless a product decision is unresolved.
 
 1. **Divide the work.** Group edits that depend on the same unfinished interface or require overlapping writes. Once interfaces are agreed, assign two DeepSeek owners when two groups have separate files and independently testable outcomes. Assign three when a third group qualifies, including integration tests if they can use the agreed public contract in separate files. Use one for a single coupled change. For more groups, schedule further batches as dependencies clear. Never count a test author as a competing solution.
 2. **Compare solutions within each component.** Apply the lower of the risk and release ceilings. For new or materially changed work use the actual risk ceiling. Ask the planner and architecture reviewer to propose distinct viable designs and a shared test or measurement for every component eligible for competition. Count only approaches that differ in how they handle a concrete failure or measurable trade-off. Different model names or code styles do not qualify.
@@ -140,9 +142,9 @@ When an agent reports context compaction, tell the user which assignment was aff
 ## Implementation sequence
 
 1. Resolve the requested ID, scope and prerequisites against the working tree. Preserve existing edits. For a single subtask, keep the same process within that scope.
-2. Launch read-only planning and architecture/security review in parallel. Include the candidate design questions above in both briefs. Before reconciliation, have the architecture reviewer fill gaps only where needed in the brief, covering behavior, interfaces, constraints, failure modes, examples and observable checks. Separate existing requirements from proposals. Ask the user about unresolved product choices. Reconcile both reports in the coordinator thread and escalate technical conflicts or critical exceptions to Astra.
+2. Launch read-only planning and architecture/security review in parallel. Include the candidate design questions above in both briefs. Have the architecture reviewer fill gaps only where needed in the brief, covering behavior, interfaces, constraints, failure modes, examples and observable checks. Separate existing requirements from proposals. Ask the user about unresolved product choices. Use Astra's staffing decision above and refer technical conflicts or critical exceptions to Astra.
 3. Give each agent the task ID, role, allowed files, acceptance cases and relevant documents. Include the current changes or a shared checkout so reviewers see the actual implementation.
-4. Apply the candidate counts and group compatible work as described above. Parallelize independent assignments only. For competing solutions, give each candidate the same contract and starting snapshot in isolated T3 worktrees. If the required baseline cannot be isolated, report that limitation. Run the same checks on each, then have the independent DeepSeek judge select the best supported base per component. Incorporate only demonstrated improvements and retest the integrated result.
+4. Dispatch exactly the owners and candidates specified in the approved plan. Parallelize independent assignments only. For competing solutions, give each candidate the same contract and starting snapshot in isolated T3 worktrees. If the required baseline cannot be isolated, report that limitation. Run the same checks on each, then have the independent DeepSeek judge select the best supported base per component. Incorporate only demonstrated improvements and retest the integrated result.
 5. Run workspace checks before dispatching fresh, independent verification, validation and improvement review in parallel on the same stable snapshot. The verifier reproduces commands. The validator derives adversarial cases from the original criteria independently of the authors, specification reviewer and candidate judge. Collect all findings before changing the snapshot. Record optional improvements for the user. Batch defect fixes with regression tests, rerun workspace checks and repeat affected independent reviews with fresh DeepSeek agents. Include affected interactions and expand coverage if the impact is uncertain. Escalate unresolved defects after two correction rounds to Astra.
 6. Track assignments, snapshot, evidence, status and next action in the task record. Use `PASS`, `FAIL` or `BLOCKED` per criterion. The coordinator checks the evidence and Definition of Done before closure. Update only verified checklist entries. Explain the result, limitations and remaining work in the user's language.
 7. When the feature is complete, open a pull request using the narrative below. Follow it with verification evidence and any remaining items. Omit personal data and secrets. If a pull request cannot be opened, state the limitation.
