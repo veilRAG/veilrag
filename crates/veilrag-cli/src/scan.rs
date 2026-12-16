@@ -3,7 +3,7 @@ use std::path::Path;
 
 use veilrag_core::detectors::common::{EmailDetector, IbanDetector, PaymentCardDetector};
 use veilrag_core::detectors::spain::{DniDetector, NieDetector, SpainPhoneDetector};
-use veilrag_core::{DetectorId, IncompleteReason, ScanBudget, ScanStatus, Scanner};
+use veilrag_core::{DetectorId, IncompleteReason, ScanBudget, ScanStatus, Scanner, Severity};
 use veilrag_extract::{
     ExtractionConfig, ExtractionOutcome, IncompletenessSignals, TraversalBudget, visit_root,
 };
@@ -101,6 +101,18 @@ impl IncompleteReasons {
 pub(crate) struct ScanOutcome {
     pub(crate) summary: Summary,
     pub(crate) reasons: IncompleteReasons,
+    pub(crate) max_severity: Option<Severity>,
+}
+
+impl ScanOutcome {
+    /// Returns whether a configured threshold is met by the retained findings.
+    pub(crate) fn meets_threshold(&self, threshold: Option<Severity>) -> bool {
+        let Some(threshold) = threshold else {
+            return false;
+        };
+        self.max_severity
+            .is_some_and(|max_severity| max_severity >= threshold)
+    }
 }
 
 /// Scan-level failure categories safe to map to CLI exit codes.
@@ -154,6 +166,7 @@ fn scan_root_with_scanner(
     let mut summary = Summary::default();
     let mut reasons = IncompleteReasons::default();
     let mut scanner_incomplete_files = 0usize;
+    let mut max_severity = None;
     let mut internal_failure = false;
 
     let traversal = visit_root(root, extraction, budget, |outcome| {
@@ -165,6 +178,7 @@ fn scan_root_with_scanner(
             &mut summary,
             &mut reasons,
             &mut scanner_incomplete_files,
+            &mut max_severity,
             outcome,
         )
         .is_err()
@@ -187,7 +201,11 @@ fn scan_root_with_scanner(
         .checked_sub(scanner_incomplete_files)
         .ok_or(ScanFailure::Internal)?;
     summary.incomplete = reasons.is_incomplete();
-    Ok(ScanOutcome { summary, reasons })
+    Ok(ScanOutcome {
+        summary,
+        reasons,
+        max_severity,
+    })
 }
 
 fn record_outcome(
@@ -195,6 +213,7 @@ fn record_outcome(
     summary: &mut Summary,
     reasons: &mut IncompleteReasons,
     scanner_incomplete_files: &mut usize,
+    max_severity: &mut Option<Severity>,
     outcome: ExtractionOutcome,
 ) -> Result<(), ScanFailure> {
     let scan_result = match &outcome {
@@ -211,7 +230,12 @@ fn record_outcome(
 
     let report = scan_result.map_err(|_| ScanFailure::Internal)?;
     for finding in report.findings() {
-        record_detector(summary, finding.detector_id())?;
+        record_finding(
+            summary,
+            max_severity,
+            finding.detector_id(),
+            finding.severity(),
+        )?;
     }
     if let ScanStatus::Incomplete(reason) = report.status() {
         *scanner_incomplete_files = scanner_incomplete_files
@@ -222,7 +246,12 @@ fn record_outcome(
     Ok(())
 }
 
-fn record_detector(summary: &mut Summary, detector_id: DetectorId) -> Result<(), ScanFailure> {
+fn record_finding(
+    summary: &mut Summary,
+    max_severity: &mut Option<Severity>,
+    detector_id: DetectorId,
+    severity: Severity,
+) -> Result<(), ScanFailure> {
     let field = match detector_id.as_str() {
         "dni" => &mut summary.dni,
         "email" => &mut summary.email,
@@ -234,6 +263,10 @@ fn record_detector(summary: &mut Summary, detector_id: DetectorId) -> Result<(),
     };
     let next = field.checked_add(1).ok_or(ScanFailure::Internal)?;
     *field = next;
+    *max_severity = Some(match *max_severity {
+        Some(current) => current.max(severity),
+        None => severity,
+    });
     Ok(())
 }
 
@@ -245,7 +278,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        IncompleteReasons, ScanFailure, Summary, build_scanner, record_detector,
+        IncompleteReasons, ScanFailure, ScanOutcome, Summary, build_scanner, record_finding,
         scan_root_with_scanner,
     };
     use veilrag_core::{
@@ -296,6 +329,7 @@ mod tests {
     struct FixedDetector {
         id: DetectorId,
         bad_span: bool,
+        severity: Severity,
     }
 
     impl Detector for FixedDetector {
@@ -304,7 +338,7 @@ mod tests {
         }
 
         fn severity(&self) -> Severity {
-            Severity::High
+            self.severity
         }
 
         fn scan(&self, input: &str, ctx: &mut ScanContext<'_>) -> Result<(), ScanStop> {
@@ -343,6 +377,76 @@ mod tests {
     }
 
     #[test]
+    fn builtin_detectors_have_exact_severity_mapping_and_cardinality() -> Result<(), Box<dyn Error>>
+    {
+        let scanner = build_scanner(ScanBudget::default())?;
+        let detectors: Vec<(&str, Severity)> = scanner
+            .detectors()
+            .map(|metadata| (metadata.id().as_str(), metadata.severity()))
+            .collect();
+
+        assert_eq!(
+            detectors,
+            vec![
+                ("dni", Severity::High),
+                ("email", Severity::Medium),
+                ("es_phone", Severity::Medium),
+                ("iban", Severity::Critical),
+                ("nie", Severity::High),
+                ("payment_card", Severity::Critical),
+            ]
+        );
+        assert_eq!(detectors.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn severity_levels_are_strictly_ordered() {
+        assert!(Severity::Low < Severity::Medium);
+        assert!(Severity::Medium < Severity::High);
+        assert!(Severity::High < Severity::Critical);
+    }
+
+    fn outcome_with_max_severity(max_severity: Option<Severity>) -> ScanOutcome {
+        ScanOutcome {
+            summary: Summary::default(),
+            reasons: IncompleteReasons::default(),
+            max_severity,
+        }
+    }
+
+    #[test]
+    fn meets_threshold_handles_absent_and_all_severity_boundaries() {
+        let severities = [
+            Severity::Low,
+            Severity::Medium,
+            Severity::High,
+            Severity::Critical,
+        ];
+
+        let no_findings = outcome_with_max_severity(None);
+        assert!(!no_findings.meets_threshold(None));
+        for threshold in severities {
+            assert!(
+                !no_findings.meets_threshold(Some(threshold)),
+                "no findings must not meet {threshold:?}"
+            );
+        }
+
+        for max_severity in severities {
+            let outcome = outcome_with_max_severity(Some(max_severity));
+            assert!(!outcome.meets_threshold(None));
+            for threshold in severities {
+                assert_eq!(
+                    outcome.meets_threshold(Some(threshold)),
+                    max_severity >= threshold,
+                    "max={max_severity:?}, threshold={threshold:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn empty_file_counts_as_analyzed() -> Result<(), Box<dyn Error>> {
         let tree = TempTree::new("empty")?;
         let file = tree.write("empty.txt", b"")?;
@@ -359,6 +463,9 @@ mod tests {
             }
         );
         assert!(!outcome.summary.incomplete);
+        assert_eq!(outcome.max_severity, None);
+        assert!(!outcome.meets_threshold(None));
+        assert!(!outcome.meets_threshold(Some(Severity::Low)));
         assert_eq!(outcome.reasons, IncompleteReasons::default());
         assert_eq!(outcome.reasons.warnings().count(), 0);
         Ok(())
@@ -376,6 +483,12 @@ mod tests {
         assert_eq!(outcome.summary.discovered, 1);
         assert_eq!(outcome.summary.analyzed, 0);
         assert_eq!(outcome.summary.dni, 1);
+        assert_eq!(outcome.max_severity, Some(Severity::High));
+        assert!(!outcome.meets_threshold(None));
+        assert!(outcome.meets_threshold(Some(Severity::Low)));
+        assert!(outcome.meets_threshold(Some(Severity::Medium)));
+        assert!(outcome.meets_threshold(Some(Severity::High)));
+        assert!(!outcome.meets_threshold(Some(Severity::Critical)));
         assert!(outcome.summary.incomplete);
         assert!(outcome.reasons.candidate_budget_exhausted);
         assert!(!outcome.reasons.result_budget_exhausted);
@@ -395,6 +508,12 @@ mod tests {
         assert_eq!(outcome.summary.discovered, 1);
         assert_eq!(outcome.summary.analyzed, 0);
         assert_eq!(outcome.summary.dni, 1);
+        assert_eq!(outcome.max_severity, Some(Severity::High));
+        assert!(!outcome.meets_threshold(None));
+        assert!(outcome.meets_threshold(Some(Severity::Low)));
+        assert!(outcome.meets_threshold(Some(Severity::Medium)));
+        assert!(outcome.meets_threshold(Some(Severity::High)));
+        assert!(!outcome.meets_threshold(Some(Severity::Critical)));
         assert!(outcome.summary.incomplete);
         assert!(!outcome.reasons.candidate_budget_exhausted);
         assert!(outcome.reasons.result_budget_exhausted);
@@ -418,6 +537,9 @@ mod tests {
         assert_eq!(outcome.summary.unreadable, 0);
         assert_eq!(outcome.summary.truncated, 0);
         assert_eq!(outcome.summary.dni, 1);
+        assert_eq!(outcome.max_severity, Some(Severity::High));
+        assert!(outcome.meets_threshold(Some(Severity::High)));
+        assert!(!outcome.meets_threshold(Some(Severity::Critical)));
         assert!(outcome.summary.incomplete);
         assert!(outcome.reasons.unsupported_file);
         assert!(outcome.reasons.candidate_budget_exhausted);
@@ -426,6 +548,70 @@ mod tests {
             warnings,
             vec!["unsupported file", "candidate budget exhausted"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn complete_scans_track_max_severity_and_threshold_boundaries() -> Result<(), Box<dyn Error>> {
+        let tree = TempTree::new("complete-thresholds")?;
+        let email = tree.write("email.txt", b"Email: alice@example.com")?;
+        let scanner = build_scanner(ScanBudget::default())?;
+
+        let email_outcome = run_with_scanner(&email, &scanner)?;
+        assert!(!email_outcome.summary.incomplete);
+        assert_eq!(email_outcome.summary.email, 1);
+        assert_eq!(email_outcome.max_severity, Some(Severity::Medium));
+        assert!(!email_outcome.meets_threshold(None));
+        assert!(email_outcome.meets_threshold(Some(Severity::Low)));
+        assert!(email_outcome.meets_threshold(Some(Severity::Medium)));
+        assert!(!email_outcome.meets_threshold(Some(Severity::High)));
+        assert!(!email_outcome.meets_threshold(Some(Severity::Critical)));
+
+        let mixed = TempTree::new("mixed-thresholds")?;
+        mixed.write("a-medium.txt", b"Email: alice@example.com")?;
+        mixed.write("b-high.txt", b"ID 12345678Z")?;
+        mixed.write("c-critical.txt", b"IBAN: ES91 2100 0418 4502 0005 1332")?;
+        let mixed_outcome = run_with_scanner(mixed.path(), &scanner)?;
+        assert!(!mixed_outcome.summary.incomplete);
+        assert_eq!(mixed_outcome.summary.email, 1);
+        assert_eq!(mixed_outcome.summary.dni, 1);
+        assert_eq!(mixed_outcome.summary.iban, 1);
+        assert_eq!(mixed_outcome.max_severity, Some(Severity::Critical));
+        assert!(!mixed_outcome.meets_threshold(None));
+        for threshold in [
+            Severity::Low,
+            Severity::Medium,
+            Severity::High,
+            Severity::Critical,
+        ] {
+            assert!(mixed_outcome.meets_threshold(Some(threshold)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn max_severity_keeps_retained_maximum_regardless_of_finding_order()
+    -> Result<(), Box<dyn Error>> {
+        let tree = TempTree::new("max-order")?;
+        let file = tree.write("text.txt", b"abc")?;
+        let scanner = Scanner::builder()
+            .register(FixedDetector {
+                id: DetectorId::new("dni")?,
+                bad_span: false,
+                severity: Severity::Critical,
+            })
+            .register(FixedDetector {
+                id: DetectorId::new("iban")?,
+                bad_span: false,
+                severity: Severity::Low,
+            })
+            .build()?;
+
+        let outcome = run_with_scanner(&file, &scanner)?;
+
+        assert_eq!(outcome.max_severity, Some(Severity::Critical));
+        assert!(outcome.meets_threshold(Some(Severity::Critical)));
+        assert!(!outcome.meets_threshold(None));
         Ok(())
     }
 
@@ -448,6 +634,7 @@ mod tests {
             .register(FixedDetector {
                 id: DetectorId::new("unknown")?,
                 bad_span: false,
+                severity: Severity::High,
             })
             .build()?;
 
@@ -465,6 +652,7 @@ mod tests {
             .register(FixedDetector {
                 id: DetectorId::new("dni")?,
                 bad_span: true,
+                severity: Severity::High,
             })
             .build()?;
 
@@ -480,11 +668,18 @@ mod tests {
             dni: usize::MAX,
             ..Summary::default()
         };
+        let mut max_severity = Some(Severity::Low);
 
-        let result = record_detector(&mut summary, DetectorId::new("dni")?);
+        let result = record_finding(
+            &mut summary,
+            &mut max_severity,
+            DetectorId::new("dni")?,
+            Severity::High,
+        );
 
         assert_eq!(result, Err(ScanFailure::Internal));
         assert_eq!(summary.dni, usize::MAX);
+        assert_eq!(max_severity, Some(Severity::Low));
         Ok(())
     }
 }

@@ -2,6 +2,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 mod scan;
+mod status;
 mod summary;
 
 use std::ffi::OsString;
@@ -9,10 +10,13 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use veilrag_core::Severity;
+
 use crate::scan::{ScanFailure, ScanOutcome};
+use crate::status::{Status, resolve};
 
 const GLOBAL_USAGE: &str = "Usage: veilrag <--version | --help | scan <path>>";
-const SCAN_USAGE: &str = "Usage: veilrag scan [--] <path>";
+const SCAN_USAGE: &str = "Usage: veilrag scan [--fail-on <level>] [--allow-incomplete] [--] <path>";
 const HELP_TEXT: &str = "\
 Usage: veilrag <--version | --help | scan <path>>
 
@@ -24,9 +28,12 @@ Commands:
 Use --help after scan for scan usage.
 ";
 const SCAN_HELP_TEXT: &str = "\
-Usage: veilrag scan [--] <path>
+Usage: veilrag scan [--fail-on <level>] [--allow-incomplete] [--] <path>
 
 Scan one UTF-8 .txt file or directory in stable order.
+Use --fail-on <level> or --fail-on=<level> to exit 1 when findings meet or
+exceed low, medium, high or critical (case-insensitive).
+Use --allow-incomplete to preserve warnings but return 0 or 1 instead of 3.
 Use -- before a path that starts with '-'.
 ";
 const INVALID_ROOT_ERROR: &str = "Error: invalid scan root.";
@@ -37,7 +44,11 @@ enum Invocation {
     Version,
     Help,
     ScanHelp,
-    Scan(PathBuf),
+    Scan {
+        path: PathBuf,
+        fail_on: Option<Severity>,
+        allow_incomplete: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,9 +72,13 @@ where
         }
         Ok(Invocation::Help) => emit_stdout(HELP_TEXT),
         Ok(Invocation::ScanHelp) => emit_stdout(SCAN_HELP_TEXT),
-        Ok(Invocation::Scan(path)) => scan_command(&path),
-        Err(ParseError::GlobalUsage) => write_stderr_exit(GLOBAL_USAGE, 2),
-        Err(ParseError::ScanUsage) => write_stderr_exit(SCAN_USAGE, 2),
+        Ok(Invocation::Scan {
+            path,
+            fail_on,
+            allow_incomplete,
+        }) => scan_command(&path, fail_on, allow_incomplete),
+        Err(ParseError::GlobalUsage) => write_stderr_exit(GLOBAL_USAGE, Status::Usage),
+        Err(ParseError::ScanUsage) => write_stderr_exit(SCAN_USAGE, Status::Usage),
     }
 }
 
@@ -95,44 +110,103 @@ where
     }
 }
 
-fn parse_scan<I>(mut args: I) -> Result<Invocation, ParseError>
+fn parse_scan<I>(args: I) -> Result<Invocation, ParseError>
 where
     I: Iterator<Item = OsString>,
 {
-    let Some(first) = args.next() else {
+    let mut args = args.peekable();
+    let Some(first) = args.peek() else {
         return Err(ParseError::ScanUsage);
     };
-    match first.to_str() {
-        Some("--help" | "-h") => {
-            if args.next().is_some() {
-                Err(ParseError::ScanUsage)
-            } else {
-                Ok(Invocation::ScanHelp)
-            }
+    if matches!(first.to_str(), Some("--help" | "-h")) {
+        args.next();
+        return if args.next().is_none() {
+            Ok(Invocation::ScanHelp)
+        } else {
+            Err(ParseError::ScanUsage)
+        };
+    }
+
+    let mut path = None;
+    let mut fail_on = None;
+    let mut allow_incomplete = false;
+    let mut literal_paths = false;
+
+    while let Some(arg) = args.next() {
+        if literal_paths {
+            set_scan_path(&mut path, arg)?;
+            continue;
         }
-        Some("--") => {
-            let Some(path) = args.next() else {
-                return Err(ParseError::ScanUsage);
-            };
-            if path.as_os_str().is_empty() || args.next().is_some() {
+        let Some(text) = arg.to_str() else {
+            if arg.to_string_lossy().starts_with('-') {
                 return Err(ParseError::ScanUsage);
             }
-            Ok(Invocation::Scan(PathBuf::from(path)))
-        }
-        Some(flag) if flag.starts_with('-') => Err(ParseError::ScanUsage),
-        _ => {
-            if first.as_os_str().is_empty() || args.next().is_some() {
-                return Err(ParseError::ScanUsage);
+            set_scan_path(&mut path, arg)?;
+            continue;
+        };
+        match text {
+            "--" => literal_paths = true,
+            "--allow-incomplete" => {
+                if allow_incomplete {
+                    return Err(ParseError::ScanUsage);
+                }
+                allow_incomplete = true;
             }
-            Ok(Invocation::Scan(PathBuf::from(first)))
+            "--fail-on" => {
+                if fail_on.is_some() {
+                    return Err(ParseError::ScanUsage);
+                }
+                let Some(level) = args.next() else {
+                    return Err(ParseError::ScanUsage);
+                };
+                let Some(level) = level.to_str() else {
+                    return Err(ParseError::ScanUsage);
+                };
+                fail_on = Some(parse_severity(level)?);
+            }
+            _ => {
+                if let Some(level) = text.strip_prefix("--fail-on=") {
+                    if fail_on.is_some() {
+                        return Err(ParseError::ScanUsage);
+                    }
+                    fail_on = Some(parse_severity(level)?);
+                } else if text.starts_with('-') {
+                    return Err(ParseError::ScanUsage);
+                } else {
+                    set_scan_path(&mut path, arg)?;
+                }
+            }
         }
     }
+
+    let Some(path) = path else {
+        return Err(ParseError::ScanUsage);
+    };
+    Ok(Invocation::Scan {
+        path,
+        fail_on,
+        allow_incomplete,
+    })
 }
 
-fn scan_command(path: &Path) -> ExitCode {
+fn parse_severity(value: &str) -> Result<Severity, ParseError> {
+    value.parse::<Severity>().map_err(|_| ParseError::ScanUsage)
+}
+
+fn set_scan_path(path: &mut Option<PathBuf>, arg: OsString) -> Result<(), ParseError> {
+    if arg.as_os_str().is_empty() || path.is_some() {
+        return Err(ParseError::ScanUsage);
+    }
+    *path = Some(PathBuf::from(arg));
+    Ok(())
+}
+
+fn scan_command(path: &Path, fail_on: Option<Severity>, allow_incomplete: bool) -> ExitCode {
     let outcome = match scan::scan_root(path) {
         Ok(outcome) => outcome,
-        Err(ScanFailure::InvalidRoot) => return write_stderr_exit(INVALID_ROOT_ERROR, 2),
+        Err(ScanFailure::InvalidRoot) => {
+            return write_stderr_exit(INVALID_ROOT_ERROR, Status::Usage);
+        }
         Err(ScanFailure::Internal) => return exit_internal(),
     };
     let result = {
@@ -140,9 +214,11 @@ fn scan_command(path: &Path) -> ExitCode {
         let mut stderr = io::stderr().lock();
         emit_outcome(&outcome, &mut stdout, &mut stderr)
     };
-    match output_exit_code(&result, outcome.summary.incomplete) {
-        Some(code) => ExitCode::from(code),
-        None => exit_internal(),
+    let status = output_status(&result, &outcome, fail_on, allow_incomplete);
+    if status == Status::Internal {
+        exit_internal()
+    } else {
+        ExitCode::from(status.code())
     }
 }
 
@@ -162,11 +238,27 @@ fn emit_outcome<W: Write, E: Write>(
     Ok(())
 }
 
-fn output_exit_code(result: &io::Result<()>, incomplete: bool) -> Option<u8> {
+fn output_status(
+    result: &io::Result<()>,
+    outcome: &ScanOutcome,
+    fail_on: Option<Severity>,
+    allow_incomplete: bool,
+) -> Status {
+    let threshold = if outcome.meets_threshold(fail_on) {
+        Status::Threshold
+    } else {
+        Status::Success
+    };
+    let completeness = if outcome.summary.incomplete && !allow_incomplete {
+        Status::Incomplete
+    } else {
+        Status::Success
+    };
+    let scan_status = resolve(completeness, threshold);
+
     match result {
-        Ok(()) if incomplete => Some(3),
-        Ok(()) => Some(0),
-        Err(_) => None,
+        Ok(()) => scan_status,
+        Err(_) => resolve(Status::Internal, scan_status),
     }
 }
 
@@ -192,24 +284,32 @@ fn write_error_line(stderr: &mut impl Write, message: &str) -> io::Result<()> {
     stderr.flush()
 }
 
-fn write_stderr_exit(message: &str, code: u8) -> ExitCode {
-    let result = {
+fn write_stderr_exit(message: &str, status: Status) -> ExitCode {
+    let status = {
         let mut stderr = io::stderr().lock();
-        write_error_line(&mut stderr, message)
+        write_stderr_status(&mut stderr, message, status)
     };
-    match result {
-        Ok(()) => ExitCode::from(code),
-        Err(_) => exit_internal(),
+    ExitCode::from(status.code())
+}
+
+fn write_stderr_status(stderr: &mut impl Write, message: &str, status: Status) -> Status {
+    match write_error_line(stderr, message) {
+        Ok(()) => status,
+        Err(_) => internal_status(stderr),
     }
 }
 
 fn exit_internal() -> ExitCode {
-    let result = {
+    let status = {
         let mut stderr = io::stderr().lock();
-        write_error_line(&mut stderr, INTERNAL_ERROR)
+        internal_status(&mut stderr)
     };
-    let _ = result;
-    ExitCode::from(4)
+    ExitCode::from(status.code())
+}
+
+fn internal_status(stderr: &mut impl Write) -> Status {
+    let _ = write_error_line(stderr, INTERNAL_ERROR);
+    Status::Internal
 }
 
 #[cfg(test)]
@@ -220,13 +320,31 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        INTERNAL_ERROR, Invocation, ParseError, emit_outcome, output_exit_code, parse_args,
-        write_error_line,
+        INTERNAL_ERROR, Invocation, ParseError, SCAN_USAGE, emit_outcome, internal_status,
+        output_status, parse_args, write_error_line, write_stderr_status,
     };
     use crate::scan::{IncompleteReasons, ScanOutcome, Summary};
+    use crate::status::Status;
+    use veilrag_core::Severity;
 
     fn parse_str(args: &[&str]) -> Result<Invocation, ParseError> {
         parse_args(args.iter().map(OsString::from))
+    }
+
+    fn scan(path: &str, fail_on: Option<Severity>) -> Invocation {
+        scan_with_allowance(path, fail_on, false)
+    }
+
+    fn scan_with_allowance(
+        path: &str,
+        fail_on: Option<Severity>,
+        allow_incomplete: bool,
+    ) -> Invocation {
+        Invocation::Scan {
+            path: PathBuf::from(path),
+            fail_on,
+            allow_incomplete,
+        }
     }
 
     #[test]
@@ -239,17 +357,212 @@ mod tests {
         assert_eq!(parse_str(&["scan", "-h"]), Ok(Invocation::ScanHelp));
         assert_eq!(
             parse_str(&["scan", "sample.txt"]),
-            Ok(Invocation::Scan(PathBuf::from("sample.txt")))
+            Ok(scan("sample.txt", None))
         );
         assert_eq!(
             parse_str(&["scan", "--", "-dash.txt"]),
-            Ok(Invocation::Scan(PathBuf::from("-dash.txt")))
+            Ok(scan("-dash.txt", None))
         );
         assert_eq!(
             parse_str(&["scan", "--", "--help"]),
-            Ok(Invocation::Scan(PathBuf::from("--help")))
+            Ok(scan("--help", None))
         );
         Ok(())
+    }
+
+    #[test]
+    fn parses_fail_on_levels_before_and_after_path_case_insensitively() {
+        for (level, expected) in [
+            ("low", Severity::Low),
+            ("MeDiUm", Severity::Medium),
+            ("HIGH", Severity::High),
+            ("cRiTiCaL", Severity::Critical),
+        ] {
+            assert_eq!(
+                parse_str(&["scan", "--fail-on", level, "sample.txt"]),
+                Ok(scan("sample.txt", Some(expected)))
+            );
+            assert_eq!(
+                parse_str(&["scan", "sample.txt", "--fail-on", level]),
+                Ok(scan("sample.txt", Some(expected)))
+            );
+            let inline = format!("--fail-on={level}");
+            assert_eq!(
+                parse_str(&["scan", inline.as_str(), "sample.txt"]),
+                Ok(scan("sample.txt", Some(expected)))
+            );
+            assert_eq!(
+                parse_str(&["scan", "sample.txt", inline.as_str()]),
+                Ok(scan("sample.txt", Some(expected)))
+            );
+        }
+    }
+
+    #[test]
+    fn fail_on_composes_with_literal_paths_after_double_dash() {
+        assert_eq!(
+            parse_str(&["scan", "--fail-on", "high", "--", "-dash.txt"]),
+            Ok(scan("-dash.txt", Some(Severity::High)))
+        );
+        assert_eq!(
+            parse_str(&["scan", "--fail-on=critical", "--", "--fail-on"]),
+            Ok(scan("--fail-on", Some(Severity::Critical)))
+        );
+        assert_eq!(
+            parse_str(&["scan", "--", "--fail-on"]),
+            Ok(scan("--fail-on", None))
+        );
+        assert_eq!(
+            parse_str(&["scan", "--fail-on=low", "--", "--help"]),
+            Ok(scan("--help", Some(Severity::Low)))
+        );
+    }
+
+    #[test]
+    fn parses_allow_incomplete_around_path_and_in_either_flag_order() {
+        assert_eq!(
+            parse_str(&["scan", "--allow-incomplete", "sample.txt"]),
+            Ok(scan_with_allowance("sample.txt", None, true))
+        );
+        assert_eq!(
+            parse_str(&["scan", "sample.txt", "--allow-incomplete"]),
+            Ok(scan_with_allowance("sample.txt", None, true))
+        );
+
+        let high_cases: &[&[&str]] = &[
+            &[
+                "scan",
+                "--allow-incomplete",
+                "--fail-on",
+                "high",
+                "sample.txt",
+            ],
+            &[
+                "scan",
+                "--fail-on",
+                "high",
+                "--allow-incomplete",
+                "sample.txt",
+            ],
+            &["scan", "--allow-incomplete", "--fail-on=high", "sample.txt"],
+            &["scan", "--fail-on=high", "--allow-incomplete", "sample.txt"],
+            &[
+                "scan",
+                "--allow-incomplete",
+                "sample.txt",
+                "--fail-on",
+                "high",
+            ],
+            &["scan", "--fail-on=high", "sample.txt", "--allow-incomplete"],
+            &["scan", "sample.txt", "--allow-incomplete", "--fail-on=high"],
+            &[
+                "scan",
+                "sample.txt",
+                "--fail-on",
+                "high",
+                "--allow-incomplete",
+            ],
+        ];
+        for case in high_cases {
+            assert_eq!(
+                parse_str(case),
+                Ok(scan_with_allowance(
+                    "sample.txt",
+                    Some(Severity::High),
+                    true
+                )),
+                "case={case:?}"
+            );
+        }
+
+        assert_eq!(
+            parse_str(&[
+                "scan",
+                "--allow-incomplete",
+                "--fail-on=high",
+                "--",
+                "-dash.txt"
+            ]),
+            Ok(scan_with_allowance("-dash.txt", Some(Severity::High), true))
+        );
+        assert_eq!(
+            parse_str(&["scan", "--", "--allow-incomplete"]),
+            Ok(scan("--allow-incomplete", None))
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_valued_or_pathless_allow_incomplete() {
+        let cases: &[&[&str]] = &[
+            &["scan", "--allow-incomplete"],
+            &["scan", "--allow-incomplete=high", "sample.txt"],
+            &[
+                "scan",
+                "--allow-incomplete",
+                "--allow-incomplete",
+                "sample.txt",
+            ],
+            &[
+                "scan",
+                "--allow-incomplete",
+                "sample.txt",
+                "--allow-incomplete",
+            ],
+            &[
+                "scan",
+                "sample.txt",
+                "--allow-incomplete",
+                "--allow-incomplete",
+            ],
+        ];
+        for case in cases {
+            assert_eq!(parse_str(case), Err(ParseError::ScanUsage), "case={case:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_fail_on_forms_with_scan_usage() {
+        let cases: &[&[&str]] = &[
+            &["scan", "--fail-on"],
+            &["scan", "--fail-on", "high"],
+            &["scan", "--fail-on=high"],
+            &["scan", "sample.txt", "--fail-on"],
+            &["scan", "--fail-on", "", "sample.txt"],
+            &["scan", "sample.txt", "--fail-on", ""],
+            &["scan", "--fail-on=", "sample.txt"],
+            &["scan", "sample.txt", "--fail-on="],
+            &["scan", "--fail-on", "bogus", "sample.txt"],
+            &["scan", "sample.txt", "--fail-on=bogus"],
+            &["scan", "--fail-on", "hıgh", "sample.txt"],
+            &["scan", "--fail-on", "high ", "sample.txt"],
+            &[
+                "scan",
+                "--fail-on",
+                "low",
+                "--fail-on",
+                "high",
+                "sample.txt",
+            ],
+            &["scan", "--fail-on=low", "sample.txt", "--fail-on=low"],
+            &["scan", "--fail-on", "low", "--fail-on=high", "sample.txt"],
+            &["scan", "--fail-onhigh", "sample.txt"],
+            &["scan", "--fail-on==high", "sample.txt"],
+            &["scan", "--fail-on=high=extra", "sample.txt"],
+            &["scan", "--fail-on", "--", "sample.txt"],
+            &["scan", "--fail-on", "high", "sample.txt", "extra"],
+            &["scan", "sample.txt", "extra", "--fail-on", "high"],
+            &["scan", "--fail-on=high", "sample.txt", "--bogus"],
+            &["scan", "--fail-on", "high", ""],
+            &["scan", "--fail-on", "high", "--", ""],
+            &["scan", "--help", "--fail-on", "high"],
+            &["scan", "--fail-on=high", "--help"],
+            &["scan", "sample.txt", "--help"],
+            &["scan", "--", "sample.txt", "--fail-on", "high"],
+            &["scan", "--fail-on", "high", "--", "sample.txt", "extra"],
+        ];
+        for case in cases {
+            assert_eq!(parse_str(case), Err(ParseError::ScanUsage), "case={case:?}");
+        }
     }
 
     #[test]
@@ -305,6 +618,7 @@ mod tests {
                 ..Summary::default()
             },
             reasons: IncompleteReasons::default(),
+            max_severity: Some(Severity::High),
         }
     }
 
@@ -334,6 +648,7 @@ mod tests {
                 candidate_budget_exhausted: true,
                 result_budget_exhausted: true,
             },
+            max_severity: None,
         }
     }
 
@@ -346,10 +661,12 @@ mod tests {
         let result = emit_outcome(&outcome, &mut stdout, &mut stderr);
 
         assert!(result.is_ok());
-        assert_eq!(
-            output_exit_code(&result, outcome.summary.incomplete),
-            Some(0)
-        );
+        for allow_incomplete in [false, true] {
+            assert_eq!(
+                output_status(&result, &outcome, None, allow_incomplete),
+                Status::Success
+            );
+        }
         let rendered = String::from_utf8(stdout)?;
         assert!(rendered.contains("Files discovered: 1\n"));
         assert!(rendered.contains("Files analyzed: 1\n"));
@@ -360,8 +677,8 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_outcome_writes_ordered_warnings_once_and_exits_three()
-    -> Result<(), Box<dyn Error>> {
+    fn incomplete_outcome_preserves_summary_and_warnings_when_allowed() -> Result<(), Box<dyn Error>>
+    {
         let outcome = all_reasons_outcome();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -370,8 +687,12 @@ mod tests {
 
         assert!(result.is_ok());
         assert_eq!(
-            output_exit_code(&result, outcome.summary.incomplete),
-            Some(3)
+            output_status(&result, &outcome, None, false),
+            Status::Incomplete
+        );
+        assert_eq!(
+            output_status(&result, &outcome, None, true),
+            Status::Success
         );
         let rendered = String::from_utf8(stdout)?;
         assert!(rendered.contains("Status: INCOMPLETE\n"));
@@ -397,7 +718,8 @@ Warning: incomplete scan - result budget exhausted.
     }
 
     #[test]
-    fn output_write_failure_maps_to_internal_status() -> Result<(), Box<dyn Error>> {
+    fn output_write_failure_maps_to_internal_status_with_or_without_allowance()
+    -> Result<(), Box<dyn Error>> {
         let outcome = complete_outcome();
         let mut stdout = FailingWriter;
         let mut stderr = Vec::new();
@@ -405,41 +727,119 @@ Warning: incomplete scan - result budget exhausted.
         let result = emit_outcome(&outcome, &mut stdout, &mut stderr);
 
         assert!(result.is_err());
-        assert_eq!(output_exit_code(&result, false), None);
+        for allow_incomplete in [false, true] {
+            assert_eq!(
+                output_status(&result, &outcome, Some(Severity::Low), allow_incomplete),
+                Status::Internal
+            );
+        }
         assert!(stderr.is_empty());
         Ok(())
     }
 
     #[test]
-    fn stdout_flush_failure_maps_to_internal_without_warnings() -> Result<(), Box<dyn Error>> {
-        let outcome = all_reasons_outcome();
-        let mut stdout = FlushFailWriter;
-        let mut stderr = Vec::new();
+    fn status_resolution_handles_thresholds_allowance_and_output_errors() {
+        let outcome = complete_outcome();
+        let ok = Ok(());
 
-        let result = emit_outcome(&outcome, &mut stdout, &mut stderr);
+        assert_eq!(output_status(&ok, &outcome, None, false), Status::Success);
+        assert_eq!(
+            output_status(&ok, &outcome, Some(Severity::Critical), false),
+            Status::Success
+        );
+        assert_eq!(
+            output_status(&ok, &outcome, Some(Severity::High), false),
+            Status::Threshold
+        );
+        assert_eq!(
+            output_status(&ok, &outcome, Some(Severity::Low), true),
+            Status::Threshold
+        );
 
-        assert!(result.is_err());
-        assert_eq!(output_exit_code(&result, true), None);
-        assert!(stderr.is_empty());
-        Ok(())
+        let no_findings = ScanOutcome {
+            summary: Summary {
+                discovered: 1,
+                analyzed: 1,
+                ..Summary::default()
+            },
+            reasons: IncompleteReasons::default(),
+            max_severity: None,
+        };
+        assert_eq!(
+            output_status(&ok, &no_findings, Some(Severity::Low), false),
+            Status::Success
+        );
+
+        let mut incomplete = all_reasons_outcome();
+        incomplete.max_severity = Some(Severity::Critical);
+        assert_eq!(
+            output_status(&ok, &incomplete, Some(Severity::Low), false),
+            Status::Incomplete
+        );
+        assert_eq!(
+            output_status(&ok, &incomplete, Some(Severity::Low), true),
+            Status::Threshold
+        );
+
+        incomplete.max_severity = Some(Severity::High);
+        assert_eq!(
+            output_status(&ok, &incomplete, Some(Severity::Critical), true),
+            Status::Success
+        );
+
+        let failed: io::Result<()> = Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "synthetic sink failure",
+        ));
+        for allow_incomplete in [false, true] {
+            assert_eq!(
+                output_status(&failed, &incomplete, Some(Severity::Low), allow_incomplete),
+                Status::Internal
+            );
+        }
     }
 
     #[test]
-    fn stderr_warning_write_and_flush_failures_are_output_failures() -> Result<(), Box<dyn Error>> {
+    fn stdout_flush_failure_maps_to_internal_without_warnings() {
         let outcome = all_reasons_outcome();
 
-        let mut stdout = Vec::new();
-        let mut stderr = FailingWriter;
-        let write_result = emit_outcome(&outcome, &mut stdout, &mut stderr);
-        assert!(write_result.is_err());
-        assert_eq!(output_exit_code(&write_result, true), None);
+        for allow_incomplete in [false, true] {
+            let mut stdout = FlushFailWriter;
+            let mut stderr = Vec::new();
+            let result = emit_outcome(&outcome, &mut stdout, &mut stderr);
 
-        let mut stdout = Vec::new();
-        let mut stderr = FlushFailWriter;
-        let flush_result = emit_outcome(&outcome, &mut stdout, &mut stderr);
-        assert!(flush_result.is_err());
-        assert_eq!(output_exit_code(&flush_result, true), None);
-        Ok(())
+            assert!(result.is_err());
+            assert_eq!(
+                output_status(&result, &outcome, None, allow_incomplete),
+                Status::Internal
+            );
+            assert!(stderr.is_empty());
+        }
+    }
+
+    #[test]
+    fn stderr_warning_write_and_flush_failures_are_output_failures() {
+        let outcome = all_reasons_outcome();
+
+        for allow_incomplete in [false, true] {
+            let mut stdout = Vec::new();
+            let mut stderr = FailingWriter;
+            let write_result = emit_outcome(&outcome, &mut stdout, &mut stderr);
+            assert!(write_result.is_err());
+            assert_eq!(
+                output_status(&write_result, &outcome, None, allow_incomplete),
+                Status::Internal
+            );
+
+            let mut stdout = Vec::new();
+            let mut stderr = FlushFailWriter;
+            let flush_result = emit_outcome(&outcome, &mut stdout, &mut stderr);
+            assert!(flush_result.is_err());
+            assert_eq!(
+                output_status(&flush_result, &outcome, None, allow_incomplete),
+                Status::Internal
+            );
+        }
     }
 
     #[test]
@@ -451,6 +851,61 @@ Warning: incomplete scan - result budget exhausted.
         let mut failing = FailingWriter;
         assert!(write_error_line(&mut failing, INTERNAL_ERROR).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn usage_error_boundary_flushes_and_maps_write_failures_to_internal() {
+        let mut stderr = RecordingWriter::default();
+        assert_eq!(
+            write_stderr_status(&mut stderr, SCAN_USAGE, Status::Usage),
+            Status::Usage
+        );
+        assert_eq!(stderr.bytes, format!("{SCAN_USAGE}\n").into_bytes());
+        assert_eq!(stderr.flushes, 1);
+
+        let mut write_failure = FailingWriter;
+        assert_eq!(
+            write_stderr_status(&mut write_failure, SCAN_USAGE, Status::Usage),
+            Status::Internal
+        );
+
+        let mut flush_failure = FlushFailWriter;
+        assert_eq!(
+            write_stderr_status(&mut flush_failure, SCAN_USAGE, Status::Usage),
+            Status::Internal
+        );
+    }
+
+    #[test]
+    fn internal_error_boundary_is_best_effort_for_write_and_flush_failures() {
+        let mut stderr = RecordingWriter::default();
+        assert_eq!(internal_status(&mut stderr), Status::Internal);
+        assert_eq!(stderr.bytes, format!("{INTERNAL_ERROR}\n").into_bytes());
+        assert_eq!(stderr.flushes, 1);
+
+        let mut write_failure = FailingWriter;
+        assert_eq!(internal_status(&mut write_failure), Status::Internal);
+
+        let mut flush_failure = FlushFailWriter;
+        assert_eq!(internal_status(&mut flush_failure), Status::Internal);
+    }
+
+    #[derive(Default)]
+    struct RecordingWriter {
+        bytes: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
     }
 
     struct FailingWriter;
