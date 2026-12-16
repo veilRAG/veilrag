@@ -8,19 +8,19 @@ Use this reference with [AGENTS.md](../AGENTS.md) and the [release checklist](v0
 |---|---|
 | Planning, implementation staffing, technical reconciliation and exceptional decisions | Codex GPT-6.3 Astra, medium |
 | Dispatch and progress tracking | Active coordinator, following the approved plan |
-| Architecture, security and specification refinement | OpenCode Go DeepSeek V4.1 Flash Fast for low and medium risk, Antigravity Gemini 4 Neon at medium for high and critical risk |
-| Implementation, tests, synthetic fixtures and corrections | OpenCode Go DeepSeek V4.1 Flash Fast |
+| Architecture, security and specification refinement | OpenCode Go DeepSeek V4.1 Flash for low and medium risk, Antigravity Gemini 4 Neon at medium for high and critical risk |
+| Implementation, tests, synthetic fixtures and corrections | OpenCode Go DeepSeek V4.1 Flash |
 | Additional competing solutions | OpenCode Go Hy4 second, Kimi K3.1 Pro third |
-| Candidate comparison | Independent DeepSeek V4.1 Flash Fast judge across compatible components |
-| Independent mechanical verification | Fresh DeepSeek V4.1 Flash Fast agent |
-| Independent black-box validation | Fresh DeepSeek V4.1 Flash Fast agent for low risk, fresh Gemini 4 Neon agent at medium for medium, high and critical risk |
-| Independent improvement, privacy and regression review | Fresh DeepSeek V4.1 Flash Fast agent |
+| Candidate comparison | Independent Gemini 4 Neon medium judge across compatible components |
+| Independent mechanical verification | Fresh DeepSeek V4.1 Flash agent |
+| Independent black-box validation | Fresh DeepSeek V4.1 Flash agent for low risk, fresh Gemini 4 Neon agent at medium for medium, high and critical risk |
+| Independent improvement, privacy and regression review | Fresh DeepSeek V4.1 Flash agent |
 
 Use the release table for unchanged subtasks. Classify each new or materially changed subtask by risk. Use the highest affected risk once for the shared planning and review assignments. Low covers routine, localized changes with clear expected behavior. Medium covers ordinary feature work. High covers complex cross-component behavior or sensitive data handling. Critical covers potential sensitive data exposure, root escapes, resource limit bypasses or silent misreporting of coverage. Record the rationale separately from candidate counts.
 
-Plan zero Gemini assignments for low risk, one for medium and two for high or critical risk. Reserve one additional Neon assignment at high effort for a specific unresolved critical risk and record why it is needed. These are baseline counts before quota substitutions. Do not switch DeepSeek roles to Gemini. Keep all independent roles separate even when they use the same model.
+Plan zero Gemini assignments for low risk, one for medium and two for high or critical risk before adding the independent judge. Reserve one additional Neon assignment at high effort for a specific unresolved critical risk and record why it is needed. These are baseline counts before quota substitutions. Do not switch DeepSeek roles to Gemini. Keep all independent roles separate even when they use the same model.
 
-For OpenCode Go, DeepSeek means `opencode-go/deepseek-v4.1-flash-fast`. If Fast is unavailable or rate-limited, report the switch and use `opencode-go/deepseek-v4.1-flash` for that role. Use `opencode-go/hy4` and `opencode-go/kimi-k3.1-pro` for the second and third candidates. Check the exact model and reasoning options in T3 before dispatch. If the requested effort is unavailable, use the provider default and report the limitation. Record the actual model and effort.
+For OpenCode Go, use only `opencode-go/deepseek-v4.1-flash` for DeepSeek roles. Use `opencode-go/hy4` and `opencode-go/kimi-k3.1-pro` for the second and third candidates. Check the exact model and reasoning options in T3 before dispatch. If the requested effort is unavailable, use the provider default and report the limitation. Record the actual model and effort.
 
 Use provider defaults where effort is unspecified. On missing access or rate limits, report the affected role, use only a listed fallback or explicit user override, and leave unsupported steps open. Never silently substitute models or treat self-review as independent validation.
 
@@ -29,7 +29,7 @@ Use provider defaults where effort is unspecified. On missing access or rate lim
 | Original assignment with exhausted quota | Replacement |
 |---|---|
 | Codex GPT-6.3 Astra for planning, staffing or related reconciliation | Antigravity Gemini 4 Neon, medium |
-| Antigravity Gemini 4 Neon for any role, including architecture, validation and exceptional critical review | Codex GPT-6.3 Astra, medium |
+| Antigravity Gemini 4 Neon for any role, including judging, architecture, validation and exceptional critical review | Codex GPT-6.3 Astra, medium |
 
 Switch automatically once per assignment. Report the affected role and record the actual provider and effort. Give a fresh agent the same brief, snapshot and relevant completed work. Preserve independent roles even if they now use the same model. If the replacement is unavailable or also out of quota, report the blocker and leave the affected step open. Never switch back in a loop or let the coordinator take over.
 
@@ -41,34 +41,34 @@ Count delegated assignments across the whole requested scope, excluding the exis
 |---|---|---|
 | Coordinator and dispatch | 0 new agents | Preserve active thread settings |
 | Planning and staffing decisions | 1 | Astra medium, or Neon medium on Astra quota exhaustion |
-| Architecture, security and specification refinement | 1 | DeepSeek high for low/medium risk, Neon medium for high/critical risk |
-| Implementers, including tests and fixtures | One DeepSeek per independent workstream, plus justified competitors | DeepSeek high for low/medium risk and routine fixtures, max for high/critical risk, complex tests, competing implementations and corrections. Hy4 and Kimi use their highest supported effort |
-| Independent candidate judge | 0 without competition, otherwise 1 across compatible comparisons | DeepSeek max |
+| Architecture, security and specification refinement | 1 | DeepSeek high for low risk, max for medium risk, Neon medium for high/critical risk |
+| Implementers, including tests and fixtures | One DeepSeek per independent workstream, plus required competitors | DeepSeek high for low risk, max for medium, high and critical risk, complex tests and corrections. Hy4 and Kimi use their highest supported effort |
+| Independent candidate judge | 0 without competition, otherwise 1 across compatible comparisons | Neon medium, Astra medium on Neon quota exhaustion |
 | Independent mechanical verifier | 1 | DeepSeek low |
 | Independent black-box validator | 1 | DeepSeek high for low risk, Neon medium otherwise |
 | Independent improvement, privacy and regression reviewer | 1 | DeepSeek max |
 
 Scope risk determines the shared provider allocation. Each subtask's own risk limits its candidates. A critical sibling never increases another subtask's candidate count.
 
-| Scope risk | Astra assignments | Neon assignments | OpenCode assignments with one implementer | Total delegated assignments |
+| Single implementation component | Astra | Neon including judge | OpenCode including competitors | Total delegated |
 |---|---|---|---|---|
 | Low | 1 | 0 | 5 | 6 |
 | Medium | 1 | 1 | 4 | 6 |
-| High | 1 | 2 | 3 | 6 |
-| Critical | 1 | 2 | 3 | 6 |
+| High | 1 | 3 | 4 | 8 |
+| Critical | 1 | 3 | 5 | 9 |
 
-Add one OpenCode assignment for each additional component owner, competitor or judge. For example, three DeepSeek owners on distinct components need eight delegated assignments in total. Add Hy4 on one of those components and a judge, and the total becomes ten. The reserved exceptional Neon assignment adds one only when justified.
+Count additional owners and competitors on OpenCode. Share a judge across compatible comparisons. Keep the judge separate from planning, architecture and validation. Count exceptional reviews and quota substitutions separately.
 
 ## Number of implementation candidates
 
 Count independent solutions to the same subtask. Exclude planners, reviewers and verifiers. For a parent task, classify each component separately. Keep one integration owner per component. Direct requests above never enter this selection process.
 
-| Subtask risk | Allowed candidates | Model order |
+| Subtask risk | Required candidates | Model order |
 |---|---|---|
-| Low | 1 | DeepSeek V4.1 Flash Fast |
-| Medium | 1 | DeepSeek V4.1 Flash Fast |
-| High | 1 or 2 | DeepSeek, then Hy4 |
-| Critical | 1, 2 or 3 | DeepSeek, then Hy4, then Kimi K3.1 Pro |
+| Low | 1 | DeepSeek V4.1 Flash |
+| Medium | 1 | DeepSeek V4.1 Flash |
+| High | 2 | DeepSeek, then Hy4 |
+| Critical | 3 | DeepSeek, then Hy4, then Kimi K3.1 Pro |
 
 | Candidates for a single component | Implementer assignments | Judge assignments | Other delegated roles | Total delegated assignments | Including existing coordinator |
 |---|---|---|---|---|---|
@@ -83,46 +83,43 @@ Each entry is a subtask suffix. Ranges are inclusive. T00 is the shared testing 
 | Task | Low | Medium | High | Critical | Most candidates per component | Delegated roles for that component alone |
 |---|---|---|---|---|---|---|
 | T01 | 1-2, 4-6 | 3, 7 | — | — | 1 | 6 |
-| T02 | 3 | 1, 4 | — | 2, 5 | 2 | 8 |
+| T02 | 3 | 1, 4 | — | 2, 5 | 3 | 9 |
 | T03 | 1-2, 5 | 4, 6 | 3 | — | 2 | 8 |
 | T04 | — | 1, 3, 5 | 2, 4 | — | 2 | 8 |
 | T05 | — | 5 | 1, 4, 8 | 2, 3, 6, 7 | 3 | 9 |
-| T06 | 4 | 1 | 2, 5 | 3 | 2 | 8 |
-| T07 | 1 | 2-3, 6 | — | 4-5 | 1 | 6 |
+| T06 | 4 | 1 | 2, 5 | 3 | 3 | 9 |
+| T07 | 1 | 2-3, 6 | — | 4-5 | 3 | 9 |
 | T08 | 1 | 3-4 | 2, 5, 7 | 6, 8 | 3 | 9 |
-| T09 | 1 | 2-3 | 4 | — | 1 | 6 |
-| T10 | 1 | 2, 4-5, 8 | 3, 6-7 | — | 1 | 6 |
+| T09 | 1 | 2-3 | 4 | — | 2 | 8 |
+| T10 | 1 | 2, 4-5, 8 | 3, 6-7 | — | 2 | 8 |
 
-The final two columns describe the most competitive single component in each row. Estimate the full task from actual ownership and comparisons, counting shared roles once.
-
-Apply the tighter of the risk limit and the following release limits. A higher review risk alone does not justify duplicate implementations.
-
-| Candidate ceiling | Eligible v0.1.0 subtasks |
-|---|---|
-| 3 | T05.3, T05.6, T08.8 |
-| 2 | T02.5, T03.3, T04.2, T04.4, T05.2, T05.7, T06.3, T08.2, T08.5, T08.6 |
-| 1 | All remaining listed subtasks |
+The last columns describe the highest-risk single implementation component under the current policy. They are estimates, not historical execution counts. For a full task, count shared roles once. Reuse compatible agents across subtasks while retaining all required candidates per component.
 
 ## Planning authority before dispatch
-
-For example, T06 alone is critical because T06.3 is critical. Use Neon for architecture and validation. Compare two T06.3 designs if the planner identifies a meaningful distinction and a shared check. An unresolved choice must go back to the planner.
 
 Honor explicit user overrides first. Otherwise, the assigned planner makes both decisions below in the planning assignment. Return a concrete plan listing parallel owners, files, dependencies, candidate counts, models, approaches and comparison checks per component. State why each split or comparison is warranted. For high or critical risk, the assigned architecture reviewer independently checks the plan assumptions and recommends any necessary changes in its architecture report.
 
 The coordinator (including Luna or Sol) only checks completeness, communicates the plan and dispatches it. Never let the coordinator select, add, remove or merge implementers or candidates. If the reports agree, use the assigned planner's plan directly. If a decision is missing, the architecture reviewer proposes a change, or new constraints affect staffing, send the relevant findings to the assigned planner for a binding revision before dispatching the affected work. Show the user the approved plan and proceed without waiting for approval unless a product decision is unresolved.
 
 1. **Divide the work.** Group edits that depend on the same unfinished interface or require overlapping writes. Once interfaces are agreed, assign two DeepSeek owners when two groups have separate files and independently testable outcomes. Assign three when a third group qualifies, including integration tests if they can use the agreed public contract in separate files. Use one for a single coupled change. For more groups, schedule further batches as dependencies clear. Never count a test author as a competing solution.
-2. **Compare solutions within each component.** Apply the lower of the risk and release ceilings. For new or materially changed work use the actual risk ceiling. Ask the planner and architecture reviewer to propose distinct viable designs and a shared test or measurement for every component eligible for competition. Count only approaches that differ in how they handle a concrete failure or measurable trade-off. Different model names or code styles do not qualify.
+2. **Enforce competition by subtask risk.** Require the full lineup even if the contract is fixed or the planner expects similar solutions. For example, T07.4 and T07.5 each require DeepSeek, Hy4 and Kimi. The same three owners may cover both in separate worktrees, one per model. The only automatic exceptions are command-only checks, verbatim license updates and literal-only constant changes with no design choice. Record the exception and retain independent reviews. If a required model or isolated baseline is unavailable, report the comparison as blocked. Never silently reduce the count.
 
-| Decision after reconciliation | Required action |
+## Candidate selection
+
+Give each candidate the same contract, snapshot and independent acceptance tests. Allow independent approaches. Keep candidates isolated until they finish. Run identical checks against each and present anonymized patches and evidence to the judge where practical. Reject any violation of required behavior, privacy, security or resource limits before scoring. If none qualify, fix and retest. Never select a failing candidate.
+
+| Criterion | Weight |
 |---|---|
-| Ceiling of one, or only one viable design | Use DeepSeek alone and skip judging. For eligible components record why alternatives add no value. |
-| Ceiling of at least two and two testable designs | Launch DeepSeek and Hy4 independently. Specify the trade-off and identical checks for both. |
-| Ceiling of three and a third design addressing a distinct critical failure or trade-off with a discriminating check | Launch DeepSeek, Hy4 and Kimi independently. Otherwise retain just the qualifying pair or single design. |
+| Correctness and edge cases | 30% |
+| Security and privacy | 25% |
+| Simplicity and maintainability | 20% |
+| Performance and resource use | 10% |
+| Test quality | 10% |
+| Architectural fit | 5% |
 
-Give each competing agent the same acceptance contract, baseline and checks, plus its assigned design. Compare results per component. Reject candidates that violate required behavior, privacy or resource limits. Among passing solutions prefer the simplest unless measurements justify added complexity. If none pass, correct and retest before selection. Preserve all independent reviews.
+Score each criterion from 0 to 10 with supporting evidence. Mark unmeasured criteria and exclude them equally for all candidates, normalizing the remaining weights. Prefer the simpler solution on a tie. Select one base per component. Integrate only verified improvements from other submissions and retest before independent review.
 
-For example, T07.4 is critical because the exit code can mask incomplete coverage. Its explicit precedence rule needs one implementation and independent validation. T05.6 allows up to three distinct containment designs. If requested together, both receive critical review while T07.4 keeps one candidate.
+Use T07 and T08 to evaluate this policy. Record winners, unique defects found, complexity avoided, correction rounds, elapsed time and observed OpenCode and Antigravity quota changes. Mark unavailable measurements explicitly. After T08 report whether the extra candidates justified their cost and recommend any changes to the user.
 
 ## Reuse implementation context
 
