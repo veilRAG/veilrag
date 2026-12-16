@@ -6,7 +6,7 @@
 
 Detecta información sensible, sanea documentos, verifica su integridad con manifiestos SHA-256 y traza qué datos llegan a tus sistemas de IA: todo en local, sin APIs externas ni telemetría.
 
-> 🚧 **Pre-`v0.1.0`** — La CLI local `veilrag scan` para archivos y directorios `.txt` UTF-8 ya es ejecutable; los formatos estructurados, las opciones de umbral y el endurecimiento de release siguen planificados.
+> 🚧 **Pre-`v0.1.0`** — La CLI local `veilrag scan` escanea archivos `.txt` UTF-8 y directorios con las opciones `--fail-on` y `--allow-incomplete`. Los formatos estructurados y el endurecimiento de la versión se incorporarán más adelante.
 
 ---
 
@@ -16,13 +16,12 @@ Detecta información sensible, sanea documentos, verifica su integridad con mani
 # v0.1.0 (actual) — Escanear un archivo o directorio .txt UTF-8
 veilrag scan tests/corpus/dni/valid.txt
 veilrag scan ./documentos
+veilrag scan ./documentos --fail-on high
+veilrag scan --fail-on=critical --allow-incomplete ./documentos
 veilrag scan -- -archivo-que-empieza-por-guion.txt
 veilrag --version
 veilrag --help
 veilrag scan --help
-
-# Planificado — política de umbral (T07) y formatos estructurados adicionales (T08)
-veilrag scan ./documentos --fail-on high
 
 # v0.2.0 — Secretos, manifiesto con IA destino declarada, saneamiento Pre-RAG y verificación
 veilrag scan ./documentos \
@@ -34,7 +33,7 @@ veilrag sanitize ./documentos --output-dir ./procesados --manifest ./manifest.js
 veilrag verify ./manifest.json --source ./documentos
 ```
 
-Actualmente `scan` acepta exactamente una ruta no vacía y ninguna opción salvo `-h`/`--help`; usa `--` antes de una ruta que empiece por `-`. Opciones como `--fail-on` (T07) y formatos distintos de `.txt` (T08) están planificados. Un análisis incompleto imprime el resumen en stdout, una advertencia por cada motivo activo en stderr y devuelve `3`.
+`scan` acepta una sola ruta no vacía. Puedes escribir `--fail-on NIVEL`, `--fail-on=NIVEL` o `--allow-incomplete` antes o después de la ruta. Usa `--` para terminar el procesamiento de opciones antes de una ruta que empiece por `-`. Ejecuta `veilrag scan --help` para consultar la ayuda. Los formatos distintos de `.txt` están previstos para T08.
 
 ### Ejemplo de salida *(Ilustrativo — alcance documental de `v0.3.0`+)*
 
@@ -62,7 +61,7 @@ Invocación: `veilrag scan ./documentos --target-ai "soporte-rag-v1" --output ./
   Manifest                 manifest.json
 ```
 
-> Por defecto, una cobertura incompleta (como archivos ilegibles o PDFs solo imagen) devuelve **exit code `3`**, que prevalece sobre los hallazgos de umbral (`1`) para que los puntos ciegos nunca queden ocultos. Pasar `--allow-incomplete` rebaja los archivos incompletos a advertencias y devuelve `1` (o `0` si no se supera `--fail-on`).
+> Una cobertura incompleta devuelve el código `3` por defecto, incluso cuando se alcanza el umbral. Con `--allow-incomplete`, el resumen sigue indicando `INCOMPLETE` y se conservan las advertencias. El código de salida pasa a `1` si se alcanza el umbral o a `0` en caso contrario.
 
 ### Alcance de la primera versión (`v0.1.0`)
 
@@ -75,17 +74,28 @@ Para publicar primero una base pequeña, auditada y bien probada, **`v0.1.0`** s
 
 ## Códigos de salida
 
-### Códigos de salida de `scan` (actuales y planificados)
+### Códigos de salida de `scan`
 
 | Código | Significado |
 | ---: | :--- |
-| `0` | Análisis completado con cobertura completa |
-| `1` | Planificado para T07: hallazgos iguales o superiores a `--fail-on` |
-| `2` | Argumentos incorrectos o raíz de análisis inválida |
-| `3` | Análisis incompleto (archivos truncados, ilegibles, no soportados u omitidos, límites de recorrido o presupuesto del escáner agotado) |
+| `0` | El análisis terminó sin alcanzar un umbral configurado y la cobertura es completa o se autorizó con `--allow-incomplete` |
+| `1` | Un hallazgo alcanza o supera `--fail-on` y la cobertura es completa o se autorizó con `--allow-incomplete` |
+| `2` | Argumentos incorrectos (incluido un nivel desconocido o ausente) o raíz de análisis inválida |
+| `3` | Análisis incompleto por archivos truncados, ilegibles, no admitidos u omitidos, límites de recorrido o presupuesto del escáner agotado. Se suprime con `--allow-incomplete` |
 | `4` | Error interno o de salida |
 
-Comportamiento actual de `scan`: los análisis completos imprimen el resumen en stdout y salen con `0`; los incompletos imprimen el resumen en stdout y una línea `Warning: incomplete scan - <reason>.` por cada motivo activo en stderr, y salen con `3`. Una raíz de análisis inválida imprime solo `Error: invalid scan root.` en stderr y sale con `2`. Un error interno o de salida intenta imprimir `Error: internal failure.` en stderr y sale con `4`. `--fail-on` y `--allow-incomplete` siguen planificados para T07, incluida la precedencia `4 > 2 > 3 > 1 > 0`.
+La precedencia es `4 > 2 > 3 > 1 > 0`. La opción `--allow-incomplete` solo suprime el código `3`. El resumen se muestra en stdout y se emite en stderr una línea `Warning: incomplete scan - <reason>.` por cada motivo activo. Una raíz inválida emite `Error: invalid scan root.` en stderr. Ante un error interno o de salida, la CLI intenta emitir `Error: internal failure.` en stderr. El resumen y los diagnósticos omiten los textos detectados y las rutas escaneadas.
+
+El orden de severidad es `low < medium < high < critical`. Los niveles aceptan mayúsculas y minúsculas ASCII. El umbral se compara con el hallazgo de mayor severidad, incluidos los hallazgos conservados de análisis parciales. Si falta el umbral o no hay hallazgos, no se activa el código `1`.
+
+| Detector | Severidad |
+| :--- | :--- |
+| `dni` | `high` |
+| `email` | `medium` |
+| `es_phone` | `medium` |
+| `iban` | `critical` |
+| `nie` | `high` |
+| `payment_card` | `critical` |
 
 ### Códigos de salida en `verify` (`v0.2.0`)
 
