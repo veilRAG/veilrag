@@ -3,7 +3,10 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-use crate::read::{ExtractionConfig, ExtractionOutcome, UnreadableReason, extract_reader};
+use crate::read::{
+    ExtractionConfig, ExtractionOutcome, StructuredFormat, UnreadableReason, extract_reader,
+    extract_structured_reader,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryKind {
@@ -140,15 +143,42 @@ impl FileSystem for StdFileSystem {
 /// Classifies whether one path uses a supported whole-file UTF-8 format.
 ///
 /// Plain text (`.txt`) and whole-file Markdown (`.md`) share the same bounded
-/// UTF-8 read path and preserve original bytes and byte offsets. Extensions are
-/// matched case-insensitively; every other extension remains unsupported and is
-/// rejected before opening.
+/// UTF-8 read path and preserve original bytes and byte offsets. Structured
+/// formats retain their original source and a valid bounded prefix on overflow.
+/// Dotenv names take priority over extensions such as `.env.json`.
 pub(crate) fn has_supported_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md")
+    structured_format(path).is_some()
+        || path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md")
+            })
+}
+
+pub(crate) fn structured_format(path: &Path) -> Option<StructuredFormat> {
+    let name = path.file_name()?.to_str()?;
+    if name.eq_ignore_ascii_case(".env")
+        || name.get(..4).is_some_and(|prefix| {
+            prefix.eq_ignore_ascii_case(".env")
+                && name
+                    .get(4..)
+                    .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
         })
+    {
+        return Some(StructuredFormat::Dotenv);
+    }
+
+    let extension = path.extension()?.to_str()?;
+    if extension.eq_ignore_ascii_case("env") {
+        Some(StructuredFormat::Dotenv)
+    } else if extension.eq_ignore_ascii_case("csv") {
+        Some(StructuredFormat::Csv)
+    } else if extension.eq_ignore_ascii_case("json") {
+        Some(StructuredFormat::Json)
+    } else {
+        None
+    }
 }
 
 /// Reads one supported local UTF-8 file and returns a self-wiping outcome.
@@ -188,8 +218,44 @@ pub(crate) fn extract_regular_file<F: FileSystem>(
     if !has_supported_extension(path) {
         return ExtractionOutcome::Unsupported;
     }
+    let format = structured_format(path);
     match fs.open_reader(path) {
-        Ok(reader) => extract_reader(reader, config),
+        Ok(reader) => match format {
+            Some(format) => extract_structured_reader(reader, config, format),
+            None => extract_reader(reader, config),
+        },
         Err(error) => ExtractionOutcome::Unreadable(UnreadableReason::Io(error.kind())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{has_supported_extension, structured_format};
+    use crate::read::StructuredFormat;
+
+    #[test]
+    fn t08_routes_structured_names_with_dotenv_priority_and_preserves_txt_markdown() {
+        for (name, format) in [
+            ("data.csv", StructuredFormat::Csv),
+            ("DATA.JSON", StructuredFormat::Json),
+            (".env", StructuredFormat::Dotenv),
+            ("custom.env", StructuredFormat::Dotenv),
+            (".env.local", StructuredFormat::Dotenv),
+            (".Env.JSON", StructuredFormat::Dotenv),
+        ] {
+            let path = Path::new(name);
+            assert_eq!(structured_format(path), Some(format), "name={name}");
+            assert!(has_supported_extension(path), "name={name}");
+        }
+        for name in ["plain.txt", "notes.md", "UPPER.MD"] {
+            let path = Path::new(name);
+            assert_eq!(structured_format(path), None);
+            assert!(has_supported_extension(path));
+        }
+        for name in [".env.", "environment", "data.bin"] {
+            assert!(!has_supported_extension(Path::new(name)), "name={name}");
+        }
     }
 }

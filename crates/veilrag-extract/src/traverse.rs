@@ -469,9 +469,13 @@ impl<'a, F: FileSystem, V: FnMut(ExtractionOutcome)> TraversalState<'a, F, V> {
     fn record_outcome(&mut self, outcome: ExtractionOutcome) {
         self.counters.files_discovered += 1;
         match &outcome {
-            ExtractionOutcome::Extracted(_) => {
+            ExtractionOutcome::Extracted(_) | ExtractionOutcome::Structured { .. } => {
                 self.counters.files_extracted += 1;
                 self.counters.files_analyzed += 1;
+            }
+            ExtractionOutcome::StructuredPrefix { .. } => {
+                self.counters.files_truncated += 1;
+                self.signals.truncated_file = true;
             }
             ExtractionOutcome::Empty => {
                 self.counters.files_empty += 1;
@@ -921,6 +925,39 @@ mod tests {
             run(&fs, "missing-root", TraversalBudget::default()),
             Err(RootError::Io(ErrorKind::NotFound))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn t08_structured_complete_and_prefix_outcomes_have_distinct_coverage_counts()
+    -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_file("root.json", b"[\"12345678Z\"]", None);
+
+        let complete = run(&fs, "root.json", TraversalBudget::default())?;
+        assert!(matches!(
+            complete.outcomes(),
+            [ExtractionOutcome::Structured { .. }]
+        ));
+        assert_eq!(complete.counters().files_extracted(), 1);
+        assert_eq!(complete.counters().files_analyzed(), 1);
+        assert_eq!(complete.counters().files_truncated(), 0);
+
+        let prefix = traverse_root_with_fs(
+            &fs,
+            Path::new("root.json"),
+            ExtractionConfig::new(6),
+            TraversalBudget::default(),
+        )?;
+        assert!(matches!(
+            prefix.outcomes(),
+            [ExtractionOutcome::StructuredPrefix { .. }]
+        ));
+        assert_eq!(prefix.counters().files_discovered(), 1);
+        assert_eq!(prefix.counters().files_extracted(), 0);
+        assert_eq!(prefix.counters().files_analyzed(), 0);
+        assert_eq!(prefix.counters().files_truncated(), 1);
+        assert!(prefix.signals().truncated_file);
         Ok(())
     }
 

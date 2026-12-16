@@ -24,11 +24,15 @@
 mod buffer;
 mod fs;
 mod read;
+mod text;
 mod traverse;
 
 pub use buffer::SensitiveText;
 pub use fs::extract_file;
-pub use read::{ExtractionConfig, ExtractionOutcome, UnreadableReason, extract_reader};
+pub use read::{
+    ExtractionConfig, ExtractionOutcome, StructuredFormat, UnreadableReason, extract_reader,
+};
+pub use text::{StructuredError, StructuredLimit, StructuredSegment, parse_structured};
 pub use traverse::{
     IncompletenessSignals, RootError, TraversalBudget, TraversalCounters, TraversalReport,
     traverse_root, visit_root,

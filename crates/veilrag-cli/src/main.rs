@@ -645,6 +645,14 @@ mod tests {
                 max_files_exceeded: true,
                 max_depth_exceeded: true,
                 max_directory_entries_exceeded: true,
+                structured_syntax: true,
+                json_depth_exceeded: true,
+                segments_exceeded: true,
+                checkpoints_exceeded: true,
+                decoded_bytes_exceeded: true,
+                metadata_bytes_exceeded: true,
+                allocation_exceeded: true,
+                invalid_mapping: true,
                 candidate_budget_exhausted: true,
                 result_budget_exhausted: true,
             },
@@ -710,6 +718,14 @@ Warning: incomplete scan - directory cycle.
 Warning: incomplete scan - file limit exceeded.
 Warning: incomplete scan - depth limit exceeded.
 Warning: incomplete scan - directory entry limit exceeded.
+Warning: incomplete scan - structured syntax error.
+Warning: incomplete scan - JSON nesting limit exceeded.
+Warning: incomplete scan - segment limit exceeded.
+Warning: incomplete scan - escape checkpoint limit exceeded.
+Warning: incomplete scan - decoded byte limit exceeded.
+Warning: incomplete scan - mapping metadata limit exceeded.
+Warning: incomplete scan - structured allocation limit exceeded.
+Warning: incomplete scan - invalid structured mapping.
 Warning: incomplete scan - candidate budget exhausted.
 Warning: incomplete scan - result budget exhausted.
 "
