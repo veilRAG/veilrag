@@ -1,0 +1,510 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::ffi::OsString;
+use std::path::Path;
+
+use common::{RunOutput, TempDir, assert_bytes_unchanged, run_veilrag, workspace_fixture};
+
+const PARENT_MARKER: &str = "SYNTH_PARENT_MARKER_T08_ACCEPTANCE_7A1C";
+const FILENAME_MARKER: &str = "SYNTH_FILENAME_MARKER_T08_ACCEPTANCE_9B2E";
+const ESCAPED_JSON_SOURCE: &str = r"\u0031\u0032\u0033\u0034\u0035\u0036\u0037\u0038\u005A";
+
+fn parse_summary(stdout: &str) -> Result<HashMap<String, String>, Box<dyn Error>> {
+    let mut fields = HashMap::new();
+    for line in stdout.lines() {
+        let Some((key, value)) = line.split_once(": ") else {
+            return Err("summary line missing expected separator".into());
+        };
+        if fields.insert(key.to_owned(), value.to_owned()).is_some() {
+            return Err("duplicate summary field".into());
+        }
+    }
+    Ok(fields)
+}
+
+fn summary_usize(fields: &HashMap<String, String>, field: &str) -> Result<usize, Box<dyn Error>> {
+    let value = fields
+        .get(field)
+        .ok_or_else(|| format!("missing summary field: {field}"))?;
+    Ok(value.parse::<usize>()?)
+}
+
+fn summary_text<'a>(
+    fields: &'a HashMap<String, String>,
+    field: &str,
+) -> Result<&'a str, Box<dyn Error>> {
+    fields
+        .get(field)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing summary field: {field}").into())
+}
+
+fn assert_exit_code(case_id: &str, output: &RunOutput, expected: i32) {
+    assert_eq!(
+        output.code,
+        Some(expected),
+        "unexpected exit code in case={case_id}"
+    );
+}
+
+fn assert_no_markers(case_id: &str, channel: &str, rendered: &str, markers: &[&str]) {
+    for (index, marker) in markers.iter().enumerate() {
+        assert!(
+            !rendered.contains(marker),
+            "sensitive marker disclosed in case={case_id} channel={channel} marker_index={index}"
+        );
+    }
+}
+
+fn assert_private_outputs(case_id: &str, output: &RunOutput, path_text: &str, markers: &[&str]) {
+    let mut all_markers: Vec<&str> = markers.to_vec();
+    all_markers.push(path_text);
+    assert_no_markers(case_id, "stdout", &output.stdout, &all_markers);
+    assert_no_markers(case_id, "stderr", &output.stderr, &all_markers);
+}
+
+fn assert_detector_counts(
+    fields: &HashMap<String, String>,
+    detector_counts: &[(&str, usize)],
+) -> Result<(), Box<dyn Error>> {
+    for field in [
+        "DNI",
+        "Email",
+        "Spanish phone",
+        "IBAN",
+        "NIE",
+        "Payment card",
+    ] {
+        let expected = detector_counts
+            .iter()
+            .find(|(name, _)| *name == field)
+            .map_or(0, |(_, value)| *value);
+        assert_eq!(
+            summary_usize(fields, field)?,
+            expected,
+            "unexpected summary field={field}"
+        );
+    }
+    Ok(())
+}
+
+fn assert_complete_counts(
+    stdout: &str,
+    expected: &[(&str, usize)],
+    discovered: usize,
+    analyzed: usize,
+) -> Result<(), Box<dyn Error>> {
+    let fields = parse_summary(stdout)?;
+    let expected_fields = [
+        ("Files discovered", discovered),
+        ("Files analyzed", analyzed),
+        ("Files requiring review", discovered - analyzed),
+        ("Files unreadable", 0),
+        ("Files unsupported", 0),
+        ("Files truncated", 0),
+    ];
+    for (field, value) in expected_fields {
+        assert_eq!(
+            summary_usize(&fields, field)?,
+            value,
+            "unexpected summary field={field}"
+        );
+    }
+    assert_detector_counts(&fields, expected)?;
+    let total: usize = expected
+        .iter()
+        .find(|(field, _)| *field == "Total findings")
+        .map_or(0, |(_, value)| *value);
+    assert_eq!(
+        summary_usize(&fields, "Total findings")?,
+        total,
+        "unexpected summary field=Total findings"
+    );
+    assert_eq!(
+        summary_text(&fields, "Status")?,
+        "COMPLETE",
+        "unexpected summary field=Status"
+    );
+    Ok(())
+}
+
+fn assert_incomplete_counts(
+    case_id: &str,
+    stdout: &str,
+    expected: &[(&str, usize)],
+    discovered: usize,
+    analyzed: usize,
+) -> Result<(), Box<dyn Error>> {
+    let fields = parse_summary(stdout)?;
+    assert_eq!(
+        summary_usize(&fields, "Files discovered")?,
+        discovered,
+        "unexpected discovered count in case={case_id}"
+    );
+    assert_eq!(
+        summary_usize(&fields, "Files analyzed")?,
+        analyzed,
+        "unexpected analyzed count in case={case_id}"
+    );
+    assert_eq!(
+        summary_usize(&fields, "Files requiring review")?,
+        discovered - analyzed,
+        "unexpected review count in case={case_id}"
+    );
+    assert_detector_counts(&fields, expected)?;
+    let total = expected
+        .iter()
+        .find(|(field, _)| *field == "Total findings")
+        .map_or(0, |(_, value)| *value);
+    assert_eq!(
+        summary_usize(&fields, "Total findings")?,
+        total,
+        "unexpected total findings in case={case_id}"
+    );
+    assert_eq!(
+        summary_text(&fields, "Status")?,
+        "INCOMPLETE",
+        "unexpected status in case={case_id}"
+    );
+    Ok(())
+}
+
+fn copy_fixture(
+    temp: &TempDir,
+    relative: &str,
+    fixture_path: &str,
+) -> Result<(std::path::PathBuf, Vec<u8>), Box<dyn Error>> {
+    let bytes = workspace_fixture(fixture_path)?;
+    let path = temp.write(relative, &bytes)?;
+    Ok((path, bytes))
+}
+
+fn scan_path(path: &Path) -> Result<RunOutput, Box<dyn Error>> {
+    run_veilrag(
+        [OsString::from("scan"), path.as_os_str().to_os_string()],
+        None,
+    )
+}
+
+fn scan_with_flags(path: &Path, flags: &[&str]) -> Result<RunOutput, Box<dyn Error>> {
+    let mut args = Vec::with_capacity(flags.len() + 2);
+    args.push(OsString::from("scan"));
+    args.extend(flags.iter().map(|flag| OsString::from(*flag)));
+    args.push(path.as_os_str().to_os_string());
+    run_veilrag(args, None)
+}
+
+fn assert_complete_fixture(
+    case_id: &str,
+    temp_label: &str,
+    relative: &str,
+    fixture_path: &str,
+    expected: &[(&str, usize)],
+    extra_markers: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new(temp_label)?;
+    let (path, bytes) = copy_fixture(&temp, relative, fixture_path)?;
+    let path_text = path.to_string_lossy().into_owned();
+    let output = scan_path(&path)?;
+
+    assert_exit_code(case_id, &output, 0);
+    assert_complete_counts(&output.stdout, expected, 1, 1)?;
+    assert!(
+        output.stderr.is_empty(),
+        "expected empty stderr in case={case_id}"
+    );
+
+    let mut markers = extra_markers.to_vec();
+    markers.push(PARENT_MARKER);
+    markers.push(FILENAME_MARKER);
+    assert_private_outputs(case_id, &output, &path_text, &markers);
+    assert_bytes_unchanged(case_id, &path, &bytes)?;
+    Ok(())
+}
+
+fn assert_incomplete_fixture(
+    case_id: &str,
+    temp_label: &str,
+    relative: &str,
+    fixture_path: &str,
+    expected: &[(&str, usize)],
+    extra_markers: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new(temp_label)?;
+    let (path, bytes) = copy_fixture(&temp, relative, fixture_path)?;
+    let path_text = path.to_string_lossy().into_owned();
+    let output = scan_path(&path)?;
+
+    assert_exit_code(case_id, &output, 3);
+    assert_incomplete_counts(case_id, &output.stdout, expected, 1, 0)?;
+    assert!(
+        !output.stderr.is_empty(),
+        "expected incomplete warning in case={case_id}"
+    );
+    assert!(
+        output.stderr.contains("Warning: incomplete scan - "),
+        "missing static warning prefix in case={case_id}"
+    );
+
+    let mut markers = extra_markers.to_vec();
+    markers.push(PARENT_MARKER);
+    markers.push(FILENAME_MARKER);
+    assert_private_outputs(case_id, &output, &path_text, &markers);
+    assert_bytes_unchanged(case_id, &path, &bytes)?;
+
+    let allowed = scan_with_flags(&path, &["--fail-on", "high", "--allow-incomplete"])?;
+    assert_exit_code(case_id, &allowed, 1);
+    assert_incomplete_counts(case_id, &allowed.stdout, expected, 1, 0)?;
+    assert!(
+        allowed.stderr == output.stderr,
+        "allow-incomplete changed preserved warnings in case={case_id}"
+    );
+    assert_private_outputs(case_id, &allowed, &path_text, &markers);
+    assert_bytes_unchanged(case_id, &path, &bytes)?;
+    Ok(())
+}
+
+#[test]
+fn t08_markdown_binary_scans_headings_paragraphs_and_fenced_text_and_preserves_privacy()
+-> Result<(), Box<dyn Error>> {
+    let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/coverage.md");
+    assert_complete_fixture(
+        "markdown_coverage",
+        "t08-md",
+        &relative,
+        "tests/corpus/t08-acceptance/markdown/coverage.md",
+        &[("DNI", 3), ("Total findings", 3)],
+        &[
+            "SYNTH_RAW_PRIVACY_MARKER_T08_MD",
+            "12345678Z",
+            "00123456S",
+            "00000000T",
+        ],
+    )
+}
+
+#[test]
+fn t08_csv_binary_scans_quoted_delimiters_and_multiline_fields() -> Result<(), Box<dyn Error>> {
+    let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/quoted_multiline.csv");
+    assert_complete_fixture(
+        "csv_quoted_multiline",
+        "t08-csv",
+        &relative,
+        "tests/corpus/t08-acceptance/csv/quoted_multiline.csv",
+        &[("DNI", 2), ("Total findings", 2)],
+        &["SYNTH_RAW_PRIVACY_MARKER_T08_CSV", "12345678Z", "00123456S"],
+    )
+}
+
+#[test]
+fn t08_csv_binary_keeps_adjacent_fields_isolated() -> Result<(), Box<dyn Error>> {
+    let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/isolated_fields.csv");
+    assert_complete_fixture(
+        "csv_isolated_fields",
+        "t08-csv-isolated",
+        &relative,
+        "tests/corpus/t08-acceptance/csv/isolated_fields.csv",
+        &[("Total findings", 0)],
+        &["SYNTH_RAW_PRIVACY_MARKER_T08_CSV_ISOLATED"],
+    )
+}
+
+#[test]
+fn t08_csv_malformed_partial_reports_incomplete_and_keeps_validated_findings()
+-> Result<(), Box<dyn Error>> {
+    let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/malformed_partial.csv");
+    assert_incomplete_fixture(
+        "csv_malformed_partial",
+        "t08-csv-malformed",
+        &relative,
+        "tests/corpus/t08-acceptance/csv/malformed_partial.csv",
+        &[("DNI", 1), ("Total findings", 1)],
+        &[
+            "SYNTH_RAW_PRIVACY_MARKER_T08_CSV_MALFORMED",
+            "00123456S",
+            "12345678Z",
+        ],
+    )
+}
+
+#[test]
+fn t08_json_binary_scans_keys_strings_escaped_values_and_numeric_lexemes()
+-> Result<(), Box<dyn Error>> {
+    let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/coverage.json");
+    assert_complete_fixture(
+        "json_coverage",
+        "t08-json",
+        &relative,
+        "tests/corpus/t08-acceptance/json/coverage.json",
+        &[("DNI", 4), ("Spanish phone", 1), ("Total findings", 5)],
+        &[
+            "SYNTH_RAW_PRIVACY_MARKER_T08_JSON",
+            "00123456S",
+            "00000000T",
+            "12345678Z",
+            "612345678",
+            ESCAPED_JSON_SOURCE,
+        ],
+    )
+}
+
+#[test]
+fn t08_json_binary_keeps_adjacent_fields_isolated() -> Result<(), Box<dyn Error>> {
+    let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/isolated_fields.json");
+    assert_complete_fixture(
+        "json_isolated_fields",
+        "t08-json-isolated",
+        &relative,
+        "tests/corpus/t08-acceptance/json/isolated_fields.json",
+        &[("Total findings", 0)],
+        &["SYNTH_RAW_PRIVACY_MARKER_T08_JSON_ISOLATED"],
+    )
+}
+
+#[test]
+fn t08_json_malformed_and_depth_limit_keep_prior_fields_and_report_incomplete()
+-> Result<(), Box<dyn Error>> {
+    let malformed_relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/malformed_partial.json");
+    assert_incomplete_fixture(
+        "json_malformed_partial",
+        "t08-json-malformed",
+        &malformed_relative,
+        "tests/corpus/t08-acceptance/json/malformed_partial.json",
+        &[("DNI", 1), ("Total findings", 1)],
+        &["SYNTH_RAW_PRIVACY_MARKER_T08_JSON_MALFORMED", "00123456S"],
+    )?;
+
+    let nesting_relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/nesting_limit.json");
+    assert_incomplete_fixture(
+        "json_nesting_limit",
+        "t08-json-depth",
+        &nesting_relative,
+        "tests/corpus/t08-acceptance/json/nesting_limit.json",
+        &[("DNI", 1), ("Total findings", 1)],
+        &["00123456S"],
+    )
+}
+
+#[test]
+fn t08_dotenv_binary_scans_literal_quoted_comments_and_ignores_comment_identifiers()
+-> Result<(), Box<dyn Error>> {
+    let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/literal/.env");
+    assert_complete_fixture(
+        "dotenv_literal",
+        "t08-dotenv",
+        &relative,
+        "tests/corpus/t08-acceptance/dotenv/literal/.env",
+        &[("DNI", 3), ("Total findings", 3)],
+        &[
+            "SYNTH_RAW_PRIVACY_MARKER_T08_DOTENV_COMMENT",
+            "12345678Z",
+            "00123456S",
+            "00000000T",
+            "99999999R",
+        ],
+    )
+}
+
+#[test]
+fn t08_dotenv_binary_recognizes_literal_suffix_and_priority_filenames() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempDir::new("t08-dotenv-variants")?;
+    let root = temp.create_dir(&format!("{PARENT_MARKER}/{FILENAME_MARKER}/root"))?;
+    let root_text = root.to_string_lossy().into_owned();
+    let fixtures = [
+        (
+            ".env",
+            "tests/corpus/t08-acceptance/dotenv/variants/.env",
+            "12345678Z",
+        ),
+        (
+            "custom.env",
+            "tests/corpus/t08-acceptance/dotenv/variants/custom.env",
+            "00123456S",
+        ),
+        (
+            ".env.local",
+            "tests/corpus/t08-acceptance/dotenv/variants/.env.local",
+            "00000000T",
+        ),
+        (
+            ".env.json",
+            "tests/corpus/t08-acceptance/dotenv/variants/.env.json",
+            "99999999R",
+        ),
+    ];
+
+    let mut records = Vec::new();
+    for (name, fixture_path, token) in fixtures {
+        let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/root/{name}");
+        let (path, bytes) = copy_fixture(&temp, &relative, fixture_path)?;
+        records.push((path, bytes, token));
+    }
+
+    let output = scan_path(&root)?;
+    assert_exit_code("dotenv_variants", &output, 0);
+    assert_complete_counts(&output.stdout, &[("DNI", 4), ("Total findings", 4)], 4, 4)?;
+    assert!(
+        output.stderr.is_empty(),
+        "expected empty stderr in case=dotenv_variants"
+    );
+
+    let mut markers = vec![PARENT_MARKER, FILENAME_MARKER];
+    for (_, _, token) in &records {
+        markers.push(token);
+    }
+    assert_private_outputs("dotenv_variants", &output, &root_text, &markers);
+    for (path, bytes, _) in &records {
+        assert_bytes_unchanged("dotenv_variants", path, bytes)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn t08_dotenv_binary_malformed_partial_reports_incomplete_and_keeps_validated_value()
+-> Result<(), Box<dyn Error>> {
+    let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/malformed/.env");
+    assert_incomplete_fixture(
+        "dotenv_malformed_partial",
+        "t08-dotenv-malformed",
+        &relative,
+        "tests/corpus/t08-acceptance/dotenv/malformed/.env",
+        &[("DNI", 1), ("Total findings", 1)],
+        &[
+            "SYNTH_RAW_PRIVACY_MARKER_T08_DOTENV_MALFORMED",
+            "12345678Z",
+            "00123456S",
+        ],
+    )
+}
+
+#[test]
+fn t08_nuss_binary_accepts_valid_controls_with_leading_zeros() -> Result<(), Box<dyn Error>> {
+    let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/valid_controls.txt");
+    assert_complete_fixture(
+        "nuss_valid_controls",
+        "t08-nuss-valid",
+        &relative,
+        "tests/corpus/t08-acceptance/nuss/valid_controls.txt",
+        &[("Total findings", 3)],
+        &["010000000177", "123456789002", "281234567840"],
+    )
+}
+
+#[test]
+fn t08_nuss_binary_rejects_single_digit_mutations() -> Result<(), Box<dyn Error>> {
+    let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/mutations.txt");
+    assert_complete_fixture(
+        "nuss_mutations",
+        "t08-nuss-mutations",
+        &relative,
+        "tests/corpus/t08-acceptance/nuss/mutations.txt",
+        &[("Total findings", 0)],
+        &["020000000177", "010000000197", "010000000178"],
+    )
+}

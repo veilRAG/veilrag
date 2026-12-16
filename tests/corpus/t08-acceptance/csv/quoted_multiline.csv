@@ -1,0 +1,5 @@
+name,note,id
+alpha,"quoted, comma field ID 12345678Z SYNTH_RAW_PRIVACY_MARKER_T08_CSV",row1
+beta,"multiline field
+second line ID 00123456S
+third line",row2
