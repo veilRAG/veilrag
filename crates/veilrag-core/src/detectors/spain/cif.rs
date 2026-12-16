@@ -447,6 +447,24 @@ mod tests {
     }
 
     #[test]
+    fn cif_detector_recovers_after_invalid_chain_head_and_rejects_repeated_malformed_tokens()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(CifDetector).build()?;
+        let report = scanner.scan("A-1234567-D-1234567-4")?;
+        assert!(report.is_complete());
+        assert_eq!(report.candidates_evaluated(), 2);
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(report.findings()[0].span().as_range(), 10..21);
+
+        let malformed = "A-".repeat(10_000);
+        let report = scanner.scan(&malformed)?;
+        assert!(report.is_complete());
+        assert_eq!(report.candidates_evaluated(), 0);
+        assert!(report.findings().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn cif_detector_enforces_candidate_and_result_budgets() -> Result<(), Box<dyn std::error::Error>>
     {
         let candidate_limited = Scanner::builder()

@@ -467,11 +467,16 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
     }
 
     fn reserve_checkpoint(&self, checkpoints: &mut usize) -> ParseResult {
-        let next = checkpoints.saturating_add(1);
+        let next = checkpoints
+            .checked_add(1)
+            .ok_or(ParseError::Limit(LimitKind::Checkpoints))?;
         if next > self.limits.max_checkpoints {
             return Err(ParseError::Limit(LimitKind::Checkpoints));
         }
-        if next.saturating_mul(32) > self.limits.max_metadata_bytes {
+        let metadata_bytes = next
+            .checked_mul(32)
+            .ok_or(ParseError::Limit(LimitKind::MetadataBytes))?;
+        if metadata_bytes > self.limits.max_metadata_bytes {
             return Err(ParseError::Limit(LimitKind::MetadataBytes));
         }
         *checkpoints = next;
@@ -758,6 +763,19 @@ mod tests {
         );
         assert_eq!(sink.segments, vec![value(2, 4, "ok", &[(2, 4, None)])]);
         Ok(())
+    }
+
+    #[test]
+    fn dotenv_truncated_comment_and_crlf_require_a_validated_line_boundary() {
+        for suffix in ["B=\"ok\" # part", "B=ok # part", "B=\"ok\"\r", "\r"] {
+            let source = format!("A=1\n{suffix}");
+            let mut sink = RecordingSink::new(&source);
+            assert_eq!(
+                parse(&source, InputEnd::Truncated, LIMITS, &mut sink),
+                Err(ParseError::Limit(LimitKind::FileBytes))
+            );
+            assert_eq!(sink.segments, vec![value(2, 3, "1", &[(2, 3, None)])]);
+        }
     }
 
     #[test]

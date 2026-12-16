@@ -17,7 +17,10 @@ pub(crate) fn render(out: &mut impl Write, summary: &Summary) -> io::Result<()> 
         + summary.es_phone as u128
         + summary.iban as u128
         + summary.nie as u128
-        + summary.payment_card as u128;
+        + summary.payment_card as u128
+        + summary.cif as u128
+        + summary.nif as u128
+        + summary.nuss as u128;
 
     write_row(out, "Files discovered", summary.discovered)?;
     write_row(out, "Files analyzed", summary.analyzed)?;
@@ -31,6 +34,15 @@ pub(crate) fn render(out: &mut impl Write, summary: &Summary) -> io::Result<()> 
     write_row(out, "IBAN", summary.iban)?;
     write_row(out, "NIE", summary.nie)?;
     write_row(out, "Payment card", summary.payment_card)?;
+    for (label, count) in [
+        ("CIF", summary.cif),
+        ("NIF", summary.nif),
+        ("NUSS", summary.nuss),
+    ] {
+        if count != 0 {
+            write_row(out, label, count)?;
+        }
+    }
     write_row(out, "Total findings", total)?;
     write_row(
         out,
@@ -91,6 +103,7 @@ Status: COMPLETE
             nie: 6,
             payment_card: 7,
             incomplete: false,
+            ..Summary::default()
         }
     }
 
@@ -129,7 +142,7 @@ Status: COMPLETE
     }
 
     #[test]
-    fn renders_all_six_finding_types_and_incomplete_status() -> Result<(), Box<dyn Error>> {
+    fn renders_all_finding_types_and_incomplete_status() -> Result<(), Box<dyn Error>> {
         let summary = Summary {
             discovered: 10,
             analyzed: 8,
@@ -142,6 +155,9 @@ Status: COMPLETE
             iban: 4,
             nie: 5,
             payment_card: 6,
+            cif: 7,
+            nif: 8,
+            nuss: 9,
             incomplete: true,
         };
         let expected = "\
@@ -157,7 +173,10 @@ Spanish phone: 3
 IBAN: 4
 NIE: 5
 Payment card: 6
-Total findings: 21
+CIF: 7
+NIF: 8
+NUSS: 9
+Total findings: 45
 Status: INCOMPLETE
 ";
         assert_eq!(render_to_string(&summary)?, expected);
@@ -179,9 +198,12 @@ Status: INCOMPLETE
             iban: big,
             nie: big,
             payment_card: big,
+            cif: big,
+            nif: big,
+            nuss: big,
             incomplete: false,
         };
-        let total = big as u128 * 6;
+        let total = big as u128 * 9;
         let expected = format!(
             "\
 Files discovered: {big}
@@ -196,6 +218,9 @@ Spanish phone: {big}
 IBAN: {big}
 NIE: {big}
 Payment card: {big}
+CIF: {big}
+NIF: {big}
+NUSS: {big}
 Total findings: {total}
 Status: COMPLETE
 "

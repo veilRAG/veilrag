@@ -2,7 +2,9 @@ use core::fmt;
 use std::path::Path;
 
 use veilrag_core::detectors::common::{EmailDetector, IbanDetector, PaymentCardDetector};
-use veilrag_core::detectors::spain::{DniDetector, NieDetector, SpainPhoneDetector};
+use veilrag_core::detectors::spain::{
+    CifDetector, DniDetector, NieDetector, NifDetector, NussDetector, SpainPhoneDetector,
+};
 use veilrag_core::{DetectorId, IncompleteReason, ScanBudget, ScanStatus, Scanner, Severity};
 use veilrag_extract::{
     ExtractionConfig, ExtractionOutcome, IncompletenessSignals, TraversalBudget, visit_root,
@@ -22,6 +24,9 @@ pub(crate) struct Summary {
     pub(crate) iban: usize,
     pub(crate) nie: usize,
     pub(crate) payment_card: usize,
+    pub(crate) cif: usize,
+    pub(crate) nif: usize,
+    pub(crate) nuss: usize,
     pub(crate) incomplete: bool,
 }
 
@@ -142,6 +147,9 @@ fn build_scanner(budget: ScanBudget) -> Result<Scanner, ScanFailure> {
         .register(EmailDetector)
         .register(IbanDetector)
         .register(PaymentCardDetector)
+        .register(CifDetector)
+        .register(NifDetector)
+        .register(NussDetector)
         .build()
         .map_err(|_| ScanFailure::Internal)
 }
@@ -259,6 +267,9 @@ fn record_finding(
         "iban" => &mut summary.iban,
         "nie" => &mut summary.nie,
         "payment_card" => &mut summary.payment_card,
+        "cif" => &mut summary.cif,
+        "nif" => &mut summary.nif,
+        "nuss" => &mut summary.nuss,
         _ => return Err(ScanFailure::Internal),
     };
     let next = field.checked_add(1).ok_or(ScanFailure::Internal)?;
@@ -363,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn default_scanner_registers_all_six_builtins_once() -> Result<(), Box<dyn Error>> {
+    fn default_scanner_registers_all_builtins_once() -> Result<(), Box<dyn Error>> {
         let scanner = build_scanner(ScanBudget::default())?;
         let ids: Vec<&str> = scanner
             .detectors()
@@ -371,7 +382,17 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec!["dni", "email", "es_phone", "iban", "nie", "payment_card"]
+            vec![
+                "cif",
+                "dni",
+                "email",
+                "es_phone",
+                "iban",
+                "nie",
+                "nif",
+                "nuss",
+                "payment_card",
+            ]
         );
         Ok(())
     }
@@ -388,15 +409,18 @@ mod tests {
         assert_eq!(
             detectors,
             vec![
+                ("cif", Severity::Medium),
                 ("dni", Severity::High),
                 ("email", Severity::Medium),
                 ("es_phone", Severity::Medium),
                 ("iban", Severity::Critical),
                 ("nie", Severity::High),
+                ("nif", Severity::High),
+                ("nuss", Severity::High),
                 ("payment_card", Severity::Critical),
             ]
         );
-        assert_eq!(detectors.len(), 6);
+        assert_eq!(detectors.len(), 9);
         Ok(())
     }
 

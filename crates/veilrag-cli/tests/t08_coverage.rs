@@ -491,7 +491,7 @@ fn t08_nuss_binary_accepts_valid_controls_with_leading_zeros() -> Result<(), Box
         "t08-nuss-valid",
         &relative,
         "tests/corpus/t08-acceptance/nuss/valid_controls.txt",
-        &[("Total findings", 3)],
+        &[("NUSS", 3), ("Total findings", 3)],
         &["011234567884", "123456789002", "281234567840"],
     )
 }
@@ -507,4 +507,26 @@ fn t08_nuss_binary_rejects_single_digit_mutations() -> Result<(), Box<dyn Error>
         &[("Total findings", 0)],
         &["021234567884", "011234567894", "011234567885"],
     )
+}
+
+#[test]
+fn t08_personal_and_entity_nif_have_distinct_counts_and_thresholds() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("t08-nif-thresholds")?;
+    for (label, token, high_exit) in [("CIF", "A12345674", 0), ("NIF", "K1234567L", 1)] {
+        let content = format!("Identifier {token}");
+        let path = temp.write(&format!("{PARENT_MARKER}/{label}.txt"), content.as_bytes())?;
+        for (threshold, exit) in [("medium", 1), ("high", high_exit)] {
+            let output = scan_with_flags(&path, &["--fail-on", threshold])?;
+            assert_exit_code(label, &output, exit);
+            assert_complete_counts(&output.stdout, &[(label, 1), ("Total findings", 1)], 1, 1)?;
+            assert_private_outputs(
+                label,
+                &output,
+                &path.to_string_lossy(),
+                &[token, PARENT_MARKER],
+            );
+        }
+        assert_bytes_unchanged(label, &path, content.as_bytes())?;
+    }
+    Ok(())
 }

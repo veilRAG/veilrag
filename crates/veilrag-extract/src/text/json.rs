@@ -532,11 +532,15 @@ fn hex_value(byte: u8) -> Option<u8> {
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/adapters/t08_reference_sink.rs"]
+mod t08_reference_sink;
+
+#[cfg(test)]
 mod tests {
     use std::error::Error;
 
     use super::parse;
-    use crate::text::t08_reference_sink::{
+    use super::t08_reference_sink::{
         DEFAULT_PARSE_LIMITS, FailureInjection, RecordedSegment, ReferenceSink,
     };
     use crate::text::{
@@ -567,9 +571,11 @@ mod tests {
             assert_eq!(result, Err(ParseError::Syntax), "source={source}");
             assert!(segments.is_empty(), "source={source}");
         }
-        let (result, segments) = run("123", InputEnd::Truncated, DEFAULT_PARSE_LIMITS);
-        assert_eq!(result, Err(ParseError::Limit(LimitKind::FileBytes)));
-        assert!(segments.is_empty());
+        for source in ["123", "[123.", "[123e+"] {
+            let (result, segments) = run(source, InputEnd::Truncated, DEFAULT_PARSE_LIMITS);
+            assert_eq!(result, Err(ParseError::Limit(LimitKind::FileBytes)));
+            assert!(segments.is_empty());
+        }
     }
 
     #[test]
@@ -614,6 +620,9 @@ mod tests {
         };
         let (result, _) = run(r#""\n""#, InputEnd::Eof, exact);
         assert_eq!(result, Ok(()));
+        let (result, segments) = run(r#"["a\nb","c\nd"]"#, InputEnd::Eof, exact);
+        assert_eq!(result, Ok(()));
+        assert_eq!(segments.len(), 2);
         let below = ParseLimits {
             max_metadata_bytes: 31,
             ..DEFAULT_PARSE_LIMITS

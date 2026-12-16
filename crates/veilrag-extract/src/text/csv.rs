@@ -508,6 +508,19 @@ mod tests {
     }
 
     #[test]
+    fn csv_quoted_cell_requires_complete_crlf() {
+        let source = "ok,\"tail\"\r";
+        for (end, error) in [
+            (InputEnd::Eof, ParseError::Syntax),
+            (InputEnd::Truncated, ParseError::Limit(LimitKind::FileBytes)),
+        ] {
+            let mut sink = RecordingSink::new(source);
+            assert_eq!(parse(source, end, LIMITS, &mut sink), Err(error));
+            assert_eq!(sink.segments, vec![cell(0, 2, "ok", &[(0, 2)])]);
+        }
+    }
+
+    #[test]
     fn csv_enforces_limits_and_stops_on_consumer_error() -> ParseResult {
         let source = "\"a\"\"b\"";
         let mut exact = RecordingSink::new(source);
