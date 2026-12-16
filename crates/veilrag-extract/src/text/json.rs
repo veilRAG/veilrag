@@ -532,15 +532,11 @@ fn hex_value(byte: u8) -> Option<u8> {
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/adapters/t08_reference_sink.rs"]
-mod t08_reference_sink;
-
-#[cfg(test)]
 mod tests {
     use std::error::Error;
 
     use super::parse;
-    use super::t08_reference_sink::{
+    use crate::text::t08_parser_tests::t08_reference_sink::{
         DEFAULT_PARSE_LIMITS, FailureInjection, RecordedSegment, ReferenceSink,
     };
     use crate::text::{
