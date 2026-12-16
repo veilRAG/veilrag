@@ -34,6 +34,15 @@ impl StructuredSegment {
         if decoded.start >= decoded.end || decoded.end > self.text.len() {
             return None;
         }
+        // The sink validates UTF-8 before publication. Checking the boundary
+        // bytes avoids revalidating the whole field for each finding.
+        let bytes = self.text.as_bytes();
+        if [decoded.start, decoded.end]
+            .into_iter()
+            .any(|offset| bytes.get(offset).is_some_and(|byte| byte & 0xC0 == 0x80))
+        {
+            return None;
+        }
         let start = self.map_position(decoded.start)?;
         let end = self.map_position(decoded.end)?;
         (start <= end).then_some(start..end)
@@ -147,29 +156,22 @@ impl<'a, 'b> MappingSink<'a, 'b> {
     }
 
     fn ensure_checkpoint_capacity(&mut self, required: usize) -> ParseResult {
-        if self.segment.checkpoints.capacity() >= required {
+        let checkpoints = &mut self.segment.checkpoints;
+        let capacity = checkpoints.capacity();
+        if capacity >= required {
             return Ok(());
         }
-        let required_bytes = required
-            .checked_mul(size_of::<MappingCheckpoint>())
-            .ok_or(ParseError::Limit(LimitKind::Allocation))?;
-        if required_bytes > self.limits.max_metadata_bytes {
+        let max_capacity = (self.limits.max_metadata_bytes / size_of::<MappingCheckpoint>())
+            .min(self.limits.max_checkpoints);
+        if required > max_capacity {
             return Err(ParseError::Limit(LimitKind::MetadataBytes));
         }
-        let additional = required
-            .checked_sub(self.segment.checkpoints.len())
-            .ok_or(ParseError::Limit(LimitKind::Allocation))?;
-        self.segment
-            .checkpoints
-            .try_reserve_exact(additional)
+        let target = capacity.saturating_mul(2).max(required).min(max_capacity);
+        checkpoints
+            .try_reserve_exact(target - checkpoints.len())
             .map_err(|_| ParseError::Limit(LimitKind::Allocation))?;
-        let actual_bytes = self
-            .segment
-            .checkpoints
-            .capacity()
-            .checked_mul(size_of::<MappingCheckpoint>());
-        if actual_bytes.is_none_or(|bytes| bytes > self.limits.max_metadata_bytes) {
-            self.segment.checkpoints = Vec::new();
+        if checkpoints.capacity() > max_capacity {
+            *checkpoints = Vec::new();
             return Err(ParseError::Limit(LimitKind::MetadataBytes));
         }
         Ok(())
@@ -399,7 +401,7 @@ mod tests {
         assert_eq!(segment.text, "a\nb\u{e9}\u{1F600}");
         assert_eq!(segment.source, 6..28);
         assert_eq!(segment.checkpoints, 3);
-        assert_eq!(segment.checkpoint_capacity, 3);
+        assert_eq!(segment.checkpoint_capacity, 4);
         assert_eq!(
             segment.queries,
             vec![
@@ -419,6 +421,43 @@ mod tests {
         assert!(!segment.debug.contains("a\nb\u{e9}\u{1F600}"));
         assert!(!segment.debug.contains("12345678"));
         assert_eq!(size_of::<MappingCheckpoint>(), LOGICAL_CHECKPOINT_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn mapping_rejects_boundaries_inside_unchanged_utf8() -> Result<(), Box<dyn Error>> {
+        let source = "aé😀z";
+        let mut consumer = |segment: &StructuredSegment| {
+            assert_eq!(segment.map_range(1..7), Some(1..7));
+            assert_eq!(segment.map_range(2..7), None);
+            assert_eq!(segment.map_range(1..5), None);
+            Ok(())
+        };
+        let mut sink = MappingSink::new(source, ParseLimits::default(), &mut consumer);
+        sink.begin(SegmentKind::CsvCell, 0)?;
+        sink.borrowed(0..source.len())?;
+        sink.end(source.len())?;
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_growth_is_geometric_and_clamped_to_exact_cap() -> Result<(), Box<dyn Error>> {
+        let source = "\\n".repeat(6);
+        let limits = ParseLimits {
+            max_metadata_bytes: 5 * LOGICAL_CHECKPOINT_BYTES,
+            ..ParseLimits::default()
+        };
+        let mut consumer = |_: &StructuredSegment| Ok(());
+        let mut sink = MappingSink::new(&source, limits, &mut consumer);
+        sink.begin(SegmentKind::JsonString, 0)?;
+        for (index, capacity) in [1, 2, 4, 4, 5].into_iter().enumerate() {
+            sink.decoded('\n', index * 2..index * 2 + 2)?;
+            assert_eq!(sink.segment.checkpoints.capacity(), capacity);
+        }
+        assert_eq!(
+            sink.decoded('\n', 10..12),
+            Err(ParseError::Limit(LimitKind::MetadataBytes))
+        );
         Ok(())
     }
 
