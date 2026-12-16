@@ -166,3 +166,22 @@ The three independent roles reviewed clean `e28884d`. DeepSeek V4.1 Flash low re
 The bilingual README patch `92d1f5c` was integrated as `dc46ce0`. The author verified the relative links and ran 18 synthetic CLI checks. Coordinator commit `d2556b8` also updated both CLI help screens and made two runtime corrections. An ordinary space can separate a grouped NUSS from an adjacent multi-digit number or complete grouped NUSS, retaining the protection against single-digit extensions. Dotenv accepts LF and CRLF, and a lone CR produces a syntax error. Its already validated fields remain in the summary and its provisional field is discarded.
 
 On `d2556b8`, formatting, locked Clippy, build, and 344 unfiltered tests passed. A binary probe observed two adjacent grouped NUSS findings with exit 0. A separate dotenv probe retained one earlier finding, gave a structured syntax warning, and exited 3. Permanent detection-corpus and structured span tests plus count assertions are assigned and still pending independent recheck.
+
+## Final review round two
+
+The permanent test patch `7645064` was integrated as `3d56c7c`. Commit `224af45` shares a single reference sink across the parser tests. The frozen corpus, labels, and adapter source are unchanged. Standard workspace tests now check all 39 tax identifier fixtures and 71 expected findings, the public scanning and source mapping pipeline on 13 structured fixtures, per-detector CLI counts, and all four parser comparison cases.
+
+DeepSeek V4.1 Flash low independently verified formatting, locked Clippy, locked build, 350 tests with no failures or skips, README links and CLI help on `224af45`. DeepSeek V4.1 Flash max rechecked the four findings, independently exercised the grouped NUSS and lone-CR dotenv corrections in the CLI, and found no regressions. The separate DeepSeek V4.1 Flash high black-box recheck failed twice at provider startup with account authentication unavailable. Neither run produced a review or requested approval. The previous black-box review passed all criteria on `e28884d`; the changed NUSS and dotenv behavior still awaits the required recheck in that separate role.
+
+| Criterion | Evidence on reviewed snapshots | Status |
+| --- | --- | --- |
+| T08.1 | Documented variant mapping, Unicode boundaries, and overlap. Independent original black-box review and permanent exact-span DNI/NIE/CIF/K/L/M corpus checks pass. | PASS |
+| T08.2 | All three CIF control classes and K/L/M coverage and severity pass independent original black-box review and final corpus and attribution rechecks. | PASS |
+| T08.3 | Original boundary, mutation, and code coverage passed. Corrected grouped adjacency passes workspace tests and privacy review probes. Dedicated black-box recheck is blocked by provider authentication. | BLOCKED |
+| T08.4 | Headings, paragraphs, fenced text, direct/nested paths, and privacy pass the original black-box review and current workspace suite. | PASS |
+| T08.5 | Quoted delimiters, multiline fields, and malformed partial handling pass independent binary and current parser checks. | PASS |
+| T08.6 | Nested values, original escape ranges, malformed tails, and depth boundaries pass independent binary, pipeline, and parser checks. | PASS |
+| T08.7 | Naming, quotes, and comments passed the original black-box review. Corrected lone carriage returns pass workspace tests and privacy review probes. Dedicated black-box recheck is blocked by provider authentication. | BLOCKED |
+| T08.8 | Independent original-byte and isolation probes passed. Permanent public structured pipeline and parser comparisons enforce those results on the current reviewed code. | PASS |
+
+The branch remains local and T08 remains open while the final independent gate is blocked. The repository's assignment rules specify no provider substitution for DeepSeek authentication failures without an explicit user override.
