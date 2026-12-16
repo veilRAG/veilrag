@@ -34,6 +34,32 @@ For OpenCode Go, use low effort for mechanical verification and medium for routi
 
 Use provider defaults where effort is unspecified. On missing access or rate limits, report the affected role, use only a listed fallback or explicit user override, and leave unsupported steps open. Never silently substitute models or treat self-review as independent validation.
 
+## Agent counts and reasoning effort
+
+Count delegated assignments across the whole requested scope, excluding the existing coordinator thread. The following counts describe the first pass with compatible work grouped by model. They are neither simultaneous agent counts nor a separate team for every subtask. Corrections normally reuse the implementer. Fresh reviews, context handoffs, necessary splits and exceptional escalations add assignments and must be recorded.
+
+| Role | Assignments per scope | Reasoning effort |
+|---|---|---|
+| Coordinator and reconciliation | 0 new agents | Preserve active thread settings |
+| Astra planner | 1 | Medium |
+| Architecture, security and specification refinement | 1 | DeepSeek medium for low/medium risk, Neon medium for high/critical risk |
+| Implementers, including tests and fixtures | 1-3 grouped by model | DeepSeek medium for routine work, maximum for complex or competing implementations |
+| Independent candidate judge | 0 with one candidate, otherwise 1 across compatible comparisons | DeepSeek medium, maximum for high/critical risk analysis |
+| Independent mechanical verifier | 1 | DeepSeek low |
+| Independent black-box validator | 1 | DeepSeek medium for low risk, Neon medium otherwise |
+| Independent improvement, privacy and regression reviewer | 1 | DeepSeek medium, maximum for high/critical risk analysis |
+
+Risk changes the provider allocation, independently of the number of implementation candidates.
+
+| Scope risk | Astra assignments | Neon assignments | OpenCode assignments with one implementer | Total delegated assignments |
+|---|---|---|---|---|
+| Low | 1 | 0 | 5 | 6 |
+| Medium | 1 | 1 | 4 | 6 |
+| High | 1 | 2 | 3 | 6 |
+| Critical | 1 | 2 | 3 | 6 |
+
+For two implementation candidates, add one Hy4 implementer and one DeepSeek judge to the relevant row. For three, also add one Kimi implementer. The reserved exceptional Neon assignment adds one only when justified. The maximum OpenCode effort rule above also applies to complex design or high/critical analysis within an architecture assignment.
+
 ## Number of implementation candidates
 
 Count independent solutions to the same subtask. Exclude planners, reviewers and verifiers. For a parent task, classify each component separately. Keep one integration owner per component. Direct requests above never enter this selection process.
@@ -44,20 +70,28 @@ Count independent solutions to the same subtask. Exclude planners, reviewers and
 | 2 | Two plausible designs with measurable trade-offs in correctness, parsing, resource use or maintainability | DeepSeek V4.1 Flash 1214 + Hy4 |
 | 3 | Distinct designs for a critical boundary where failure could expose sensitive data, escape the input root, bypass resource limits or silently misreport coverage | DeepSeek V4.1 Flash 1214 + Hy4 + Kimi K3.1 Pro |
 
+| Candidate count | Implementer assignments | Judge assignments | Other delegated roles | Total delegated assignments | Including existing coordinator |
+|---|---|---|---|---|---|
+| 1 | 1 | 0 | 5 | 6 | 7 |
+| 2 | 2 | 1 | 5 | 8 | 9 |
+| 3 | 3 | 1 | 5 | 9 | 10 |
+
 Use these v0.1.0 defaults for requested checklist work. Each number is a subtask suffix, so 2 in row T04 means T04.2. Ranges are inclusive. T00 is the shared testing strategy. Do not reopen completed work.
 
-| Task | One | Two | Three |
-|---|---|---|---|
-| T01 | 1-7 | — | — |
-| T02 | 1-4 | 5 | — |
-| T03 | 1-2, 4-6 | 3 | — |
-| T04 | 1, 3, 5 | 2, 4 | — |
-| T05 | 1, 4, 5, 8 | 2, 7 | 3, 6 |
-| T06 | 1, 2, 4, 5 | 3 | — |
-| T07 | 1-6 | — | — |
-| T08 | 1, 3, 4, 7 | 2, 5, 6 | 8 |
-| T09 | 1-4 | — | — |
-| T10 | 1-8 | — | — |
+| Task | One candidate | Two candidates | Three candidates | Grouped implementers | Delegated assignments |
+|---|---|---|---|---|---|
+| T01 | 1-7 | — | — | 1 | 6 |
+| T02 | 1-4 | 5 | — | 2 | 8 |
+| T03 | 1-2, 4-6 | 3 | — | 2 | 8 |
+| T04 | 1, 3, 5 | 2, 4 | — | 2 | 8 |
+| T05 | 1, 4, 5, 8 | 2, 7 | 3, 6 | 3 | 9 |
+| T06 | 1, 2, 4, 5 | 3 | — | 2 | 8 |
+| T07 | 1-6 | — | — | 1 | 6 |
+| T08 | 1, 3, 4, 7 | 2, 5, 6 | 8 | 3 | 9 |
+| T09 | 1-4 | — | — | 1 | 6 |
+| T10 | 1-8 | — | — | 1 | 6 |
+
+The final two columns assume all listed components are requested together and retain their candidate ceilings, with compatible work grouped into one implementer per model and one judge where needed. Recalculate for the actual pending scope. These are first-pass planning estimates. A single subtask with one candidate needs six delegated assignments regardless of competing work elsewhere in its parent task.
 
 For example, T04.2 compares two ways to normalize IBANs while preserving source spans. T04.3 uses one implementation of the specified mod-97 algorithm. T05.6 compares three approaches to symlink containment.
 
