@@ -1,0 +1,1516 @@
+use core::fmt;
+use std::collections::BTreeSet;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+use crate::fs::{
+    DirectoryListing, EntryKind, FileSystem, StdFileSystem, extract_regular_file, has_txt_extension,
+};
+use crate::read::{ExtractionConfig, ExtractionOutcome, UnreadableReason};
+
+/// Budgets that bound directory traversal work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraversalBudget {
+    max_files: usize,
+    max_depth: usize,
+    max_directory_entries: usize,
+}
+
+impl TraversalBudget {
+    /// Default maximum number of regular candidate files recorded.
+    pub const DEFAULT_MAX_FILES: usize = 10_000;
+    /// Default maximum directory depth (root/direct child files have depth 0).
+    pub const DEFAULT_MAX_DEPTH: usize = 32;
+    /// Default maximum total directory entries retained from listings across the
+    /// entire traversal (including entries later discarded because a listing
+    /// overflowed or failed). This is a global bound, not a per-directory or
+    /// per-depth allowance; at most one additional non-retained lookahead entry
+    /// per traversal may probe for overflow.
+    pub const DEFAULT_MAX_DIRECTORY_ENTRIES: usize = 50_000;
+
+    /// Constructs traversal budgets with explicit limits.
+    pub const fn new(max_files: usize, max_depth: usize, max_directory_entries: usize) -> Self {
+        Self {
+            max_files,
+            max_depth,
+            max_directory_entries,
+        }
+    }
+
+    /// Returns a copy of these budgets with a new candidate-file limit.
+    pub const fn with_max_files(mut self, max_files: usize) -> Self {
+        self.max_files = max_files;
+        self
+    }
+
+    /// Returns a copy of these budgets with a new depth limit.
+    pub const fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// Returns a copy of these budgets with a new global loaded directory-entry
+    /// limit.
+    pub const fn with_max_directory_entries(mut self, max_directory_entries: usize) -> Self {
+        self.max_directory_entries = max_directory_entries;
+        self
+    }
+
+    /// Returns the maximum number of regular candidate files recorded.
+    pub const fn max_files(self) -> usize {
+        self.max_files
+    }
+
+    /// Returns the maximum directory depth traversed.
+    pub const fn max_depth(self) -> usize {
+        self.max_depth
+    }
+
+    /// Returns the maximum total number of directory entries loaded across the
+    /// traversal.
+    pub const fn max_directory_entries(self) -> usize {
+        self.max_directory_entries
+    }
+}
+
+impl Default for TraversalBudget {
+    fn default() -> Self {
+        Self::new(
+            Self::DEFAULT_MAX_FILES,
+            Self::DEFAULT_MAX_DEPTH,
+            Self::DEFAULT_MAX_DIRECTORY_ENTRIES,
+        )
+    }
+}
+
+/// Error establishing the root input, reported separately from per-file outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootError {
+    /// Root metadata, canonicalization or root directory listing failed.
+    Io(ErrorKind),
+    /// The root itself is a symbolic link, junction or other reparse point.
+    RejectedLink,
+    /// The root is neither a regular file nor a directory.
+    NonRegular,
+}
+
+impl fmt::Display for RootError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(kind) => write!(formatter, "root input could not be read ({kind:?})"),
+            Self::RejectedLink => {
+                formatter.write_str("root input is a symbolic link or reparse point")
+            }
+            Self::NonRegular => {
+                formatter.write_str("root input is not a regular file or directory")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RootError {}
+
+/// Explicit reasons a traversal cannot claim complete coverage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IncompletenessSignals {
+    /// At least one regular candidate file exceeded the read limit.
+    pub truncated_file: bool,
+    /// At least one regular candidate file was unreadable.
+    pub unreadable_file: bool,
+    /// At least one regular candidate file used an unsupported format.
+    pub unsupported_file: bool,
+    /// At least one symbolic link, junction or reparse point was rejected.
+    pub rejected_link: bool,
+    /// At least one non-regular special entry was skipped before open.
+    pub skipped_non_regular: bool,
+    /// At least one directory read, canonicalization or entry check failed.
+    /// Entries read from a partially failing listing are charged and the
+    /// incomplete listing is discarded without processing.
+    pub directory_read_failure: bool,
+    /// A directory canonical path escaped the canonical root.
+    pub containment_violation: bool,
+    /// A directory was skipped because its canonical path was already visited.
+    pub directory_cycle: bool,
+    /// Traversal stopped because another regular candidate file exceeded the file budget.
+    pub max_files_exceeded: bool,
+    /// At least one subdirectory exceeded the depth budget and was not descended.
+    pub max_depth_exceeded: bool,
+    /// Directory listing exceeded the global entry budget available across the
+    /// traversal (including entries still buffered in parent listings); its
+    /// retained entries were charged and the incomplete listing was discarded.
+    pub max_directory_entries_exceeded: bool,
+}
+
+impl IncompletenessSignals {
+    /// Returns `true` when any incompleteness signal is set.
+    pub const fn is_incomplete(&self) -> bool {
+        self.truncated_file
+            || self.unreadable_file
+            || self.unsupported_file
+            || self.rejected_link
+            || self.skipped_non_regular
+            || self.directory_read_failure
+            || self.containment_violation
+            || self.directory_cycle
+            || self.max_files_exceeded
+            || self.max_depth_exceeded
+            || self.max_directory_entries_exceeded
+    }
+
+    /// Returns `true` when no incompleteness signal is set.
+    pub const fn is_complete(&self) -> bool {
+        !self.is_incomplete()
+    }
+}
+
+/// Reconciled traversal totals and activity counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TraversalCounters {
+    files_discovered: usize,
+    files_extracted: usize,
+    files_empty: usize,
+    files_truncated: usize,
+    files_unreadable: usize,
+    files_unsupported: usize,
+    files_analyzed: usize,
+    directories_visited: usize,
+    directory_entries: usize,
+    skipped_symlinks: usize,
+    skipped_non_regular: usize,
+    failed_directories: usize,
+    rejected_directories: usize,
+    failed_entries: usize,
+    skipped_over_depth: usize,
+    skipped_over_file_limit: usize,
+}
+
+impl TraversalCounters {
+    /// Regular candidate files recorded as outcomes (includes unsupported files).
+    pub const fn files_discovered(&self) -> usize {
+        self.files_discovered
+    }
+
+    /// Regular candidate files with extracted text.
+    pub const fn files_extracted(&self) -> usize {
+        self.files_extracted
+    }
+
+    /// Complete empty regular candidate files.
+    pub const fn files_empty(&self) -> usize {
+        self.files_empty
+    }
+
+    /// Regular candidate files that exceeded the byte limit.
+    pub const fn files_truncated(&self) -> usize {
+        self.files_truncated
+    }
+
+    /// Regular candidate files that were unreadable or rejected.
+    pub const fn files_unreadable(&self) -> usize {
+        self.files_unreadable
+    }
+
+    /// Regular candidate files with unsupported formats.
+    pub const fn files_unsupported(&self) -> usize {
+        self.files_unsupported
+    }
+
+    /// Regular candidate files with complete content (`extracted + empty`).
+    pub const fn files_analyzed(&self) -> usize {
+        self.files_analyzed
+    }
+
+    /// Directories entered, including the root directory when it is a directory.
+    pub const fn directories_visited(&self) -> usize {
+        self.directories_visited
+    }
+
+    /// Directory entries retained from listings and charged against the global
+    /// entry budget. Includes entries still buffered, processed, or later
+    /// discarded because a listing overflowed or hit a terminal read error,
+    /// but not the single optional non-retained lookahead probe. It never
+    /// exceeds the configured budget.
+    pub const fn directory_entries(&self) -> usize {
+        self.directory_entries
+    }
+
+    /// Symbolic link, junction or reparse point entries rejected before open.
+    pub const fn skipped_symlinks(&self) -> usize {
+        self.skipped_symlinks
+    }
+
+    /// Special non-regular entries skipped before open.
+    pub const fn skipped_non_regular(&self) -> usize {
+        self.skipped_non_regular
+    }
+
+    /// Child directories whose canonicalization or listing failed.
+    pub const fn failed_directories(&self) -> usize {
+        self.failed_directories
+    }
+
+    /// Child directories rejected for containment or cycle reasons.
+    pub const fn rejected_directories(&self) -> usize {
+        self.rejected_directories
+    }
+
+    /// Directory entries whose metadata could not be read.
+    pub const fn failed_entries(&self) -> usize {
+        self.failed_entries
+    }
+
+    /// Subdirectories skipped because they exceeded the depth budget.
+    pub const fn skipped_over_depth(&self) -> usize {
+        self.skipped_over_depth
+    }
+
+    /// Regular files skipped because the file budget was exhausted.
+    pub const fn skipped_over_file_limit(&self) -> usize {
+        self.skipped_over_file_limit
+    }
+}
+
+/// Deterministic result of traversing a root file or directory.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TraversalReport {
+    outcomes: Vec<ExtractionOutcome>,
+    counters: TraversalCounters,
+    signals: IncompletenessSignals,
+}
+
+impl TraversalReport {
+    /// Outcomes in stable sorted depth-first order.
+    pub fn outcomes(&self) -> &[ExtractionOutcome] {
+        &self.outcomes
+    }
+
+    /// Reconciled traversal totals.
+    pub const fn counters(&self) -> TraversalCounters {
+        self.counters
+    }
+
+    /// Incompleteness signals.
+    pub const fn signals(&self) -> IncompletenessSignals {
+        self.signals
+    }
+
+    /// Returns `true` when traversal completed with no incompleteness signal.
+    pub const fn is_complete(&self) -> bool {
+        self.signals.is_complete()
+    }
+
+    /// Returns `true` when any incompleteness signal is set.
+    pub const fn is_incomplete(&self) -> bool {
+        self.signals.is_incomplete()
+    }
+}
+
+/// Traverses a root regular file or directory in stable sorted depth-first order.
+///
+/// Root discovery errors are returned as [`RootError`] without storing paths or
+/// OS error strings. Symbolic links, Windows junctions/reparse points and
+/// non-regular entries are rejected before open. See the crate report for the
+/// documented concurrent path-replacement TOCTOU residual risk.
+///
+/// `budget.max_directory_entries()` is one global cap on directory entries
+/// retained from listings across the entire recursive traversal. Each listing
+/// receives only the unspent remainder before it is read, and every returned
+/// entry is charged before it is stored or processed, including partial entries
+/// returned with a terminal directory read error. Buffered parent listings,
+/// partially failing directories and nested lookups therefore cannot multiply
+/// the cap with depth or retry the same remainder. A listing that overflows the
+/// remaining allowance or ends with a terminal read error after returning
+/// entries is marked incomplete and its retained entries are discarded without
+/// processing, opening or descending, so observable results do not depend on OS
+/// enumeration order. A root directory listing error (including a terminal
+/// error after partial entries) is returned as [`RootError::Io`]. To detect
+/// overflow, the filesystem adapter may inspect at most one additional
+/// non-retained lookahead entry per traversal; once overflow is detected,
+/// remaining subdirectories are not probed or descended.
+pub fn traverse_root(
+    root: &Path,
+    extraction: ExtractionConfig,
+    budget: TraversalBudget,
+) -> Result<TraversalReport, RootError> {
+    traverse_root_with_fs(&StdFileSystem, root, extraction, budget)
+}
+
+fn traverse_root_with_fs<F: FileSystem>(
+    fs: &F,
+    root: &Path,
+    extraction: ExtractionConfig,
+    budget: TraversalBudget,
+) -> Result<TraversalReport, RootError> {
+    let metadata = fs
+        .symlink_metadata(root)
+        .map_err(|error| RootError::Io(error.kind()))?;
+
+    match metadata.kind {
+        EntryKind::LinkOrReparse => Err(RootError::RejectedLink),
+        EntryKind::Special => Err(RootError::NonRegular),
+        EntryKind::File => {
+            let mut state = TraversalState::new(fs, extraction, budget, PathBuf::new());
+            if budget.max_files == 0 {
+                state.signals.max_files_exceeded = true;
+                state.counters.skipped_over_file_limit = 1;
+            } else {
+                let outcome = if has_txt_extension(root) {
+                    extract_regular_file(fs, root, extraction)
+                } else {
+                    ExtractionOutcome::Unsupported
+                };
+                state.record_outcome(outcome);
+            }
+            Ok(state.into_report())
+        }
+        EntryKind::Directory => {
+            let canonical_root = fs
+                .canonicalize(root)
+                .map_err(|error| RootError::Io(error.kind()))?;
+            let mut state = TraversalState::new(fs, extraction, budget, canonical_root.clone());
+            state.visited.insert(canonical_root);
+            let listing = state
+                .read_listing(root)
+                .map_err(|error| RootError::Io(error.kind()))?;
+            if let Some(kind) = listing.terminal_error {
+                return Err(RootError::Io(kind));
+            }
+            state.counters.directories_visited += 1;
+            state.process_listing(0, listing);
+            Ok(state.into_report())
+        }
+    }
+}
+
+struct TraversalState<'a, F: FileSystem> {
+    fs: &'a F,
+    extraction: ExtractionConfig,
+    budget: TraversalBudget,
+    canonical_root: PathBuf,
+    visited: BTreeSet<PathBuf>,
+    outcomes: Vec<ExtractionOutcome>,
+    counters: TraversalCounters,
+    signals: IncompletenessSignals,
+    stop: bool,
+}
+
+impl<'a, F: FileSystem> TraversalState<'a, F> {
+    fn new(
+        fs: &'a F,
+        extraction: ExtractionConfig,
+        budget: TraversalBudget,
+        canonical_root: PathBuf,
+    ) -> Self {
+        Self {
+            fs,
+            extraction,
+            budget,
+            canonical_root,
+            visited: BTreeSet::new(),
+            outcomes: Vec::new(),
+            counters: TraversalCounters::default(),
+            signals: IncompletenessSignals::default(),
+            stop: false,
+        }
+    }
+
+    fn into_report(self) -> TraversalReport {
+        TraversalReport {
+            outcomes: self.outcomes,
+            counters: self.counters,
+            signals: self.signals,
+        }
+    }
+
+    fn record_outcome(&mut self, outcome: ExtractionOutcome) {
+        self.counters.files_discovered += 1;
+        match &outcome {
+            ExtractionOutcome::Extracted(_) => {
+                self.counters.files_extracted += 1;
+                self.counters.files_analyzed += 1;
+            }
+            ExtractionOutcome::Empty => {
+                self.counters.files_empty += 1;
+                self.counters.files_analyzed += 1;
+            }
+            ExtractionOutcome::Truncated { .. } => {
+                self.counters.files_truncated += 1;
+                self.signals.truncated_file = true;
+            }
+            ExtractionOutcome::Unsupported => {
+                self.counters.files_unsupported += 1;
+                self.signals.unsupported_file = true;
+            }
+            ExtractionOutcome::Unreadable(reason) => {
+                self.counters.files_unreadable += 1;
+                self.signals.unreadable_file = true;
+                if matches!(reason, UnreadableReason::RejectedLink) {
+                    self.signals.rejected_link = true;
+                }
+            }
+        }
+        self.outcomes.push(outcome);
+    }
+
+    /// Reads one directory with only the unspent portion of the global entry
+    /// budget, sorts complete listings deterministically, defensively enforces
+    /// the allowance, and charges every returned entry before returning the
+    /// listing. Retained entries from an overflowing or terminally failing
+    /// listing are charged and then discarded so callers cannot process an
+    /// OS-order-dependent incomplete listing.
+    fn read_listing(&mut self, path: &Path) -> io::Result<DirectoryListing> {
+        let remaining = self
+            .budget
+            .max_directory_entries
+            .saturating_sub(self.counters.directory_entries);
+        let mut listing = self.fs.read_directory(path, remaining)?;
+        if listing.entries.len() > remaining {
+            listing.entries.truncate(remaining);
+            listing.over_limit = true;
+        }
+        let incomplete = listing.over_limit || listing.terminal_error.is_some();
+        if !incomplete {
+            listing
+                .entries
+                .sort_by(|left, right| left.name.cmp(&right.name));
+        }
+        self.counters.directory_entries += listing.entries.len();
+        if listing.over_limit {
+            self.signals.max_directory_entries_exceeded = true;
+        }
+        if incomplete {
+            listing.entries = Vec::new();
+        }
+        Ok(listing)
+    }
+
+    fn process_listing(&mut self, depth: usize, listing: DirectoryListing) {
+        // Entries were sorted and charged by `read_listing` before this
+        // listing was stored on the traversal stack.
+        for entry in listing.entries {
+            if self.stop {
+                return;
+            }
+
+            let metadata = match self.fs.symlink_metadata(&entry.path) {
+                Ok(metadata) => metadata,
+                Err(_) => {
+                    self.counters.failed_entries += 1;
+                    self.signals.directory_read_failure = true;
+                    continue;
+                }
+            };
+
+            match metadata.kind {
+                EntryKind::LinkOrReparse => {
+                    self.counters.skipped_symlinks += 1;
+                    self.signals.rejected_link = true;
+                }
+                EntryKind::Special => {
+                    self.counters.skipped_non_regular += 1;
+                    self.signals.skipped_non_regular = true;
+                }
+                EntryKind::File => {
+                    if self.counters.files_discovered >= self.budget.max_files {
+                        self.signals.max_files_exceeded = true;
+                        self.counters.skipped_over_file_limit += 1;
+                        self.stop = true;
+                        return;
+                    }
+                    let outcome = if has_txt_extension(&entry.path) {
+                        extract_regular_file(self.fs, &entry.path, self.extraction)
+                    } else {
+                        ExtractionOutcome::Unsupported
+                    };
+                    self.record_outcome(outcome);
+                }
+                EntryKind::Directory => {
+                    if self.signals.max_directory_entries_exceeded {
+                        // The global budget is already exhausted or overflowed;
+                        // do not probe or descend into further subdirectories.
+                        continue;
+                    }
+                    let child_depth = match depth.checked_add(1) {
+                        Some(child_depth) => child_depth,
+                        None => {
+                            self.signals.max_depth_exceeded = true;
+                            self.counters.skipped_over_depth += 1;
+                            continue;
+                        }
+                    };
+                    if child_depth > self.budget.max_depth {
+                        self.signals.max_depth_exceeded = true;
+                        self.counters.skipped_over_depth += 1;
+                        continue;
+                    }
+
+                    let canonical = match self.fs.canonicalize(&entry.path) {
+                        Ok(canonical) => canonical,
+                        Err(_) => {
+                            self.counters.failed_directories += 1;
+                            self.signals.directory_read_failure = true;
+                            continue;
+                        }
+                    };
+                    if !canonical.starts_with(&self.canonical_root) {
+                        self.signals.containment_violation = true;
+                        self.counters.rejected_directories += 1;
+                        continue;
+                    }
+                    if !self.visited.insert(canonical) {
+                        self.signals.directory_cycle = true;
+                        self.counters.rejected_directories += 1;
+                        continue;
+                    }
+
+                    match self.read_listing(&entry.path) {
+                        Err(_) => {
+                            self.counters.failed_directories += 1;
+                            self.signals.directory_read_failure = true;
+                            continue;
+                        }
+                        Ok(child_listing) => {
+                            if child_listing.terminal_error.is_some() {
+                                self.counters.failed_directories += 1;
+                                self.signals.directory_read_failure = true;
+                                continue;
+                            }
+                            self.counters.directories_visited += 1;
+                            self.process_listing(child_depth, child_listing);
+                            if self.stop {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::error::Error;
+    use std::ffi::OsString;
+    use std::io::{self, Cursor, ErrorKind, Read};
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        ExtractionConfig, ExtractionOutcome, RootError, TraversalBudget, UnreadableReason,
+        traverse_root_with_fs,
+    };
+    use crate::fs::{DirectoryEntry, DirectoryListing, EntryKind, EntryMetadata, FileSystem};
+
+    enum FakeNode {
+        File {
+            content: Vec<u8>,
+            open_error: Option<ErrorKind>,
+        },
+        Directory {
+            children: Vec<PathBuf>,
+            read_error: Option<ErrorKind>,
+            iteration_error: Option<ErrorKind>,
+        },
+        Link,
+        Special,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        nodes: BTreeMap<PathBuf, FakeNode>,
+        canonical: BTreeMap<PathBuf, PathBuf>,
+        opened: Vec<PathBuf>,
+        read_dirs: Vec<PathBuf>,
+        entries_returned: usize,
+        entries_read: usize,
+        lookahead_probes: usize,
+        canonicalized: Vec<PathBuf>,
+    }
+
+    struct FakeFs {
+        state: RefCell<FakeState>,
+    }
+
+    impl FakeFs {
+        fn new() -> Self {
+            Self {
+                state: RefCell::new(FakeState::default()),
+            }
+        }
+
+        fn path(value: &str) -> PathBuf {
+            PathBuf::from(value)
+        }
+
+        fn add_file(&mut self, path: &str, content: &[u8], open_error: Option<ErrorKind>) {
+            self.state.get_mut().nodes.insert(
+                Self::path(path),
+                FakeNode::File {
+                    content: content.to_vec(),
+                    open_error,
+                },
+            );
+        }
+
+        fn add_dir(&mut self, path: &str, children: &[&str]) {
+            let children = children.iter().map(|child| Self::path(child)).collect();
+            self.state.get_mut().nodes.insert(
+                Self::path(path),
+                FakeNode::Directory {
+                    children,
+                    read_error: None,
+                    iteration_error: None,
+                },
+            );
+        }
+
+        fn add_dir_with_error(&mut self, path: &str, children: &[&str], kind: ErrorKind) {
+            let children = children.iter().map(|child| Self::path(child)).collect();
+            self.state.get_mut().nodes.insert(
+                Self::path(path),
+                FakeNode::Directory {
+                    children,
+                    read_error: Some(kind),
+                    iteration_error: None,
+                },
+            );
+        }
+
+        fn add_dir_with_iteration_error(&mut self, path: &str, children: &[&str], kind: ErrorKind) {
+            let children = children.iter().map(|child| Self::path(child)).collect();
+            self.state.get_mut().nodes.insert(
+                Self::path(path),
+                FakeNode::Directory {
+                    children,
+                    read_error: None,
+                    iteration_error: Some(kind),
+                },
+            );
+        }
+
+        fn add_link(&mut self, path: &str) {
+            self.state
+                .get_mut()
+                .nodes
+                .insert(Self::path(path), FakeNode::Link);
+        }
+
+        fn add_special(&mut self, path: &str) {
+            self.state
+                .get_mut()
+                .nodes
+                .insert(Self::path(path), FakeNode::Special);
+        }
+
+        fn set_canonical(&mut self, path: &str, canonical: &str) {
+            self.state
+                .get_mut()
+                .canonical
+                .insert(Self::path(path), Self::path(canonical));
+        }
+
+        fn opened(&self) -> Vec<PathBuf> {
+            self.state.borrow().opened.clone()
+        }
+
+        fn read_dirs(&self) -> Vec<PathBuf> {
+            self.state.borrow().read_dirs.clone()
+        }
+
+        fn entries_returned(&self) -> usize {
+            self.state.borrow().entries_returned
+        }
+
+        fn entries_read(&self) -> usize {
+            self.state.borrow().entries_read
+        }
+
+        fn lookahead_probes(&self) -> usize {
+            self.state.borrow().lookahead_probes
+        }
+
+        fn canonicalized(&self) -> Vec<PathBuf> {
+            self.state.borrow().canonicalized.clone()
+        }
+    }
+
+    impl FileSystem for FakeFs {
+        fn symlink_metadata(&self, path: &Path) -> io::Result<EntryMetadata> {
+            let state = self.state.borrow();
+            let Some(node) = state.nodes.get(path) else {
+                return Err(ErrorKind::NotFound.into());
+            };
+            let kind = match node {
+                FakeNode::File { .. } => EntryKind::File,
+                FakeNode::Directory { .. } => EntryKind::Directory,
+                FakeNode::Link => EntryKind::LinkOrReparse,
+                FakeNode::Special => EntryKind::Special,
+            };
+            Ok(EntryMetadata { kind })
+        }
+
+        fn read_directory(&self, path: &Path, max_entries: usize) -> io::Result<DirectoryListing> {
+            let mut state = self.state.borrow_mut();
+            state.read_dirs.push(path.to_path_buf());
+            let mut entries = Vec::new();
+            let mut over_limit = false;
+            let mut terminal_error = None;
+            let mut entries_read = 0usize;
+            let mut probes = 0usize;
+            {
+                let Some(node) = state.nodes.get(path) else {
+                    return Err(ErrorKind::NotFound.into());
+                };
+                let FakeNode::Directory {
+                    children,
+                    read_error,
+                    iteration_error,
+                } = node
+                else {
+                    return Err(ErrorKind::NotADirectory.into());
+                };
+                if let Some(kind) = read_error {
+                    return Err((*kind).into());
+                }
+                for child in children {
+                    entries_read += 1;
+                    if entries.len() < max_entries {
+                        entries.push(DirectoryEntry {
+                            name: child.file_name().map(OsString::from).unwrap_or_default(),
+                            path: child.clone(),
+                        });
+                    } else {
+                        probes += 1;
+                        over_limit = true;
+                        break;
+                    }
+                }
+                if !over_limit {
+                    terminal_error = *iteration_error;
+                }
+            }
+            state.entries_returned += entries.len();
+            state.entries_read += entries_read;
+            state.lookahead_probes += probes;
+            Ok(DirectoryListing {
+                entries,
+                over_limit,
+                terminal_error,
+            })
+        }
+
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            let mut state = self.state.borrow_mut();
+            state.canonicalized.push(path.to_path_buf());
+            if let Some(canonical) = state.canonical.get(path) {
+                return Ok(canonical.clone());
+            }
+            if state.nodes.contains_key(path) {
+                Ok(path.to_path_buf())
+            } else {
+                Err(ErrorKind::NotFound.into())
+            }
+        }
+
+        fn open_reader(&self, path: &Path) -> io::Result<Box<dyn Read>> {
+            let mut state = self.state.borrow_mut();
+            state.opened.push(path.to_path_buf());
+            let Some(node) = state.nodes.get(path) else {
+                return Err(ErrorKind::NotFound.into());
+            };
+            let FakeNode::File {
+                content,
+                open_error,
+            } = node
+            else {
+                return Err(ErrorKind::PermissionDenied.into());
+            };
+            if let Some(kind) = open_error {
+                return Err((*kind).into());
+            }
+            Ok(Box::new(Cursor::new(content.clone())))
+        }
+    }
+
+    fn run(
+        fs: &FakeFs,
+        root: &str,
+        budget: TraversalBudget,
+    ) -> Result<super::TraversalReport, RootError> {
+        traverse_root_with_fs(fs, Path::new(root), ExtractionConfig::default(), budget)
+    }
+
+    #[test]
+    fn t05_1_root_file_outcomes_and_errors_are_separate() -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_file("root.txt", b"ok", None);
+        let report = run(&fs, "root.txt", TraversalBudget::default())?;
+        assert_eq!(report.outcomes().len(), 1);
+        assert_eq!(report.outcomes()[0].text(), Some("ok"));
+        assert!(report.is_complete());
+        assert_eq!(report.counters().files_discovered(), 1);
+        assert_eq!(report.counters().files_analyzed(), 1);
+
+        fs.add_file("unsupported.md", b"marker", None);
+        let report = run(&fs, "unsupported.md", TraversalBudget::default())?;
+        assert_eq!(report.outcomes(), &[ExtractionOutcome::Unsupported]);
+        assert!(report.is_incomplete());
+        assert!(report.signals().unsupported_file);
+        assert_eq!(report.counters().files_unsupported(), 1);
+        assert_eq!(fs.opened(), vec![FakeFs::path("root.txt")]);
+
+        fs.add_link("link-root");
+        assert_eq!(
+            run(&fs, "link-root", TraversalBudget::default()),
+            Err(RootError::RejectedLink)
+        );
+
+        fs.add_special("special-root");
+        assert_eq!(
+            run(&fs, "special-root", TraversalBudget::default()),
+            Err(RootError::NonRegular)
+        );
+
+        assert_eq!(
+            run(&fs, "missing-root", TraversalBudget::default()),
+            Err(RootError::Io(ErrorKind::NotFound))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn t05_5_depth_first_sorted_order_and_unsupported_totals_reconcile()
+    -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_file("root/b.txt", b"b", None);
+        fs.add_dir(
+            "root/sub",
+            &["root/sub/z.txt", "root/sub/a.md", "root/sub/deep"],
+        );
+        fs.add_file("root/a.txt", b"a", None);
+        fs.add_file("root/.hidden.txt", b"h", None);
+        fs.add_file("root/sub/z.txt", b"z", None);
+        fs.add_file("root/sub/a.md", b"md", None);
+        fs.add_dir("root/sub/deep", &["root/sub/deep/m.txt"]);
+        fs.add_file("root/sub/deep/m.txt", b"m", None);
+        fs.add_dir(
+            "root",
+            &["root/sub", "root/b.txt", "root/a.txt", "root/.hidden.txt"],
+        );
+
+        let report = run(&fs, "root", TraversalBudget::default())?;
+        let texts: Vec<Option<&str>> = report.outcomes().iter().map(|o| o.text()).collect();
+        assert_eq!(
+            texts,
+            vec![Some("h"), Some("a"), Some("b"), None, Some("m"), Some("z")]
+        );
+        assert_eq!(report.outcomes()[3], ExtractionOutcome::Unsupported);
+        let counters = report.counters();
+        assert_eq!(counters.files_discovered(), 6);
+        assert_eq!(counters.files_extracted(), 5);
+        assert_eq!(counters.files_empty(), 0);
+        assert_eq!(counters.files_truncated(), 0);
+        assert_eq!(counters.files_unreadable(), 0);
+        assert_eq!(counters.files_unsupported(), 1);
+        assert_eq!(counters.files_analyzed(), 5);
+        assert_eq!(
+            counters.files_discovered(),
+            counters.files_extracted()
+                + counters.files_empty()
+                + counters.files_truncated()
+                + counters.files_unreadable()
+                + counters.files_unsupported()
+        );
+        assert_eq!(
+            counters.files_analyzed(),
+            counters.files_extracted() + counters.files_empty()
+        );
+        assert!(report.is_incomplete());
+        assert!(report.signals().unsupported_file);
+        let opened = fs.opened();
+        assert_eq!(opened.len(), 5);
+        assert!(!opened.contains(&FakeFs::path("root/sub/a.md")));
+        Ok(())
+    }
+
+    #[test]
+    fn t05_6_links_are_rejected_without_open_canonicalize_or_descend() -> Result<(), Box<dyn Error>>
+    {
+        let mut fs = FakeFs::new();
+        fs.add_dir(
+            "root",
+            &["root/outside_link", "root/cycle_link", "root/inside.txt"],
+        );
+        fs.add_link("root/outside_link");
+        fs.add_link("root/cycle_link");
+        fs.add_file("root/inside.txt", b"inside", None);
+
+        let report = run(&fs, "root", TraversalBudget::default())?;
+        assert_eq!(report.outcomes().len(), 1);
+        assert_eq!(report.outcomes()[0].text(), Some("inside"));
+        assert!(report.signals().rejected_link);
+        assert_eq!(report.counters().skipped_symlinks(), 2);
+        assert!(report.is_incomplete());
+        assert_eq!(fs.opened(), vec![FakeFs::path("root/inside.txt")]);
+        assert_eq!(fs.read_dirs(), vec![FakeFs::path("root")]);
+        assert_eq!(fs.canonicalized(), vec![FakeFs::path("root")]);
+        Ok(())
+    }
+
+    #[test]
+    fn t05_6_containment_and_visited_directory_cycle_are_enforced() -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_dir("root", &["root/escape", "root/a", "root/b"]);
+        fs.add_dir("root/escape", &["root/escape/secret.txt"]);
+        fs.add_file("root/escape/secret.txt", b"outside", None);
+        fs.set_canonical("root/escape", "outside/escape");
+
+        fs.add_dir("root/a", &["root/a/one.txt"]);
+        fs.add_file("root/a/one.txt", b"one", None);
+        fs.set_canonical("root/a", "root/a");
+        fs.add_dir("root/b", &["root/b/two.txt"]);
+        fs.add_file("root/b/two.txt", b"two", None);
+        fs.set_canonical("root/b", "root/a");
+
+        let report = run(&fs, "root", TraversalBudget::default())?;
+        assert_eq!(report.outcomes().len(), 1);
+        assert_eq!(report.outcomes()[0].text(), Some("one"));
+        assert!(report.signals().containment_violation);
+        assert!(report.signals().directory_cycle);
+        assert_eq!(report.counters().rejected_directories(), 2);
+        assert!(report.is_incomplete());
+        assert_eq!(fs.opened(), vec![FakeFs::path("root/a/one.txt")]);
+        let read_dirs = fs.read_dirs();
+        assert!(!read_dirs.contains(&FakeFs::path("root/escape")));
+        assert!(!read_dirs.contains(&FakeFs::path("root/b")));
+        Ok(())
+    }
+
+    #[test]
+    fn t05_7_file_count_boundary_and_over_limit_skip_without_open() -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_dir("root", &["root/a.txt", "root/b.txt", "root/c.txt"]);
+        fs.add_file("root/a.txt", b"a", None);
+        fs.add_file("root/b.txt", b"b", None);
+        fs.add_file("root/c.txt", b"c", None);
+
+        let at_limit = run(&fs, "root", TraversalBudget::default().with_max_files(3))?;
+        assert!(at_limit.is_complete());
+        assert_eq!(at_limit.outcomes().len(), 3);
+
+        let mut over_fs = FakeFs::new();
+        over_fs.add_dir("root", &["root/c.txt", "root/a.txt", "root/b.txt"]);
+        over_fs.add_file("root/a.txt", b"a", None);
+        over_fs.add_file("root/b.txt", b"b", None);
+        over_fs.add_file("root/c.txt", b"c", None);
+        let over = run(
+            &over_fs,
+            "root",
+            TraversalBudget::default().with_max_files(2),
+        )?;
+        assert!(over.is_incomplete());
+        assert!(over.signals().max_files_exceeded);
+        assert_eq!(over.outcomes().len(), 2);
+        assert_eq!(over.counters().skipped_over_file_limit(), 1);
+        assert!(!over_fs.opened().contains(&FakeFs::path("root/c.txt")));
+        Ok(())
+    }
+
+    #[test]
+    fn t05_7_depth_boundary_uses_depth_zero_for_direct_children() -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_dir("root", &["root/direct.txt", "root/d1"]);
+        fs.add_file("root/direct.txt", b"d0", None);
+        fs.add_dir("root/d1", &["root/d1/d2", "root/d1/one.txt"]);
+        fs.add_dir("root/d1/d2", &["root/d1/d2/deep.txt"]);
+        fs.add_file("root/d1/one.txt", b"d1", None);
+        fs.add_file("root/d1/d2/deep.txt", b"d2", None);
+
+        let depth_zero = run(&fs, "root", TraversalBudget::default().with_max_depth(0))?;
+        assert_eq!(depth_zero.outcomes().len(), 1);
+        assert_eq!(depth_zero.outcomes()[0].text(), Some("d0"));
+        assert!(depth_zero.signals().max_depth_exceeded);
+        assert_eq!(depth_zero.counters().skipped_over_depth(), 1);
+        assert!(!fs.read_dirs().contains(&FakeFs::path("root/d1")));
+        assert!(!fs.opened().contains(&FakeFs::path("root/d1/one.txt")));
+
+        let mut fs2 = FakeFs::new();
+        fs2.add_dir("root", &["root/d1"]);
+        fs2.add_dir("root/d1", &["root/d1/one.txt", "root/d1/d2"]);
+        fs2.add_dir("root/d1/d2", &["root/d1/d2/deep.txt"]);
+        fs2.add_file("root/d1/one.txt", b"d1", None);
+        fs2.add_file("root/d1/d2/deep.txt", b"d2", None);
+        let depth_one = run(&fs2, "root", TraversalBudget::default().with_max_depth(1))?;
+        assert_eq!(depth_one.outcomes().len(), 1);
+        assert_eq!(depth_one.outcomes()[0].text(), Some("d1"));
+        assert!(depth_one.signals().max_depth_exceeded);
+
+        let mut fs3 = FakeFs::new();
+        fs3.add_dir("root", &["root/d1"]);
+        fs3.add_dir("root/d1", &["root/d1/d2"]);
+        fs3.add_dir("root/d1/d2", &["root/d1/d2/deep.txt"]);
+        fs3.add_file("root/d1/d2/deep.txt", b"d2", None);
+        let depth_two = run(&fs3, "root", TraversalBudget::default().with_max_depth(2))?;
+        assert_eq!(depth_two.outcomes().len(), 1);
+        assert_eq!(depth_two.outcomes()[0].text(), Some("d2"));
+        assert!(depth_two.is_complete());
+        Ok(())
+    }
+
+    #[test]
+    fn t05_7_directory_entry_cap_boundary_and_wide_empty_tree() -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_dir("root", &["root/a.txt", "root/b.txt", "root/c.txt"]);
+        fs.add_file("root/a.txt", b"a", None);
+        fs.add_file("root/b.txt", b"b", None);
+        fs.add_file("root/c.txt", b"c", None);
+
+        let at_limit = run(
+            &fs,
+            "root",
+            TraversalBudget::default().with_max_directory_entries(3),
+        )?;
+        assert!(at_limit.is_complete());
+        assert_eq!(at_limit.outcomes().len(), 3);
+
+        let mut over_fs = FakeFs::new();
+        over_fs.add_dir("root", &["root/a.txt", "root/b.txt", "root/c.txt"]);
+        over_fs.add_file("root/a.txt", b"a", None);
+        over_fs.add_file("root/b.txt", b"b", None);
+        over_fs.add_file("root/c.txt", b"c", None);
+        let over = run(
+            &over_fs,
+            "root",
+            TraversalBudget::default().with_max_directory_entries(2),
+        )?;
+        assert!(over.is_incomplete());
+        assert!(over.signals().max_directory_entries_exceeded);
+        // An overflowing listing is discarded entirely: retained entries are
+        // charged but none is processed or opened, independent of OS order.
+        assert!(over.outcomes().is_empty());
+        assert!(over_fs.opened().is_empty());
+        assert_eq!(over.counters().directory_entries(), 2);
+        assert_eq!(over_fs.entries_returned(), 2);
+        assert_eq!(over_fs.entries_read(), 3);
+        assert_eq!(over_fs.lookahead_probes(), 1);
+        assert!(!over_fs.opened().contains(&FakeFs::path("root/c.txt")));
+
+        let mut wide = FakeFs::new();
+        wide.add_dir("root", &["root/d1", "root/d2", "root/d3", "root/d4"]);
+        wide.add_dir("root/d1", &[]);
+        wide.add_dir("root/d2", &[]);
+        wide.add_dir("root/d3", &[]);
+        wide.add_dir("root/d4", &[]);
+        let fixed = run(
+            &wide,
+            "root",
+            TraversalBudget::default().with_max_directory_entries(3),
+        )?;
+        assert!(fixed.is_incomplete());
+        assert!(fixed.signals().max_directory_entries_exceeded);
+        assert_eq!(fixed.outcomes().len(), 0);
+        assert_eq!(fixed.counters().directory_entries(), 3);
+        assert_eq!(wide.read_dirs(), vec![FakeFs::path("root")]);
+        assert_eq!(wide.entries_returned(), 3);
+        assert_eq!(wide.entries_read(), 4);
+        assert_eq!(wide.lookahead_probes(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn t05_7_nested_directory_entry_budget_is_global_and_does_not_amplify_with_depth()
+    -> Result<(), Box<dyn Error>> {
+        let cap = 10;
+        let mut returned_by_depth = Vec::new();
+        for depth in [2usize, 4, 8] {
+            let mut fs = FakeFs::new();
+            let mut level_paths = vec![String::from("root")];
+            for index in 1..depth {
+                let parent = &level_paths[index - 1];
+                level_paths.push(format!("{parent}/00"));
+            }
+            for (index, path) in level_paths.iter().enumerate() {
+                let mut children = Vec::new();
+                if index + 1 < depth {
+                    children.push(format!("{path}/00"));
+                }
+                for file_index in 1..=3 {
+                    let file_path = format!("{path}/z{file_index}.txt");
+                    fs.add_file(&file_path, b"x", None);
+                    children.push(file_path);
+                }
+                let child_refs: Vec<&str> = children.iter().map(String::as_str).collect();
+                fs.add_dir(path, &child_refs);
+            }
+
+            let report = run(
+                &fs,
+                "root",
+                TraversalBudget::default().with_max_directory_entries(cap),
+            )?;
+            let returned = fs.entries_returned();
+            let read = fs.entries_read();
+            let probes = fs.lookahead_probes();
+            assert!(
+                returned <= cap,
+                "depth {depth} returned {returned} entries for cap {cap}"
+            );
+            assert_eq!(returned, report.counters().directory_entries());
+            assert_eq!(read, returned + probes);
+            assert!(
+                read <= cap + 1,
+                "depth {depth} read {read} entries for cap {cap}"
+            );
+            returned_by_depth.push(returned);
+            if depth == 2 {
+                assert!(report.is_complete());
+                assert_eq!(probes, 0);
+                assert_eq!(read, 7);
+            } else {
+                assert!(report.is_incomplete());
+                assert!(report.signals().max_directory_entries_exceeded);
+                assert_eq!(report.counters().directory_entries(), cap);
+                assert_eq!(probes, 1);
+                assert_eq!(read, cap + 1);
+            }
+        }
+        assert_eq!(returned_by_depth, vec![7, cap, cap]);
+
+        let mut fit_fs = FakeFs::new();
+        fit_fs.add_dir("root", &["root/a", "root/z.txt"]);
+        fit_fs.add_file("root/z.txt", b"z", None);
+        fit_fs.add_dir("root/a", &["root/a/b", "root/a/y.txt"]);
+        fit_fs.add_file("root/a/y.txt", b"y", None);
+        fit_fs.add_dir("root/a/b", &["root/a/b/x.txt"]);
+        fit_fs.add_file("root/a/b/x.txt", b"x", None);
+
+        let fit = run(
+            &fit_fs,
+            "root",
+            TraversalBudget::default().with_max_directory_entries(5),
+        )?;
+        let fit_texts: Vec<Option<&str>> = fit.outcomes().iter().map(|o| o.text()).collect();
+        assert_eq!(fit_texts, vec![Some("x"), Some("y"), Some("z")]);
+        assert!(fit.is_complete());
+        assert_eq!(fit_fs.entries_returned(), 5);
+        assert_eq!(fit_fs.entries_read(), 5);
+        assert_eq!(fit_fs.lookahead_probes(), 0);
+        assert_eq!(fit.counters().directory_entries(), 5);
+
+        let mut short_fs = FakeFs::new();
+        short_fs.add_dir("root", &["root/a", "root/z.txt"]);
+        short_fs.add_file("root/z.txt", b"z", None);
+        short_fs.add_dir("root/a", &["root/a/b", "root/a/y.txt"]);
+        short_fs.add_file("root/a/y.txt", b"y", None);
+        short_fs.add_dir("root/a/b", &["root/a/b/x.txt"]);
+        short_fs.add_file("root/a/b/x.txt", b"x", None);
+
+        let short = run(
+            &short_fs,
+            "root",
+            TraversalBudget::default().with_max_directory_entries(4),
+        )?;
+        let short_texts: Vec<Option<&str>> = short.outcomes().iter().map(|o| o.text()).collect();
+        assert_eq!(short_texts, vec![Some("y"), Some("z")]);
+        assert!(short.is_incomplete());
+        assert!(short.signals().max_directory_entries_exceeded);
+        assert_eq!(short_fs.entries_returned(), 4);
+        assert_eq!(short_fs.entries_read(), 5);
+        assert_eq!(short_fs.lookahead_probes(), 1);
+        assert_eq!(short.counters().directory_entries(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn t05_7_partially_failing_sibling_directories_charge_entries_and_stop_retries()
+    -> Result<(), Box<dyn Error>> {
+        let cap = 8;
+        let mut fs = FakeFs::new();
+        fs.add_dir("root", &["root/d1", "root/d2", "root/d3", "root/d4"]);
+        for dir in ["root/d1", "root/d2", "root/d3", "root/d4"] {
+            let a = format!("{dir}/a.txt");
+            let b = format!("{dir}/b.txt");
+            fs.add_file(&a, b"x", None);
+            fs.add_file(&b, b"x", None);
+            fs.add_dir_with_iteration_error(
+                dir,
+                &[a.as_str(), b.as_str()],
+                ErrorKind::PermissionDenied,
+            );
+        }
+
+        let report = run(
+            &fs,
+            "root",
+            TraversalBudget::default().with_max_directory_entries(cap),
+        )?;
+        assert!(report.is_incomplete());
+        assert!(report.signals().directory_read_failure);
+        assert!(report.signals().max_directory_entries_exceeded);
+        assert!(report.outcomes().is_empty());
+        assert!(fs.opened().is_empty());
+        let counters = report.counters();
+        assert_eq!(counters.directory_entries(), cap);
+        assert_eq!(counters.failed_directories(), 2);
+        assert_eq!(fs.entries_returned(), cap);
+        assert_eq!(fs.entries_read(), cap + 1);
+        assert_eq!(fs.lookahead_probes(), 1);
+        assert_eq!(
+            fs.read_dirs(),
+            vec![
+                FakeFs::path("root"),
+                FakeFs::path("root/d1"),
+                FakeFs::path("root/d2"),
+                FakeFs::path("root/d3"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn t05_7_nested_partially_failing_directories_charge_entries_without_amplification()
+    -> Result<(), Box<dyn Error>> {
+        let cap = 8;
+        let mut fs = FakeFs::new();
+        fs.add_dir("root", &["root/a"]);
+        fs.add_dir("root/a", &["root/a/b1", "root/a/b2", "root/a/b3"]);
+        for dir in ["root/a/b1", "root/a/b2", "root/a/b3"] {
+            let a = format!("{dir}/a.txt");
+            let b = format!("{dir}/b.txt");
+            fs.add_file(&a, b"x", None);
+            fs.add_file(&b, b"x", None);
+            fs.add_dir_with_iteration_error(
+                dir,
+                &[a.as_str(), b.as_str()],
+                ErrorKind::PermissionDenied,
+            );
+        }
+
+        let report = run(
+            &fs,
+            "root",
+            TraversalBudget::default().with_max_directory_entries(cap),
+        )?;
+        assert!(report.is_incomplete());
+        assert!(report.signals().directory_read_failure);
+        assert!(report.signals().max_directory_entries_exceeded);
+        assert!(report.outcomes().is_empty());
+        assert!(fs.opened().is_empty());
+        let counters = report.counters();
+        assert_eq!(counters.directory_entries(), cap);
+        assert_eq!(counters.failed_directories(), 2);
+        assert_eq!(fs.entries_returned(), cap);
+        assert_eq!(fs.entries_read(), cap + 1);
+        assert_eq!(fs.lookahead_probes(), 1);
+        assert_eq!(
+            fs.read_dirs(),
+            vec![
+                FakeFs::path("root"),
+                FakeFs::path("root/a"),
+                FakeFs::path("root/a/b1"),
+                FakeFs::path("root/a/b2"),
+                FakeFs::path("root/a/b3"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn t05_7_unsorted_over_limit_listings_are_discarded_deterministically()
+    -> Result<(), Box<dyn Error>> {
+        let orders: [&[&str]; 3] = [
+            &["root/a.txt", "root/b.txt", "root/c.txt", "root/d.txt"],
+            &["root/d.txt", "root/b.txt", "root/c.txt", "root/a.txt"],
+            &["root/c.txt", "root/a.txt", "root/d.txt", "root/b.txt"],
+        ];
+        let mut root_baseline: Option<super::TraversalReport> = None;
+        let mut nested_baseline: Option<super::TraversalReport> = None;
+        for order in orders {
+            for _ in 0..3 {
+                let mut root_fs = FakeFs::new();
+                root_fs.add_dir("root", order);
+                for child in order {
+                    root_fs.add_file(child, b"x", None);
+                }
+                let root_report = run(
+                    &root_fs,
+                    "root",
+                    TraversalBudget::default().with_max_directory_entries(3),
+                )?;
+                assert!(root_report.is_incomplete());
+                assert!(root_report.signals().max_directory_entries_exceeded);
+                assert!(root_report.outcomes().is_empty());
+                assert_eq!(root_report.counters().directory_entries(), 3);
+                assert_eq!(root_fs.entries_returned(), 3);
+                assert_eq!(root_fs.entries_read(), 4);
+                assert_eq!(root_fs.lookahead_probes(), 1);
+                assert!(root_fs.opened().is_empty());
+                if let Some(expected) = &root_baseline {
+                    assert_eq!(&root_report, expected);
+                } else {
+                    root_baseline = Some(root_report);
+                }
+
+                let mut nested_fs = FakeFs::new();
+                nested_fs.add_dir("root", &["root/sub", "root/z.txt"]);
+                nested_fs.add_dir("root/sub", order);
+                for child in order {
+                    nested_fs.add_file(child.replace("root/", "root/sub/").as_str(), b"x", None);
+                }
+                nested_fs.add_file("root/z.txt", b"z", None);
+                let nested_report = run(
+                    &nested_fs,
+                    "root",
+                    TraversalBudget::default().with_max_directory_entries(5),
+                )?;
+                assert!(nested_report.is_incomplete());
+                assert!(nested_report.signals().max_directory_entries_exceeded);
+                assert_eq!(nested_report.outcomes().len(), 1);
+                assert_eq!(nested_report.outcomes()[0].text(), Some("z"));
+                assert_eq!(nested_report.counters().directory_entries(), 5);
+                assert_eq!(nested_fs.entries_returned(), 5);
+                assert_eq!(nested_fs.entries_read(), 6);
+                assert_eq!(nested_fs.lookahead_probes(), 1);
+                assert_eq!(nested_fs.opened(), vec![FakeFs::path("root/z.txt")]);
+                if let Some(expected) = &nested_baseline {
+                    assert_eq!(&nested_report, expected);
+                } else {
+                    nested_baseline = Some(nested_report);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn t05_8_directory_listing_preserves_partial_entries_and_terminal_error()
+    -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_dir_with_iteration_error(
+            "root",
+            &["root/b.txt", "root/a.txt"],
+            ErrorKind::PermissionDenied,
+        );
+        let listing = FileSystem::read_directory(&fs, Path::new("root"), 4)?;
+        assert_eq!(listing.entries.len(), 2);
+        assert!(!listing.over_limit);
+        assert_eq!(listing.terminal_error, Some(ErrorKind::PermissionDenied));
+        assert_eq!(fs.entries_returned(), 2);
+        assert_eq!(fs.entries_read(), 2);
+        assert_eq!(fs.lookahead_probes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn t05_8_file_open_error_is_isolated_and_readable_siblings_are_scanned()
+    -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_dir("root", &["root/c.txt", "root/a.txt", "root/b.txt"]);
+        fs.add_file("root/a.txt", b"aaa", None);
+        fs.add_file("root/b.txt", b"bbb", Some(ErrorKind::PermissionDenied));
+        fs.add_file("root/c.txt", b"ccc", None);
+
+        let report = run(&fs, "root", TraversalBudget::default())?;
+        assert_eq!(report.outcomes().len(), 3);
+        assert_eq!(report.outcomes()[0].text(), Some("aaa"));
+        assert_eq!(
+            report.outcomes()[1],
+            ExtractionOutcome::Unreadable(UnreadableReason::Io(ErrorKind::PermissionDenied))
+        );
+        assert_eq!(report.outcomes()[2].text(), Some("ccc"));
+        let counters = report.counters();
+        assert_eq!(counters.files_discovered(), 3);
+        assert_eq!(counters.files_extracted(), 2);
+        assert_eq!(counters.files_unreadable(), 1);
+        assert_eq!(counters.files_analyzed(), 2);
+        assert_eq!(
+            counters.files_discovered(),
+            counters.files_extracted()
+                + counters.files_empty()
+                + counters.files_truncated()
+                + counters.files_unreadable()
+                + counters.files_unsupported()
+        );
+        assert!(report.is_incomplete());
+        assert!(report.signals().unreadable_file);
+        assert_eq!(fs.opened().len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn t05_8_directory_error_continues_with_sibling_and_special_entries_are_separate()
+    -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_dir(
+            "root",
+            &[
+                "root/a.txt",
+                "root/broken",
+                "root/special",
+                "root/link",
+                "root/z.txt",
+            ],
+        );
+        fs.add_file("root/a.txt", b"a", None);
+        fs.add_dir_with_error("root/broken", &[], ErrorKind::PermissionDenied);
+        fs.add_special("root/special");
+        fs.add_link("root/link");
+        fs.add_file("root/z.txt", b"z", None);
+
+        let report = run(&fs, "root", TraversalBudget::default())?;
+        assert_eq!(report.outcomes().len(), 2);
+        assert_eq!(report.outcomes()[0].text(), Some("a"));
+        assert_eq!(report.outcomes()[1].text(), Some("z"));
+        let counters = report.counters();
+        assert_eq!(counters.failed_directories(), 1);
+        assert_eq!(counters.skipped_non_regular(), 1);
+        assert_eq!(counters.skipped_symlinks(), 1);
+        assert_eq!(counters.files_discovered(), 2);
+        assert_eq!(counters.files_extracted(), 2);
+        assert!(report.signals().directory_read_failure);
+        assert!(report.signals().skipped_non_regular);
+        assert!(report.signals().rejected_link);
+        assert!(report.is_incomplete());
+        assert!(!fs.opened().contains(&FakeFs::path("root/broken")));
+        assert!(!fs.opened().contains(&FakeFs::path("root/special")));
+        assert!(!fs.opened().contains(&FakeFs::path("root/link")));
+        Ok(())
+    }
+
+    #[test]
+    fn t05_1_root_directory_read_error_is_reported_separately() -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_dir_with_error("SYNTHETIC_ROOT_MARKER", &[], ErrorKind::PermissionDenied);
+        let error = run(&fs, "SYNTHETIC_ROOT_MARKER", TraversalBudget::default());
+        assert_eq!(error, Err(RootError::Io(ErrorKind::PermissionDenied)));
+        if let Err(error) = error {
+            let debug = format!("{error:?}");
+            let display = format!("{error}");
+            assert!(!debug.contains("SYNTHETIC_ROOT_MARKER"));
+            assert!(!display.contains("SYNTHETIC_ROOT_MARKER"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn t05_7_defaults_and_root_file_zero_budget_are_safe() -> Result<(), Box<dyn Error>> {
+        assert_eq!(TraversalBudget::default().max_files(), 10_000);
+        assert_eq!(TraversalBudget::default().max_depth(), 32);
+        assert_eq!(TraversalBudget::default().max_directory_entries(), 50_000);
+
+        let mut fs = FakeFs::new();
+        fs.add_file("root.txt", b"a", None);
+        let report = run(
+            &fs,
+            "root.txt",
+            TraversalBudget::default().with_max_files(0),
+        )?;
+        assert!(report.outcomes().is_empty());
+        assert!(report.signals().max_files_exceeded);
+        assert_eq!(report.counters().skipped_over_file_limit(), 1);
+        assert!(fs.opened().is_empty());
+        Ok(())
+    }
+}
