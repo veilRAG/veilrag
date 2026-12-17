@@ -8,9 +8,17 @@ Start the workflow below only for an explicit implementation, fix or resumption 
 
 ## Coordinator
 
-Prefer GPT-6.2 Sol at medium effort. Preserve the user's active thread and settings. Only the coordinator delegates. It communicates the plan, dispatches agents, integrates changes and checks evidence. **Astra assigns owners and enforces the required competition counts.** If Astra exhausts its planning quota, use a fresh Gemini 4 Neon planner at medium effort. If Neon exhausts its quota on any assigned role, use a fresh GPT-6.3 Astra agent at medium effort. Switch at most once per assignment. The coordinator never decides staffing.
+Prefer GPT-6.2 Sol at low effort for routine coordination. Preserve the user's active thread and settings. Only the coordinator delegates. It communicates the plan, dispatches agents, integrates changes and checks evidence. **GPT-6.3 Astra at medium effort assigns owners and enforces the required competition counts.** If Astra exhausts its planning quota, use a fresh Gemini 4 Neon planner at medium effort. If Neon exhausts its quota on any assigned role, use a fresh GPT-6.3 Astra agent at medium effort. Switch at most once per assignment. The coordinator never decides staffing.
 
 Before dispatch, read the [assignment rules](docs/agent-assignments.md), [workflow](docs/development-workflow.md), [checklist](docs/v0.1.0-checklist.md), [testing strategy](docs/testing-strategy.md) and [task template](docs/task-template.md). Apply the linked model, effort, risk, candidate, reuse and fallback rules to every implementation. Honor explicit user overrides.
+
+## Efficient use of agents and context
+
+- Aim for one consolidated Astra plan. Bundle open product questions and collect the architecture findings before requesting any necessary revision. Use an agreed plan directly. Send only the affected decisions and new constraints back to the planner for binding revisions or technical escalations.
+- Keep DeepSeek as the primary implementer, add Hy4 for high and critical risk, and add Kimi for critical risk. Within the assignment rules, have each owner cover compatible subtasks, tests, fixtures and related fixes in the same session when supported. Preserve isolation, independent reviews and per-component evidence.
+- Use Neon medium for high or critical architecture, one independent comparison across compatible competitions, and medium or higher risk black-box validation. Keep those roles separate. Apply the documented exceptions and fallbacks.
+- Keep the task record as shared context. Brief each agent with the relevant contract, files, acceptance cases and snapshot. Reuse unchanged material within a session and send focused diffs for follow-ups. Include enough surrounding context to assess interactions. Rerun required checks on the actual revision.
+- Track a 25–35% reduction in equivalent cost as an experimental target for comparable workloads. Record available per-task usage, elapsed time, retries and defects found. Mark missing data explicitly. Never infer savings from delegation counts or reduce required checks to meet the target. Solo Astra and Neon trials require a separate user request.
 
 ## Delegated permissions
 
@@ -44,4 +52,4 @@ If you detect context compaction, notify the coordinator at the first opportunit
 
 Read the brief and relevant T00 criteria. Perform only your assigned role. Leave orchestration, delegation, checklist closure and pull request creation to the coordinator. Report results, evidence, uncertainties and suggested improvements. Use English for project files and synthetic data for tests. Keep personal data and secrets out of reports.
 
-Return the task ID, role, snapshot, status, evidence and next action. Use `NEEDS_CLARIFICATION` for specification gaps, `CONFLICT` for technical escalation, `RATE_LIMITED` for quota limits and `READY_FOR_REVIEW` for integrated checks. These handoff states never count as a passing criterion.
+Aim for at most 300 words per handoff. Return the task ID, role, snapshot, status, evidence and next action. Summarize commands, exit codes and test counts. Quote only relevant failure excerpts and link detailed evidence. Expand when needed for reproducibility, safety or a complete plan. Use `NEEDS_CLARIFICATION` for specification gaps, `CONFLICT` for technical escalation, `RATE_LIMITED` for quota limits and `READY_FOR_REVIEW` for integrated checks. These handoff states never count as a passing criterion.
