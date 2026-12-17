@@ -1,0 +1,1 @@
+Email negatives: invalid@localhost x@a.c a..b@example.com .lead@example.com trail.@example.com alice@example user@example.-com alice@-example.com

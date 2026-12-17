@@ -1,0 +1,37 @@
+{
+  "corpus_version": "development-v1",
+  "fixtures": [
+    {
+      "id": "email_negative_cases",
+      "path": "tests/corpus/email/negative_cases.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-development-v1-family=email-invalid-shapes-seed=0xD0E10001",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "iban_negative_cases",
+      "path": "tests/corpus/iban/negative_cases.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-development-v1-family=iban-invalid-checks-lengths-seed=0xD01B0001",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "phone_negative_cases",
+      "path": "tests/corpus/phone/negative_cases.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-development-v1-family=phone-foreign-longer-malformed-seed=0xD09F0001",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "card_negative_cases",
+      "path": "tests/corpus/card/negative_cases.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-development-v1-family=card-luhn-length-separator-garble-seed=0xD0CA0001",
+      "expected_completeness": "complete",
+      "findings": []
+    }
+  ]
+}
