@@ -1,0 +1,266 @@
+{
+  "corpus_version": "0.1.0-dev",
+  "fixtures": [
+    {
+      "id": "markdown_headings_paragraphs_fenced",
+      "path": "tests/corpus/t08-acceptance/markdown/coverage.md",
+      "format": "md",
+      "provenance": "synthetic:t08.4-markdown-headings-paragraphs-fenced",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 20,
+          "end": 29
+        },
+        {
+          "detector": "dni",
+          "start": 51,
+          "end": 60
+        },
+        {
+          "detector": "dni",
+          "start": 120,
+          "end": 129
+        }
+      ]
+    },
+    {
+      "id": "csv_quoted_multiline",
+      "path": "tests/corpus/t08-acceptance/csv/quoted_multiline.csv",
+      "format": "csv",
+      "provenance": "synthetic:t08.5-csv-quoted-delimiter-and-multiline",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 43,
+          "end": 52
+        },
+        {
+          "detector": "dni",
+          "start": 129,
+          "end": 138
+        }
+      ]
+    },
+    {
+      "id": "csv_isolated_fields",
+      "path": "tests/corpus/t08-acceptance/csv/isolated_fields.csv",
+      "format": "csv",
+      "provenance": "synthetic:t08.8-csv-adjacent-field-isolation",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "csv_malformed_partial",
+      "path": "tests/corpus/t08-acceptance/csv/malformed_partial.csv",
+      "format": "csv",
+      "provenance": "synthetic:t08.5-csv-malformed-partial-retains-validated-field",
+      "expected_completeness": "incomplete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 5,
+          "end": 14
+        }
+      ]
+    },
+    {
+      "id": "json_nested_keys_values_numbers",
+      "path": "tests/corpus/t08-acceptance/json/coverage.json",
+      "format": "json",
+      "provenance": "synthetic:t08.6-t08.8-json-nested-escaped-keys-strings-numbers",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 5,
+          "end": 14
+        },
+        {
+          "detector": "dni",
+          "start": 107,
+          "end": 116
+        },
+        {
+          "detector": "dni",
+          "start": 133,
+          "end": 142
+        },
+        {
+          "detector": "dni",
+          "start": 166,
+          "end": 220
+        },
+        {
+          "detector": "es_phone",
+          "start": 235,
+          "end": 244
+        }
+      ]
+    },
+    {
+      "id": "json_isolated_fields",
+      "path": "tests/corpus/t08-acceptance/json/isolated_fields.json",
+      "format": "json",
+      "provenance": "synthetic:t08.8-json-adjacent-field-isolation",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "json_malformed_partial",
+      "path": "tests/corpus/t08-acceptance/json/malformed_partial.json",
+      "format": "json",
+      "provenance": "synthetic:t08.6-json-malformed-partial-retains-validated-scalar",
+      "expected_completeness": "incomplete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 2,
+          "end": 11
+        }
+      ]
+    },
+    {
+      "id": "json_nesting_limit",
+      "path": "tests/corpus/t08-acceptance/json/nesting_limit.json",
+      "format": "json",
+      "provenance": "synthetic:t08.6-json-default-depth-limit-retains-prior-scalar",
+      "expected_completeness": "incomplete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 2,
+          "end": 11
+        }
+      ]
+    },
+    {
+      "id": "dotenv_literal_quoted_comments",
+      "path": "tests/corpus/t08-acceptance/dotenv/literal/.env",
+      "format": "env",
+      "provenance": "synthetic:t08.7-dotenv-literal-quoted-values-comments-ignored",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 73,
+          "end": 82
+        },
+        {
+          "detector": "dni",
+          "start": 101,
+          "end": 110
+        },
+        {
+          "detector": "dni",
+          "start": 131,
+          "end": 140
+        }
+      ]
+    },
+    {
+      "id": "dotenv_variant_env",
+      "path": "tests/corpus/t08-acceptance/dotenv/variants/.env",
+      "format": "env",
+      "provenance": "synthetic:t08.7-dotenv-literal-filename",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 3,
+          "end": 12
+        }
+      ]
+    },
+    {
+      "id": "dotenv_variant_suffix_env",
+      "path": "tests/corpus/t08-acceptance/dotenv/variants/custom.env",
+      "format": "env",
+      "provenance": "synthetic:t08.7-dotenv-stem-env-filename",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 3,
+          "end": 12
+        }
+      ]
+    },
+    {
+      "id": "dotenv_variant_dotenv_suffix",
+      "path": "tests/corpus/t08-acceptance/dotenv/variants/.env.local",
+      "format": "env",
+      "provenance": "synthetic:t08.7-dotenv-nonempty-dot-suffix-filename",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 3,
+          "end": 12
+        }
+      ]
+    },
+    {
+      "id": "dotenv_variant_priority_json_extension",
+      "path": "tests/corpus/t08-acceptance/dotenv/variants/.env.json",
+      "format": "env",
+      "provenance": "synthetic:t08.7-dotenv-classification-priority-over-json",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 3,
+          "end": 12
+        }
+      ]
+    },
+    {
+      "id": "dotenv_malformed_partial",
+      "path": "tests/corpus/t08-acceptance/dotenv/malformed/.env",
+      "format": "env",
+      "provenance": "synthetic:t08.7-dotenv-malformed-partial-retains-validated-value",
+      "expected_completeness": "incomplete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 5,
+          "end": 14
+        }
+      ]
+    },
+    {
+      "id": "nuss_valid_controls",
+      "path": "tests/corpus/t08-acceptance/nuss/valid_controls.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.3-nuss-leading-zeros-and-controls",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "nuss",
+          "start": 17,
+          "end": 29
+        },
+        {
+          "detector": "nuss",
+          "start": 46,
+          "end": 58
+        },
+        {
+          "detector": "nuss",
+          "start": 68,
+          "end": 80
+        }
+      ]
+    },
+    {
+      "id": "nuss_mutations",
+      "path": "tests/corpus/t08-acceptance/nuss/mutations.txt",
+      "format": "txt",
+      "provenance": "synthetic:t08.3-nuss-single-digit-mutations",
+      "expected_completeness": "complete",
+      "findings": []
+    }
+  ]
+}

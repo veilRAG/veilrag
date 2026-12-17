@@ -4,6 +4,7 @@
 mod common;
 
 use std::error::Error;
+use std::fs;
 use std::io::{self, ErrorKind, Read};
 
 use common::TestDir;
@@ -60,16 +61,16 @@ fn t05_1_file_outcomes_distinguish_empty_extracted_unsupported_truncated_and_unr
     assert!(outcome.extracted_text().is_some());
     assert!(!outcome.is_incomplete());
 
-    let unsupported_path = dir.write("unsupported.md", b"SYNTHETIC_MARKER_CONTENT")?;
+    let unsupported_path = dir.write("unsupported.bin", b"SYNTHETIC_MARKER_CONTENT")?;
     let outcome = extract_file(&unsupported_path, ExtractionConfig::default());
     assert_eq!(outcome, ExtractionOutcome::Unsupported);
     assert!(outcome.is_incomplete());
     let debug = format!("{outcome:?}");
     let display = format!("{outcome}");
     assert!(!debug.contains("SYNTHETIC_MARKER_CONTENT"));
-    assert!(!debug.contains("unsupported.md"));
+    assert!(!debug.contains("unsupported.bin"));
     assert!(!display.contains("SYNTHETIC_MARKER_CONTENT"));
-    assert!(!display.contains("unsupported.md"));
+    assert!(!display.contains("unsupported.bin"));
 
     let over_limit_path = dir.write("over.txt", b"12345")?;
     let outcome = extract_file(&over_limit_path, ExtractionConfig::new(4));
@@ -219,6 +220,77 @@ fn t05_4_txt_extension_utf8_line_endings_bom_and_byte_offsets_are_exact()
     );
     assert!(outcome.is_incomplete());
     assert_eq!(outcome.text(), None);
+
+    Ok(())
+}
+
+#[test]
+fn t08_4_markdown_preserves_headings_paragraphs_fenced_text_crlf_and_unicode_offsets()
+-> Result<(), Box<dyn Error>> {
+    let dir = TestDir::new()?;
+    let markdown = "# Título 12345678Z\r\n\r\nPárrafo con Email: alice@example.com\r\n\r\n```text\r\nID 00123456S\r\n```\r\n";
+    let expected = markdown.as_bytes();
+    let path = dir.write("notes.md", expected)?;
+
+    let outcome = extract_file(&path, ExtractionConfig::default());
+    let text = outcome.text().ok_or("expected extracted Markdown text")?;
+    assert_eq!(text.as_bytes(), expected);
+    assert_eq!(text.len(), 92);
+    assert!(outcome.is_complete());
+    assert_eq!(text.find("# Título"), Some(0));
+    assert_eq!(text.find("12345678Z"), Some(10));
+    assert_eq!(text.find("Párrafo"), Some(23));
+    assert_eq!(text.find("alice@example.com"), Some(43));
+    assert_eq!(text.find("```text"), Some(64));
+    assert_eq!(text.find("00123456S"), Some(76));
+    assert_eq!(text.rfind("```"), Some(87));
+    assert_eq!(fs::read(&path)?, expected);
+
+    for name in ["UPPER.MD", "Mixed.Md", ".hidden.md"] {
+        let variant = dir.write(name, b"# Heading\r\n")?;
+        let outcome = extract_file(&variant, ExtractionConfig::default());
+        assert_eq!(outcome.text(), Some("# Heading\r\n"));
+        assert_eq!(fs::read(&variant)?, b"# Heading\r\n");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn t08_4_markdown_empty_invalid_utf8_and_limits_follow_txt_behavior() -> Result<(), Box<dyn Error>>
+{
+    let dir = TestDir::new()?;
+
+    let empty = dir.write("empty.md", b"")?;
+    let outcome = extract_file(&empty, ExtractionConfig::default());
+    assert_eq!(outcome, ExtractionOutcome::Empty);
+    assert!(outcome.is_complete());
+
+    let invalid = dir.write("invalid.md", b"# Heading \xFF")?;
+    let outcome = extract_file(&invalid, ExtractionConfig::default());
+    assert_eq!(
+        outcome,
+        ExtractionOutcome::Unreadable(UnreadableReason::InvalidUtf8)
+    );
+    assert!(outcome.is_incomplete());
+    assert_eq!(outcome.text(), None);
+
+    let bytes = b"# Limit\r\n";
+    let limited = dir.write("limited.md", bytes)?;
+    let exact = extract_file(&limited, ExtractionConfig::new(bytes.len()));
+    assert_eq!(exact.text(), Some("# Limit\r\n"));
+    assert!(exact.is_complete());
+    let truncated = extract_file(&limited, ExtractionConfig::new(bytes.len() - 1));
+    assert_eq!(
+        truncated,
+        ExtractionOutcome::Truncated {
+            limit: bytes.len() - 1,
+            bytes_read: bytes.len()
+        }
+    );
+    assert!(truncated.is_incomplete());
+    assert_eq!(truncated.text(), None);
+    assert_eq!(fs::read(&limited)?, bytes);
 
     Ok(())
 }

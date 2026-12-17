@@ -4,7 +4,8 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use crate::fs::{
-    DirectoryListing, EntryKind, FileSystem, StdFileSystem, extract_regular_file, has_txt_extension,
+    DirectoryListing, EntryKind, FileSystem, StdFileSystem, extract_regular_file,
+    has_supported_extension,
 };
 use crate::read::{ExtractionConfig, ExtractionOutcome, UnreadableReason};
 
@@ -399,7 +400,7 @@ fn traverse_with_fs<F: FileSystem, V: FnMut(ExtractionOutcome)>(
                 state.signals.max_files_exceeded = true;
                 state.counters.skipped_over_file_limit = 1;
             } else {
-                let outcome = if has_txt_extension(root) {
+                let outcome = if has_supported_extension(root) {
                     extract_regular_file(fs, root, extraction)
                 } else {
                     ExtractionOutcome::Unsupported
@@ -468,9 +469,13 @@ impl<'a, F: FileSystem, V: FnMut(ExtractionOutcome)> TraversalState<'a, F, V> {
     fn record_outcome(&mut self, outcome: ExtractionOutcome) {
         self.counters.files_discovered += 1;
         match &outcome {
-            ExtractionOutcome::Extracted(_) => {
+            ExtractionOutcome::Extracted(_) | ExtractionOutcome::Structured { .. } => {
                 self.counters.files_extracted += 1;
                 self.counters.files_analyzed += 1;
+            }
+            ExtractionOutcome::StructuredPrefix { .. } => {
+                self.counters.files_truncated += 1;
+                self.signals.truncated_file = true;
             }
             ExtractionOutcome::Empty => {
                 self.counters.files_empty += 1;
@@ -560,7 +565,7 @@ impl<'a, F: FileSystem, V: FnMut(ExtractionOutcome)> TraversalState<'a, F, V> {
                         self.stop = true;
                         return;
                     }
-                    let outcome = if has_txt_extension(&entry.path) {
+                    let outcome = if has_supported_extension(&entry.path) {
                         extract_regular_file(self.fs, &entry.path, self.extraction)
                     } else {
                         ExtractionOutcome::Unsupported
@@ -896,8 +901,8 @@ mod tests {
         assert_eq!(report.counters().files_discovered(), 1);
         assert_eq!(report.counters().files_analyzed(), 1);
 
-        fs.add_file("unsupported.md", b"marker", None);
-        let report = run(&fs, "unsupported.md", TraversalBudget::default())?;
+        fs.add_file("unsupported.bin", b"marker", None);
+        let report = run(&fs, "unsupported.bin", TraversalBudget::default())?;
         assert_eq!(report.outcomes(), &[ExtractionOutcome::Unsupported]);
         assert!(report.is_incomplete());
         assert!(report.signals().unsupported_file);
@@ -924,18 +929,51 @@ mod tests {
     }
 
     #[test]
+    fn t08_structured_complete_and_prefix_outcomes_have_distinct_coverage_counts()
+    -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_file("root.json", b"[\"12345678Z\"]", None);
+
+        let complete = run(&fs, "root.json", TraversalBudget::default())?;
+        assert!(matches!(
+            complete.outcomes(),
+            [ExtractionOutcome::Structured { .. }]
+        ));
+        assert_eq!(complete.counters().files_extracted(), 1);
+        assert_eq!(complete.counters().files_analyzed(), 1);
+        assert_eq!(complete.counters().files_truncated(), 0);
+
+        let prefix = traverse_root_with_fs(
+            &fs,
+            Path::new("root.json"),
+            ExtractionConfig::new(6),
+            TraversalBudget::default(),
+        )?;
+        assert!(matches!(
+            prefix.outcomes(),
+            [ExtractionOutcome::StructuredPrefix { .. }]
+        ));
+        assert_eq!(prefix.counters().files_discovered(), 1);
+        assert_eq!(prefix.counters().files_extracted(), 0);
+        assert_eq!(prefix.counters().files_analyzed(), 0);
+        assert_eq!(prefix.counters().files_truncated(), 1);
+        assert!(prefix.signals().truncated_file);
+        Ok(())
+    }
+
+    #[test]
     fn t05_5_depth_first_sorted_order_and_unsupported_totals_reconcile()
     -> Result<(), Box<dyn Error>> {
         let mut fs = FakeFs::new();
         fs.add_file("root/b.txt", b"b", None);
         fs.add_dir(
             "root/sub",
-            &["root/sub/z.txt", "root/sub/a.md", "root/sub/deep"],
+            &["root/sub/z.txt", "root/sub/a.bin", "root/sub/deep"],
         );
         fs.add_file("root/a.txt", b"a", None);
         fs.add_file("root/.hidden.txt", b"h", None);
         fs.add_file("root/sub/z.txt", b"z", None);
-        fs.add_file("root/sub/a.md", b"md", None);
+        fs.add_file("root/sub/a.bin", b"bin", None);
         fs.add_dir("root/sub/deep", &["root/sub/deep/m.txt"]);
         fs.add_file("root/sub/deep/m.txt", b"m", None);
         fs.add_dir(
@@ -974,7 +1012,7 @@ mod tests {
         assert!(report.signals().unsupported_file);
         let opened = fs.opened();
         assert_eq!(opened.len(), 5);
-        assert!(!opened.contains(&FakeFs::path("root/sub/a.md")));
+        assert!(!opened.contains(&FakeFs::path("root/sub/a.bin")));
         Ok(())
     }
 
@@ -1602,7 +1640,7 @@ mod tests {
         let mut fs = FakeFs::new();
         fs.add_file("ok.txt", b"ok", None);
         fs.add_file("empty.txt", b"", None);
-        fs.add_file("unsupported.md", b"unsupported", None);
+        fs.add_file("unsupported.bin", b"unsupported", None);
         fs.add_file("invalid.txt", &[0xFF, 0xFE], None);
         fs.add_file(
             "unreadable.txt",
@@ -1622,7 +1660,7 @@ mod tests {
 
         assert_visit_parity(&fs, "ok.txt", TraversalBudget::default())?;
         assert_visit_parity(&fs, "empty.txt", TraversalBudget::default())?;
-        assert_visit_parity(&fs, "unsupported.md", TraversalBudget::default())?;
+        assert_visit_parity(&fs, "unsupported.bin", TraversalBudget::default())?;
         assert_visit_parity(&fs, "invalid.txt", TraversalBudget::default())?;
         assert_visit_parity(&fs, "unreadable.txt", TraversalBudget::default())?;
         assert_visit_parity_with_config(
@@ -1652,7 +1690,7 @@ mod tests {
             &[
                 "root/z.txt",
                 "root/sub",
-                "root/b.md",
+                "root/b.bin",
                 "root/special",
                 "root/link",
                 "root/broken",
@@ -1662,7 +1700,7 @@ mod tests {
         );
         fs.add_file("root/inside.txt", b"inside", None);
         fs.add_file("root/z.txt", b"z", None);
-        fs.add_file("root/b.md", b"md", None);
+        fs.add_file("root/b.bin", b"bin", None);
         fs.add_file("root/broken.txt", b"x", Some(ErrorKind::PermissionDenied));
         fs.add_link("root/link");
         fs.add_special("root/special");
@@ -1734,10 +1772,10 @@ mod tests {
     #[test]
     fn t06_5_visit_callback_runs_before_subsequent_file_open() -> Result<(), Box<dyn Error>> {
         let mut fs = FakeFs::new();
-        fs.add_dir("root", &["root/z.txt", "root/sub", "root/b.md"]);
+        fs.add_dir("root", &["root/z.txt", "root/sub", "root/b.bin"]);
         fs.add_dir("root/sub", &["root/sub/one.txt"]);
         fs.add_file("root/sub/one.txt", b"one", None);
-        fs.add_file("root/b.md", b"unsupported", None);
+        fs.add_file("root/b.bin", b"unsupported", None);
         fs.add_file("root/z.txt", b"z", None);
 
         let mut visits = Vec::new();

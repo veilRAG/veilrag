@@ -13,7 +13,7 @@ pub use detector::{Detector, IncompleteReason, ScanContext, ScanStop};
 pub(crate) use finding::detector_id;
 pub use finding::{DetectorId, DetectorIdError, Finding, ParseSeverityError, Severity};
 pub use scanner::{
-    DetectorMetadata, RegistrationError, ScanBudget, ScanError, ScanReport, ScanStatus, Scanner,
-    ScannerBuilder,
+    DetectorMetadata, RegistrationError, ScanBudget, ScanError, ScanReport, ScanSession,
+    ScanStatus, Scanner, ScannerBuilder,
 };
 pub use span::{Span, SpanError};

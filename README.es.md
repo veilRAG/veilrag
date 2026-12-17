@@ -6,15 +6,19 @@
 
 Detecta información sensible, sanea documentos, verifica su integridad con manifiestos SHA-256 y traza qué datos llegan a tus sistemas de IA: todo en local, sin APIs externas ni telemetría.
 
-> 🚧 **Pre-`v0.1.0`** — La CLI local `veilrag scan` escanea archivos `.txt` UTF-8 y directorios con las opciones `--fail-on` y `--allow-incomplete`. Los formatos estructurados y el endurecimiento de la versión se incorporarán más adelante.
+> 🚧 **Pre-`v0.1.0`** — La CLI local `veilrag scan` ya es ejecutable para archivos y directorios UTF-8 de texto/Markdown (`.txt`, `.md`), CSV, JSON y dotenv, incluido el contrato de salida `--fail-on` y `--allow-incomplete`; la revisión independiente, el endurecimiento de la versión y el resto de la lista de verificación siguen en curso.
 
 ---
 
 ## Inicio rápido
 
 ```bash
-# v0.1.0 (actual) — Escanear un archivo o directorio .txt UTF-8
+# v0.1.0 (actual, pre-release) — Escanear archivos o directorios UTF-8 de texto, Markdown, CSV, JSON y dotenv
 veilrag scan tests/corpus/dni/valid.txt
+veilrag scan tests/corpus/t08-acceptance/markdown/coverage.md
+veilrag scan tests/corpus/t08-acceptance/csv/quoted_multiline.csv
+veilrag scan tests/corpus/t08-acceptance/json/coverage.json
+veilrag scan tests/corpus/t08-acceptance/dotenv/literal/.env
 veilrag scan ./documentos
 veilrag scan ./documentos --fail-on high
 veilrag scan --fail-on=critical --allow-incomplete ./documentos
@@ -23,7 +27,7 @@ veilrag --version
 veilrag --help
 veilrag scan --help
 
-# v0.2.0 — Secretos, manifiesto con IA destino declarada, saneamiento Pre-RAG y verificación
+# v0.2.0 (planificado) — Secretos, manifiesto con IA destino declarada, saneamiento Pre-RAG y verificación
 veilrag scan ./documentos \
   --target-ai "soporte-rag-v1" \
   --output ./manifest.json \
@@ -33,7 +37,18 @@ veilrag sanitize ./documentos --output-dir ./procesados --manifest ./manifest.js
 veilrag verify ./manifest.json --source ./documentos
 ```
 
-`scan` acepta una sola ruta no vacía. Puedes escribir `--fail-on NIVEL`, `--fail-on=NIVEL` o `--allow-incomplete` antes o después de la ruta. Usa `--` para terminar el procesamiento de opciones antes de una ruta que empiece por `-`. Ejecuta `veilrag scan --help` para consultar la ayuda. Los formatos distintos de `.txt` están previstos para T08.
+`scan` acepta exactamente una ruta no vacía y admite `--fail-on NIVEL`, `--fail-on=NIVEL`, `--allow-incomplete` y `-h`/`--help`. Los niveles no distinguen mayúsculas y minúsculas ASCII (`low`, `medium`, `high` o `critical`); un nivel desconocido o ausente sale con `2` sin escanear. Las opciones pueden ir antes o después de la única ruta y `--` termina el procesamiento de opciones antes de una ruta que empieza por `-`.
+
+### Formatos admitidos, cobertura y salida
+
+- **Texto y Markdown (`.txt`, `.md`):** Lectura UTF-8 acotada del archivo completo. Los encabezados, párrafos y bloques de código cercados de Markdown se escanean como texto.
+- **CSV (`.csv`):** Se escanea cada celda, incluidas las delimitadas por comillas y las de varias líneas.
+- **JSON (`.json`):** Se escanean claves, cadenas y números (tokens numéricos); los escapes de cadena se remiten a su posición original en el código fuente. Un JSON vacío es inválido.
+- **Dotenv (`.env`, `*.env`, `.env.*` con sufijo no vacío):** Escanea los valores e ignora los comentarios. Admite finales de línea LF y CRLF. Un retorno de carro suelto se considera un error de sintaxis. El nombre dotenv tiene prioridad sobre otras extensiones, por lo que `.env.json` se trata como dotenv.
+
+Los archivos estructurados se procesan campo a campo. Si un error de sintaxis o un límite de recursos estructurado interrumpe un archivo, se conservan los hallazgos de los campos ya validados por completo, se descarta el campo provisional, el archivo cuenta como pendiente de revisión en lugar de analizado y el análisis se marca como incompleto. El resto de archivos continúa. Un análisis incompleto imprime el resumen en stdout, emite en stderr una línea estática `Warning: incomplete scan - <reason>.` por cada motivo activo y sale con `3`, salvo que se pase `--allow-incomplete`; esa opción solo suprime el código `3`, conserva las advertencias y deja intactos los errores de argumentos/raíz (`2`) y los internos/salida (`4`). La precedencia de salida es `4 > 2 > 3 > 1 > 0`.
+
+La salida protege la privacidad: stdout solo contiene recuentos del resumen y `Status` (`COMPLETE` o `INCOMPLETE`), mientras que stderr solo contiene advertencias y diagnósticos fijos. Ningún flujo imprime identificadores en bruto, texto coincidente ni rutas escaneadas. Las filas `CIF`, `NIF` y `NUSS` del resumen aparecen solo cuando su recuento es distinto de cero; el resto de filas de hallazgos permanece presente, incluidos los recuentos en cero.
 
 ### Ejemplo de salida *(Ilustrativo — alcance documental de `v0.3.0`+)*
 
@@ -61,13 +76,13 @@ Invocación: `veilrag scan ./documentos --target-ai "soporte-rag-v1" --output ./
   Manifest                 manifest.json
 ```
 
-> Una cobertura incompleta devuelve el código `3` por defecto, incluso cuando se alcanza el umbral. Con `--allow-incomplete`, el resumen sigue indicando `INCOMPLETE` y se conservan las advertencias. El código de salida pasa a `1` si se alcanza el umbral o a `0` en caso contrario.
+> Por defecto, una cobertura incompleta (como archivos ilegibles, PDF solo imagen o entrada estructurada mal formada) devuelve el código **`3`**, que prevalece sobre los hallazgos de umbral (`1`) para que los puntos ciegos nunca queden ocultos. Pasar `--allow-incomplete` suprime solo el código `3`: las advertencias permanecen, el código de salida pasa a `1` si se alcanza el umbral configurado o a `0` en caso contrario, mientras que los errores de argumentos/raíz (`2`) e internos/salida (`4`) no cambian.
 
 ### Alcance de la primera versión (`v0.1.0`)
 
 Para publicar primero una base pequeña, auditada y bien probada, **`v0.1.0`** se centra estrictamente en:
 - Binario único CLI en Rust + formatos de texto plano/estructurado (`.txt`, `.md`, `.csv`, `.json`, `.env`).
-- Detectores validados de PII española y europea común (`DNI/NIE`, `CIF/NIF`, `IBAN`, `NUSS`, tarjetas `Luhn`, teléfonos ES, emails).
+- Detectores validados de PII española y europea común (`DNI/NIE`, `CIF` de entidad, NIF personal numérico `K/L/M`, `IBAN`, `NUSS`, tarjetas `Luhn`, teléfonos ES, emails).
 - Códigos de salida documentados, corpus sintético reproducible (`tests/corpus/`), `THREAT_MODEL.md`, `SECURITY.md` y CI (`cargo test`, `clippy`, `cargo-deny`, `cargo-audit`).
 
 ---
@@ -84,18 +99,23 @@ Para publicar primero una base pequeña, auditada y bien probada, **`v0.1.0`** s
 | `3` | Análisis incompleto por archivos truncados, ilegibles, no admitidos u omitidos, límites de recorrido o presupuesto del escáner agotado. Se suprime con `--allow-incomplete` |
 | `4` | Error interno o de salida |
 
-La precedencia es `4 > 2 > 3 > 1 > 0`. La opción `--allow-incomplete` solo suprime el código `3`. El resumen se muestra en stdout y se emite en stderr una línea `Warning: incomplete scan - <reason>.` por cada motivo activo. Una raíz inválida emite `Error: invalid scan root.` en stderr. Ante un error interno o de salida, la CLI intenta emitir `Error: internal failure.` en stderr. El resumen y los diagnósticos omiten los textos detectados y las rutas escaneadas.
+Comportamiento de `scan`: stdout contiene solo los recuentos del resumen y `Status`; los análisis incompletos añaden a stderr una línea estática `Warning: incomplete scan - <reason>.` por cada motivo activo y salen con `3`, salvo que se pase `--allow-incomplete`. `--fail-on NIVEL` y `--fail-on=NIVEL` (sin distinguir mayúsculas y minúsculas ASCII) comparan el umbral con la severidad máxima de los hallazgos conservados, incluidos los de análisis estructurados parciales; la ausencia de umbral o de hallazgos nunca activa el código `1`. `--allow-incomplete` suprime solo el código `3`, conserva las advertencias y devuelve `0` o `1` según el umbral, mientras que los códigos `2` y `4` no cambian. Una raíz inválida imprime solo `Error: invalid scan root.` en stderr y sale con `2`. Ante un error interno o de salida, la CLI intenta emitir `Error: internal failure.` en stderr y sale con `4`. Ningún flujo imprime identificadores en bruto, texto coincidente ni rutas escaneadas. La precedencia es `4 > 2 > 3 > 1 > 0`.
 
 El orden de severidad es `low < medium < high < critical`. Los niveles aceptan mayúsculas y minúsculas ASCII. El umbral se compara con el hallazgo de mayor severidad, incluidos los hallazgos conservados de análisis parciales. Si falta el umbral o no hay hallazgos, no se activa el código `1`.
 
 | Detector | Severidad |
 | :--- | :--- |
+| `cif` | `medium` |
 | `dni` | `high` |
 | `email` | `medium` |
 | `es_phone` | `medium` |
 | `iban` | `critical` |
 | `nie` | `high` |
+| `nif` | `high` |
+| `nuss` | `high` |
 | `payment_card` | `critical` |
+
+`cif` es el detector de NIF/CIF de entidad (`medium`); `nif` cubre el NIF personal numérico `K/L/M` (`high`, subconjunto numérico de siete dígitos); y `nuss` cubre el NUSS (`high`).
 
 ### Códigos de salida en `verify` (`v0.2.0`)
 
@@ -126,8 +146,8 @@ El orden de severidad es `low < medium < high < critical`. Los niveles aceptan m
 
 | Capacidad | Estado | Versión objetivo |
 | :--- | :---: | :---: |
-| CLI + texto plano/estructurado (`.txt`, `.md`, `.csv`, `.json`, `.env`) | 📋 Planificado | `v0.1.0` |
-| Detectores validados de PII española/UE (`common/` + `spain/`) | 📋 Planificado | `v0.1.0` |
+| CLI + texto plano/estructurado (`.txt`, `.md`, `.csv`, `.json`, `.env`) | 🚧 En desarrollo | `v0.1.0` |
+| Detectores validados de PII española/UE (`common/` + `spain/`) | 🚧 En desarrollo | `v0.1.0` |
 | Secretos técnicos, entropía de Shannon y heurísticas Art. 9 RGPD | 📋 Planificado | `v0.2.0` |
 | Saneamiento y seudonimización Pre-RAG (`sanitize --output-dir`) | 📋 Planificado | `v0.2.0` |
 | Manifiestos SHA-256 (linaje *declarado*) y subcomando `verify` | 📋 Planificado | `v0.2.0` |
@@ -150,7 +170,7 @@ El orden de severidad es `low < medium < high < critical`. Los niveles aceptan m
 
 ## Categorías de detección
 
-1. **Datos personales:** DNI/NIE español (módulo 23), CIF/NIF, teléfonos españoles, correos electrónicos.
+1. **Datos personales:** DNI/NIE español (módulo 23), NIF/CIF de entidad (módulo 10), NIF personal numérico K/L/M (módulo 23), teléfonos españoles, correos electrónicos.
 2. **Datos financieros y laborales:** IBAN español/europeo (ISO 7064 módulo 97), NUSS (módulo 97), tarjetas bancarias (Luhn) e indicadores contextuales de nóminas/salarios.
 3. **Categorías especiales del RGPD (heurísticas contextuales Art. 9):** Indicadores de salud, afiliación sindical o referencias genéticas/biométricas.
 4. **Secretos técnicos:** API keys y tokens (OpenAI, Anthropic, AWS, Stripe, GitHub, JWT, claves privadas PEM, *connection strings*) + análisis de entropía de Shannon.
@@ -187,7 +207,7 @@ crates/
 ├── veilrag-core/        # Detectores, sanitizador, política, manifiesto (sin Axum ni SQLite)
 │   └── src/detectors/
 │       ├── common/      # IBAN UE, tarjetas (Luhn), emails, secretos técnicos, entropía
-│       ├── spain/       # Especialización inicial: DNI, NIE, CIF, NUSS, teléfonos ES
+│       ├── spain/       # Especialización inicial: DNI, NIE, CIF, NIF (K/L/M), NUSS, teléfonos ES
 │       ├── portugal/    # Planificado / extensible por la comunidad
 │       ├── france/      # Planificado / extensible por la comunidad
 │       ├── germany/     # Planificado / extensible por la comunidad
@@ -200,6 +220,7 @@ crates/
 - [Arquitectura y workspace Open-Core (EN)](docs/architecture.md)
 - [Controles previstos de seguridad y cadena de suministro (EN)](docs/supply-chain-security.md)
 - [Mapeo normativo, niveles de linaje y esquema de manifiesto (EN)](docs/compliance-mapping.md)
+- [Cobertura de identificadores españoles (EN)](docs/identifier-coverage.md)
 - [Roadmap incremental por versiones (EN)](docs/roadmap.md)
 
 ---
@@ -210,7 +231,7 @@ crates/
 
 - **Corpus sintético (`tests/corpus/`):** `valid-identifiers/`, `invalid-identifiers/`, `false-positives/`, `synthetic-invoices/`, `synthetic-payrolls/`, `mixed-documents/` y `expected-results/` (exclusivamente datos ficticios, nunca datos personales reales).
 - **Métricas previstas por release:** rendimiento (MB/s), memoria pico, tamaño del binario, tiempo de arranque, dependencias directas y transitivas, precisión/recall por detector, cobertura de extracción, porcentaje parcialmente analizado y hallazgos residuales tras el saneamiento.
-- **Limitaciones conocidas:** Los PDFs solo imagen se señalan como puntos ciegos (sin OCR embebido); las primeras versiones usan validación determinista y heurísticas en lugar de NER basado en ML (previsto como ONNX local opcional en `v3.0.0`); las referencias al RGPD y al EU AI Act son soporte técnico orientativo, no asesoramiento jurídico.
+- **Limitaciones conocidas:** Los PDFs solo imagen se señalan como puntos ciegos (sin OCR embebido); el CIF de entidad sigue la política de control de compatibilidad T08 documentada y el NIF personal `K/L/M` cubre solo el subconjunto numérico de siete dígitos ASCII; las primeras versiones usan validación determinista y heurísticas en lugar de NER basado en ML (previsto como ONNX local opcional en `v3.0.0`); las referencias al RGPD y al EU AI Act son soporte técnico orientativo, no asesoramiento jurídico.
 
 ---
 

@@ -143,7 +143,7 @@ fn incomplete_unsupported_scan_output_omits_markers_in_warning() -> Result<(), B
     let temp = TempDir::new("privacy-unsupported")?;
     let root = temp.create_dir(&format!("{ROOT_MARKER}/unsupported"))?;
     let root_text = root.to_string_lossy().into_owned();
-    let relative = format!("{ROOT_MARKER}/unsupported/{UNSUPPORTED_MARKER}.md");
+    let relative = format!("{ROOT_MARKER}/unsupported/{UNSUPPORTED_MARKER}.bin");
     let content = format!("marker={CONTENT_MARKER}\nID 12345678Z\n");
     let path = temp.write(&relative, content.as_bytes())?;
 
@@ -179,6 +179,49 @@ fn incomplete_unsupported_scan_output_omits_markers_in_warning() -> Result<(), B
     assert_no_markers("privacy_unsupported", "stdout", &output.stdout, &markers);
     assert_no_markers("privacy_unsupported", "stderr", &output.stderr, &markers);
     assert_bytes_unchanged("privacy_unsupported", &path, content.as_bytes())?;
+    Ok(())
+}
+
+#[test]
+fn complete_markdown_scan_output_omits_content_path_and_identifier_markers()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("privacy-markdown")?;
+    let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}.md");
+    let content = format!(
+        "# {CONTENT_MARKER} ID 12345678Z\r\n\r\nPárrafo alice@example.com\r\n\r\n```text\r\nFence {CONTENT_MARKER}\r\n```\r\n"
+    );
+    let path = temp.write(&relative, content.as_bytes())?;
+    let path_text = path.to_string_lossy().into_owned();
+
+    let output = run_veilrag([OsStr::new("scan"), path.as_os_str()], None)?;
+    let expected = Summary {
+        discovered: 1,
+        analyzed: 1,
+        dni: 1,
+        email: 1,
+        total: 2,
+        ..Summary::complete()
+    }
+    .render();
+    assert_eq!(
+        output.code,
+        Some(0),
+        "unexpected exit code in case=privacy_markdown"
+    );
+    assert_stream_eq("privacy_markdown", "stdout", &output.stdout, &expected);
+    assert_empty("privacy_markdown", "stderr", &output.stderr);
+
+    let markers = [
+        CONTENT_MARKER,
+        FILENAME_MARKER,
+        PARENT_MARKER,
+        DNI_MARKER,
+        "alice@example.com",
+        path_text.as_str(),
+    ];
+    assert_no_markers("privacy_markdown", "stdout", &output.stdout, &markers);
+    assert_no_markers("privacy_markdown", "stderr", &output.stderr, &markers);
+    assert_bytes_unchanged("privacy_markdown", &path, content.as_bytes())?;
     Ok(())
 }
 

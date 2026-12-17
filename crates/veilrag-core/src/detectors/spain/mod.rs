@@ -1,11 +1,17 @@
-//! Spanish personal identifier detectors (DNI and NIE).
+//! Spanish identifier detectors.
 
+mod cif;
 mod dni;
 mod nie;
+mod nif;
+mod nuss;
 mod phone;
 
+pub use cif::{CifDetector, cif_check_characters, cif_control_value, find_cif_candidates};
 pub use dni::{DniDetector, dni_check_letter, find_dni_candidates};
 pub use nie::{NieDetector, find_nie_candidates, nie_check_letter, normalize_nie_prefix};
+pub use nif::{NifDetector, find_nif_candidates, nif_check_letter};
+pub use nuss::{NussDetector, find_nuss_candidates, nuss_check_control};
 pub use phone::{SpainPhoneDetector, find_spain_phone_candidates, normalize_spain_phone};
 
 pub(crate) use crate::detectors::boundary::{AlnumRunStarts, has_valid_right_boundary};

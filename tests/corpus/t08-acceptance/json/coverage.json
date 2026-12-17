@@ -1,0 +1,10 @@
+{
+  "00123456S": "key token",
+  "marker": "SYNTH_RAW_PRIVACY_MARKER_T08_JSON",
+  "nested": {
+    "value": "00000000T",
+    "plain": "12345678Z"
+  },
+  "escaped": "ID \u0031\u0032\u0033\u0034\u0035\u0036\u0037\u0038\u005A",
+  "number": 612345678
+}

@@ -297,15 +297,39 @@ impl Scanner {
     /// (`ScanStatus::Incomplete`, corresponding to status 3), even if a detector first
     /// triggers a budget latch and then explicitly returns `Err(ScanStop::InvalidSpan(_))`.
     pub fn scan(&self, input: &str) -> Result<ScanReport, ScanError> {
+        self.scan_with_state(input, 0, 0)
+    }
+
+    /// Starts a per-file session whose candidate and result budgets are shared
+    /// by every isolated segment scanned through it.
+    pub fn scan_session(&self) -> ScanSession<'_> {
+        ScanSession {
+            scanner: self,
+            candidates_evaluated: 0,
+            results_recorded: 0,
+            status: ScanStatus::Complete,
+        }
+    }
+
+    fn scan_with_state(
+        &self,
+        input: &str,
+        initial_candidates: usize,
+        initial_results: usize,
+    ) -> Result<ScanReport, ScanError> {
         let mut findings = Vec::new();
         let mut status = ScanStatus::Complete;
-        let mut candidates_evaluated = 0usize;
+        let mut candidates_evaluated = initial_candidates;
+        let segment_budget = ScanBudget::new(
+            self.budget.max_candidates,
+            self.budget.max_results.saturating_sub(initial_results),
+        );
 
         for entry in &self.detectors {
             let mut ctx = ScanContext::new(
                 input,
                 entry.metadata,
-                self.budget,
+                segment_budget,
                 candidates_evaluated,
                 &mut findings,
             );
@@ -341,6 +365,64 @@ impl Scanner {
             status,
             candidates_evaluated,
         })
+    }
+}
+
+/// Stateful per-file scanner for isolated structured segments.
+///
+/// Each report contains only the current segment's findings and spans, while
+/// candidate evaluation and result limits are cumulative across the session.
+pub struct ScanSession<'a> {
+    scanner: &'a Scanner,
+    candidates_evaluated: usize,
+    results_recorded: usize,
+    status: ScanStatus,
+}
+
+impl fmt::Debug for ScanSession<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ScanSession")
+            .field("candidates_evaluated", &self.candidates_evaluated)
+            .field("results_recorded", &self.results_recorded)
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
+impl ScanSession<'_> {
+    /// Scans one isolated segment, or returns the latched incomplete status
+    /// without invoking detectors again after a budget stop.
+    pub fn scan_segment(&mut self, input: &str) -> Result<ScanReport, ScanError> {
+        if let ScanStatus::Incomplete(reason) = self.status {
+            return Ok(ScanReport {
+                findings: Vec::new(),
+                status: ScanStatus::Incomplete(reason),
+                candidates_evaluated: self.candidates_evaluated,
+            });
+        }
+
+        let report = self.scanner.scan_with_state(
+            input,
+            self.candidates_evaluated,
+            self.results_recorded,
+        )?;
+        self.candidates_evaluated = report.candidates_evaluated;
+        self.results_recorded = self.results_recorded.saturating_add(report.findings.len());
+        self.status = report.status;
+        Ok(report)
+    }
+
+    pub const fn status(&self) -> ScanStatus {
+        self.status
+    }
+
+    pub const fn candidates_evaluated(&self) -> usize {
+        self.candidates_evaluated
+    }
+
+    pub const fn results_recorded(&self) -> usize {
+        self.results_recorded
     }
 }
 
@@ -573,6 +655,72 @@ mod tests {
         assert_eq!(report.candidates_evaluated(), 2);
         assert_eq!(report.findings().len(), 2);
         assert_eq!(beta_counter.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn structured_session_shares_candidate_budget_and_latches_consumer_stop()
+    -> Result<(), Box<dyn Error>> {
+        let alpha = DetectorId::new("alpha")?;
+        let evaluated = Arc::new(AtomicUsize::new(0));
+        let scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(1, 10))
+            .register(LiteralDetector {
+                id: alpha,
+                severity: Severity::High,
+                needle: "TOK",
+                evaluated: Some(Arc::clone(&evaluated)),
+            })
+            .build()?;
+        let mut session = scanner.scan_session();
+
+        let first = session.scan_segment("TOK")?;
+        assert!(first.is_complete());
+        assert_eq!(first.findings().len(), 1);
+        assert_eq!(first.candidates_evaluated(), 1);
+        let second = session.scan_segment("TOK")?;
+        assert_eq!(
+            second.incomplete_reason(),
+            Some(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert!(second.findings().is_empty());
+        assert_eq!(session.results_recorded(), 1);
+        assert_eq!(evaluated.load(Ordering::Relaxed), 1);
+
+        let third = session.scan_segment("TOK")?;
+        assert_eq!(third.status(), second.status());
+        assert_eq!(third.candidates_evaluated(), 1);
+        assert_eq!(evaluated.load(Ordering::Relaxed), 1);
+        assert!(!format!("{session:?}").contains("TOK"));
+        Ok(())
+    }
+
+    #[test]
+    fn structured_session_shares_result_budget_without_joining_fields() -> Result<(), Box<dyn Error>>
+    {
+        let alpha = DetectorId::new("alpha")?;
+        let scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(10, 1))
+            .register(LiteralDetector {
+                id: alpha,
+                severity: Severity::High,
+                needle: "TOK",
+                evaluated: None,
+            })
+            .build()?;
+        let mut session = scanner.scan_session();
+
+        assert_eq!(session.scan_segment("TO")?.findings().len(), 0);
+        let first = session.scan_segment("TOK")?;
+        assert_eq!(first.findings().len(), 1);
+        assert!(first.is_complete());
+        let second = session.scan_segment("K TOK")?;
+        assert_eq!(
+            second.incomplete_reason(),
+            Some(IncompleteReason::ResultBudgetExhausted)
+        );
+        assert_eq!(session.results_recorded(), 1);
+        assert_eq!(session.candidates_evaluated(), 2);
         Ok(())
     }
 }

@@ -56,7 +56,8 @@ fn t06_5_visit_root_matches_traverse_root_for_nested_files_and_root_forms()
     dir.write("root/b.txt", b"b")?;
     dir.write("root/a.txt", b"a")?;
     dir.write("root/empty.txt", b"")?;
-    dir.write("root/unsupported.md", b"SYNTHETIC_UNSUPPORTED_MARKER")?;
+    dir.write("root/unsupported.bin", b"SYNTHETIC_UNSUPPORTED_MARKER")?;
+    dir.write("root/notes.md", b"# Heading\r\n")?;
     dir.write("root/invalid.txt", &[b'a', 0xFF, b'b'])?;
     dir.write("root/sub/z.txt", b"z")?;
     dir.write("root/sub/a.txt", b"sub-a")?;
@@ -70,7 +71,12 @@ fn t06_5_visit_root_matches_traverse_root_for_nested_files_and_root_forms()
         default_budget(),
     )?;
     assert_parity(
-        &dir.path("root/unsupported.md"),
+        &dir.path("root/unsupported.bin"),
+        ExtractionConfig::default(),
+        default_budget(),
+    )?;
+    assert_parity(
+        &dir.path("root/notes.md"),
         ExtractionConfig::default(),
         default_budget(),
     )?;

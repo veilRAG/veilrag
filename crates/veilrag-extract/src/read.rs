@@ -55,12 +55,32 @@ pub enum UnreadableReason {
     NonRegular,
 }
 
+/// Structured grammar selected from the input filename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StructuredFormat {
+    Csv,
+    Json,
+    Dotenv,
+}
+
 /// Outcome of attempting to extract one local input.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExtractionOutcome {
     /// A complete, non-empty UTF-8 file was extracted.
     Extracted(SensitiveText),
-    /// A complete, empty file was read successfully.
+    /// A complete structured UTF-8 file, including an empty structured file.
+    Structured {
+        text: SensitiveText,
+        format: StructuredFormat,
+    },
+    /// A valid UTF-8 prefix of a structured file that exceeded the byte cap.
+    StructuredPrefix {
+        text: SensitiveText,
+        format: StructuredFormat,
+        limit: usize,
+        bytes_read: usize,
+    },
+    /// A complete, empty unstructured file was read successfully.
     Empty,
     /// Input exceeded the configured limit; no text is returned.
     Truncated {
@@ -79,7 +99,10 @@ pub enum ExtractionOutcome {
 impl ExtractionOutcome {
     /// Returns `true` only for complete extractions and empty files.
     pub fn is_complete(&self) -> bool {
-        matches!(self, Self::Extracted(_) | Self::Empty)
+        matches!(
+            self,
+            Self::Extracted(_) | Self::Structured { .. } | Self::Empty
+        )
     }
 
     /// Returns `true` for every outcome that leaves scan coverage incomplete.
@@ -90,8 +113,12 @@ impl ExtractionOutcome {
     /// Borrows the extracted sensitive text when this outcome is `Extracted`.
     pub fn extracted_text(&self) -> Option<&SensitiveText> {
         match self {
-            Self::Extracted(text) => Some(text),
-            Self::Empty | Self::Truncated { .. } | Self::Unsupported | Self::Unreadable(_) => None,
+            Self::Extracted(text) | Self::Structured { text, .. } => Some(text),
+            Self::StructuredPrefix { .. }
+            | Self::Empty
+            | Self::Truncated { .. }
+            | Self::Unsupported
+            | Self::Unreadable(_) => None,
         }
     }
 
@@ -104,11 +131,16 @@ impl ExtractionOutcome {
 impl fmt::Display for ExtractionOutcome {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Extracted(text) => write!(formatter, "extracted {} bytes", text.len()),
-            Self::Empty => formatter.write_str("empty file"),
-            Self::Truncated { limit, bytes_read } => {
+            Self::Extracted(text) | Self::Structured { text, .. } => {
+                write!(formatter, "extracted {} bytes", text.len())
+            }
+            Self::StructuredPrefix {
+                limit, bytes_read, ..
+            }
+            | Self::Truncated { limit, bytes_read } => {
                 write!(formatter, "truncated at {limit} bytes (read {bytes_read})")
             }
+            Self::Empty => formatter.write_str("empty file"),
             Self::Unsupported => formatter.write_str("unsupported format"),
             Self::Unreadable(reason) => write!(formatter, "unreadable input: {reason:?}"),
         }
@@ -201,10 +233,27 @@ pub fn extract_reader<R: Read>(reader: R, config: ExtractionConfig) -> Extractio
     read_outcome(reader, config, ReadHooks::none())
 }
 
+pub(crate) fn extract_structured_reader<R: Read>(
+    reader: R,
+    config: ExtractionConfig,
+    format: StructuredFormat,
+) -> ExtractionOutcome {
+    read_outcome_inner(reader, config, ReadHooks::none(), Some(format))
+}
+
 fn read_outcome<R: Read>(
+    reader: R,
+    config: ExtractionConfig,
+    hooks: ReadHooks,
+) -> ExtractionOutcome {
+    read_outcome_inner(reader, config, hooks, None)
+}
+
+fn read_outcome_inner<R: Read>(
     mut reader: R,
     config: ExtractionConfig,
     mut hooks: ReadHooks,
+    format: Option<StructuredFormat>,
 ) -> ExtractionOutcome {
     let mut buffer = hooks.make_buffer();
     let mut scratch = hooks.make_scratch();
@@ -217,17 +266,11 @@ fn read_outcome<R: Read>(
         let remaining = match hard_cap {
             Some(cap) => match cap.checked_sub(total) {
                 Some(0) => {
-                    return ExtractionOutcome::Truncated {
-                        limit,
-                        bytes_read: total,
-                    };
+                    return truncated_outcome(buffer, format, limit, total);
                 }
                 Some(remaining) => remaining,
                 None => {
-                    return ExtractionOutcome::Truncated {
-                        limit,
-                        bytes_read: total,
-                    };
+                    return truncated_outcome(buffer, format, limit, total);
                 }
             },
             // With `limit == usize::MAX`, a representable in-memory buffer cannot
@@ -251,12 +294,24 @@ fn read_outcome<R: Read>(
                 };
                 total = new_total;
                 if total > limit {
-                    return ExtractionOutcome::Truncated {
-                        limit,
-                        bytes_read: total,
-                    };
+                    if format.is_some() {
+                        let accepted = read.saturating_sub(total - limit);
+                        if buffer
+                            .try_push_from_slice(&scratch.bytes[..accepted])
+                            .is_err()
+                        {
+                            return ExtractionOutcome::Unreadable(UnreadableReason::Io(
+                                ErrorKind::OutOfMemory,
+                            ));
+                        }
+                    }
+                    return truncated_outcome(buffer, format, limit, total);
                 }
-                buffer.push_from_slice(&scratch.bytes[..read]);
+                if buffer.try_push_from_slice(&scratch.bytes[..read]).is_err() {
+                    return ExtractionOutcome::Unreadable(UnreadableReason::Io(
+                        ErrorKind::OutOfMemory,
+                    ));
+                }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => {
@@ -265,12 +320,38 @@ fn read_outcome<R: Read>(
         }
     }
 
-    if buffer.is_empty() {
+    if buffer.is_empty() && format.is_none() {
         return ExtractionOutcome::Empty;
     }
 
     match buffer.into_text() {
-        Ok(text) => ExtractionOutcome::Extracted(text),
+        Ok(text) => match format {
+            Some(format) => ExtractionOutcome::Structured { text, format },
+            None => ExtractionOutcome::Extracted(text),
+        },
+        Err(invalid) => {
+            drop(invalid);
+            ExtractionOutcome::Unreadable(UnreadableReason::InvalidUtf8)
+        }
+    }
+}
+
+fn truncated_outcome(
+    buffer: SensitiveBuffer,
+    format: Option<StructuredFormat>,
+    limit: usize,
+    bytes_read: usize,
+) -> ExtractionOutcome {
+    let Some(format) = format else {
+        return ExtractionOutcome::Truncated { limit, bytes_read };
+    };
+    match buffer.into_prefix_text() {
+        Ok(text) => ExtractionOutcome::StructuredPrefix {
+            text,
+            format,
+            limit,
+            bytes_read,
+        },
         Err(invalid) => {
             drop(invalid);
             ExtractionOutcome::Unreadable(UnreadableReason::InvalidUtf8)
@@ -285,7 +366,10 @@ mod tests {
     use std::io::{self, ErrorKind, Read};
     use std::rc::Rc;
 
-    use super::{ExtractionConfig, ExtractionOutcome, ReadHooks, read_outcome};
+    use super::{
+        ExtractionConfig, ExtractionOutcome, ReadHooks, StructuredFormat, UnreadableReason,
+        read_outcome, read_outcome_inner,
+    };
     use crate::buffer::SensitiveBuffer;
     use crate::read::extract_reader;
 
@@ -630,6 +714,103 @@ mod tests {
         ));
         assert_observed_zero(&output_log, 3);
         assert_observed_zero(&scratch_log, super::SCRATCH_LEN);
+    }
+
+    #[test]
+    fn t08_growth_and_drop_wipe_protected_buffers() -> Result<(), Box<dyn std::error::Error>> {
+        let mut reader = ScriptedReader::new(vec![
+            data(b"0123456789abcdef"),
+            data(b"ghijklmnopqrstuv"),
+            ReadStep::Eof,
+        ])
+        .0;
+        let log = Rc::new(RefCell::new(ObservedLog {
+            entries: Vec::new(),
+        }));
+        let scratch_log = Rc::new(RefCell::new(ObservedLog {
+            entries: Vec::new(),
+        }));
+        let hooks = ReadHooks {
+            output: Some(observer(Rc::clone(&log))),
+            scratch: Some(observer(Rc::clone(&scratch_log))),
+        };
+        let outcome = read_outcome_inner(&mut reader, ExtractionConfig::new(64), hooks, None);
+        assert_eq!(outcome.text(), Some("0123456789abcdefghijklmnopqrstuv"));
+        assert!(log.borrow().entries.is_empty());
+        drop(outcome);
+        assert_observed_zero(&log, 32);
+        assert_observed_zero(&scratch_log, super::SCRATCH_LEN);
+        Ok(())
+    }
+
+    #[test]
+    fn t08_structured_prefix_trims_only_incomplete_final_utf8_and_wipes_on_drop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let prefix = b"[\"12345678Z\",";
+        let mut bytes = prefix.to_vec();
+        bytes.extend_from_slice("😀]".as_bytes());
+        let limit = prefix.len() + 2;
+        let output_log = Rc::new(RefCell::new(ObservedLog {
+            entries: Vec::new(),
+        }));
+        let scratch_log = Rc::new(RefCell::new(ObservedLog {
+            entries: Vec::new(),
+        }));
+        let hooks = ReadHooks {
+            output: Some(observer(Rc::clone(&output_log))),
+            scratch: Some(observer(Rc::clone(&scratch_log))),
+        };
+        let (mut reader, _) = ScriptedReader::new(vec![data(&bytes)]);
+        let outcome = read_outcome_inner(
+            &mut reader,
+            ExtractionConfig::new(limit),
+            hooks,
+            Some(StructuredFormat::Json),
+        );
+        match &outcome {
+            ExtractionOutcome::StructuredPrefix {
+                text,
+                format,
+                limit: actual_limit,
+                bytes_read,
+            } => {
+                assert_eq!(*format, StructuredFormat::Json);
+                assert_eq!(*actual_limit, limit);
+                assert_eq!(*bytes_read, limit + 1);
+                assert_eq!(text.as_bytes(), prefix);
+            }
+            other => return Err(format!("unexpected structured prefix outcome: {other:?}").into()),
+        }
+        assert_observed_zero(&scratch_log, super::SCRATCH_LEN);
+        assert!(output_log.borrow().entries.is_empty());
+        drop(outcome);
+        assert_observed_zero(&output_log, prefix.len());
+
+        let (mut empty, _) = ScriptedReader::new(vec![ReadStep::Eof]);
+        let empty = super::extract_structured_reader(
+            &mut empty,
+            ExtractionConfig::default(),
+            StructuredFormat::Json,
+        );
+        match empty {
+            ExtractionOutcome::Structured { text, format } => {
+                assert!(text.is_empty());
+                assert_eq!(format, StructuredFormat::Json);
+            }
+            other => return Err(format!("unexpected empty structured outcome: {other:?}").into()),
+        }
+
+        let (mut invalid, _) = ScriptedReader::new(vec![data(b"[\"\xFFx")]);
+        let invalid = super::extract_structured_reader(
+            &mut invalid,
+            ExtractionConfig::new(3),
+            StructuredFormat::Json,
+        );
+        assert!(matches!(
+            invalid,
+            ExtractionOutcome::Unreadable(UnreadableReason::InvalidUtf8)
+        ));
+        Ok(())
     }
 
     #[test]

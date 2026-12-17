@@ -5,6 +5,12 @@ use zeroize::Zeroize;
 #[cfg(test)]
 pub(crate) type DropObserver = Box<dyn FnMut(&[u8])>;
 
+#[cfg(test)]
+pub(crate) type GrowthObserver = Box<dyn FnMut(&[u8], usize)>;
+
+#[cfg(test)]
+pub(crate) type ResetObserver = Box<dyn FnMut(&[u8])>;
+
 /// Owned UTF-8 text whose backing bytes are cleared when dropped.
 ///
 /// The mutable byte buffer is intentionally private so callers cannot take an
@@ -55,43 +61,179 @@ impl fmt::Debug for SensitiveText {
 }
 
 pub(crate) struct SensitiveBuffer {
-    bytes: Vec<u8>,
+    // While building sensitive data, `storage.len()` is kept equal to its
+    // capacity and every allocated byte is initialized (content followed by
+    // zeros). This makes the entire on-heap allocation, including unused
+    // capacity, wipeable and observable before deallocation on growth.
+    storage: Vec<u8>,
+    len: usize,
     #[cfg(test)]
     observer: Option<DropObserver>,
+    #[cfg(test)]
+    growth_observer: Option<GrowthObserver>,
+    #[cfg(test)]
+    reset_observer: Option<ResetObserver>,
 }
 
 impl SensitiveBuffer {
-    #[cfg(not(test))]
     pub(crate) fn new() -> Self {
         Self {
-            bytes: Vec::new(),
+            storage: Vec::new(),
+            len: 0,
             #[cfg(test)]
             observer: None,
+            #[cfg(test)]
+            growth_observer: None,
+            #[cfg(test)]
+            reset_observer: None,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn new_observed(observer: Option<DropObserver>) -> Self {
         Self {
-            bytes: Vec::new(),
+            storage: Vec::new(),
+            len: 0,
             observer,
+            growth_observer: None,
+            reset_observer: None,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_observed_full(
+        observer: Option<DropObserver>,
+        growth_observer: Option<GrowthObserver>,
+        reset_observer: Option<ResetObserver>,
+    ) -> Self {
+        Self {
+            storage: Vec::new(),
+            len: 0,
+            observer,
+            growth_observer,
+            reset_observer,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_observers(
+        &mut self,
+        observer: Option<DropObserver>,
+        growth_observer: Option<GrowthObserver>,
+        reset_observer: Option<ResetObserver>,
+    ) {
+        self.observer = observer;
+        self.growth_observer = growth_observer;
+        self.reset_observer = reset_observer;
+    }
+
+    /// Fallibly grows the protected allocation by first allocating and filling
+    /// the replacement, copying directly into it, wiping the entire old
+    /// allocation (initialized bytes and spare capacity), and only then
+    /// releasing it.
+    pub(crate) fn try_push_from_slice(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        let new_len = self.len.checked_add(bytes.len()).ok_or(())?;
+        if new_len <= self.storage.len() {
+            self.storage[self.len..new_len].copy_from_slice(bytes);
+            self.len = new_len;
+            return Ok(());
+        }
+
+        let current_capacity = self.storage.len();
+        let capacity = match current_capacity.checked_mul(2) {
+            Some(doubled) if doubled >= new_len => doubled,
+            _ => new_len,
+        };
+        let mut replacement = Vec::new();
+        replacement.try_reserve_exact(capacity).map_err(|_| ())?;
+        let allocated = replacement.capacity();
+        // Initialize every byte of the new allocation to zero, then copy the
+        // existing logical bytes and the new bytes straight into it.
+        replacement.resize(allocated, 0);
+        replacement[..self.len].copy_from_slice(&self.storage[..self.len]);
+        replacement[self.len..new_len].copy_from_slice(bytes);
+
+        #[cfg(test)]
+        let old_len = self.len;
+        let mut old = core::mem::replace(&mut self.storage, replacement);
+        old.as_mut_slice().zeroize();
+        old.spare_capacity_mut().zeroize();
+        #[cfg(test)]
+        if let Some(observer) = self.growth_observer.as_mut() {
+            observer(&old, old_len);
+        }
+        drop(old);
+
+        self.len = new_len;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn push_from_slice(&mut self, bytes: &[u8]) {
-        self.bytes.extend_from_slice(bytes);
+        let result = self.try_push_from_slice(bytes);
+        assert!(result.is_ok());
+    }
+
+    pub(crate) fn try_push_char(&mut self, scalar: char) -> Result<(), ()> {
+        let mut encoded = [0u8; 4];
+        let bytes = scalar.encode_utf8(&mut encoded).as_bytes();
+        let result = self.try_push_from_slice(bytes);
+        encoded.zeroize();
+        result
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.bytes.len()
+        self.len
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.len == 0
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        &self.storage[..self.len]
+    }
+
+    /// Wipes decoded bytes and clears the logical length while retaining the
+    /// protected allocation for reuse by the next field.
+    pub(crate) fn wipe_and_clear(&mut self) {
+        let len = self.len;
+        self.storage[..len].zeroize();
+        #[cfg(test)]
+        if let Some(observer) = self.reset_observer.as_mut() {
+            observer(&self.storage[..len]);
+        }
+        self.len = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocation_ptr(&self) -> usize {
+        self.storage.as_ptr() as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocation_len(&self) -> usize {
+        self.storage.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocation_capacity(&self) -> usize {
+        self.storage.capacity()
+    }
+
+    /// Converts a bounded prefix to text, removing only an incomplete final
+    /// UTF-8 code point. Any other invalid sequence remains an error.
+    pub(crate) fn into_prefix_text(mut self) -> Result<SensitiveText, Self> {
+        let valid_up_to = match core::str::from_utf8(self.as_bytes()) {
+            Ok(_) => None,
+            Err(error) if error.error_len().is_none() => Some(error.valid_up_to()),
+            Err(_) => return Err(self),
+        };
+        if let Some(valid_up_to) = valid_up_to {
+            self.storage[valid_up_to..self.len].zeroize();
+            self.len = valid_up_to;
+        }
+        self.into_text()
     }
 
     /// Converts accumulated bytes to text without lossy conversion.
@@ -99,31 +241,48 @@ impl SensitiveBuffer {
     /// On invalid UTF-8, the recovered `FromUtf8Error::into_bytes()` buffer is
     /// returned in a sensitive wrapper so the caller drops and wipes it.
     pub(crate) fn into_text(mut self) -> Result<SensitiveText, Self> {
-        let bytes = core::mem::take(&mut self.bytes);
+        let len = self.len;
+        self.len = 0;
+        let mut storage = core::mem::take(&mut self.storage);
+        storage.truncate(len);
         #[cfg(test)]
         let observer = self.observer.take();
 
-        match String::from_utf8(bytes) {
+        match String::from_utf8(storage) {
             Ok(text) => {
                 let validated = text.into_bytes();
+                let validated_len = validated.len();
                 #[cfg(test)]
                 let buffer = Self {
-                    bytes: validated,
+                    storage: validated,
+                    len: validated_len,
                     observer,
+                    growth_observer: None,
+                    reset_observer: None,
                 };
                 #[cfg(not(test))]
-                let buffer = Self { bytes: validated };
+                let buffer = Self {
+                    storage: validated,
+                    len: validated_len,
+                };
                 Ok(SensitiveText { buffer })
             }
             Err(error) => {
                 let recovered = error.into_bytes();
+                let recovered_len = recovered.len();
                 #[cfg(test)]
                 let buffer = Self {
-                    bytes: recovered,
+                    storage: recovered,
+                    len: recovered_len,
                     observer,
+                    growth_observer: None,
+                    reset_observer: None,
                 };
                 #[cfg(not(test))]
-                let buffer = Self { bytes: recovered };
+                let buffer = Self {
+                    storage: recovered,
+                    len: recovered_len,
+                };
                 Err(buffer)
             }
         }
@@ -133,14 +292,95 @@ impl SensitiveBuffer {
 impl Drop for SensitiveBuffer {
     fn drop(&mut self) {
         #[cfg(test)]
-        let observed_len = self.bytes.len();
+        let observed_len = self.len;
 
-        self.bytes.as_mut_slice().zeroize();
+        self.storage.as_mut_slice().zeroize();
+        self.storage.spare_capacity_mut().zeroize();
         #[cfg(test)]
         if let Some(mut observer) = self.observer.take() {
-            observer(&self.bytes[..observed_len]);
+            observer(&self.storage[..observed_len]);
         }
-        self.bytes.spare_capacity_mut().zeroize();
-        self.bytes.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::{GrowthObserver, ResetObserver, SensitiveBuffer};
+
+    #[test]
+    fn growth_wipes_old_initialized_and_spare_bytes_before_release() -> Result<(), ()> {
+        let released = Rc::new(RefCell::new(Vec::<(usize, bool)>::new()));
+        let log = Rc::clone(&released);
+        let growth: GrowthObserver = Box::new(move |old: &[u8], old_len: usize| {
+            log.borrow_mut()
+                .push((old.len(), old.iter().all(|byte| *byte == 0)));
+            assert!(old_len <= old.len());
+        });
+        let mut buffer = SensitiveBuffer::new_observed_full(None, Some(growth), None);
+        buffer.try_push_from_slice(b"abcd")?;
+        let first_ptr = buffer.allocation_ptr();
+        buffer.try_push_from_slice(b"efghij")?;
+        assert_ne!(buffer.allocation_ptr(), first_ptr);
+        assert_eq!(buffer.as_bytes(), b"abcdefghij");
+        let entries = released.borrow();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], (0, true));
+        assert_eq!(entries[1], (4, true));
+        Ok(())
+    }
+
+    #[test]
+    fn growth_wipes_full_previous_capacity_including_unused_spare() -> Result<(), ()> {
+        let released = Rc::new(RefCell::new(Vec::<(usize, usize, bool)>::new()));
+        let log = Rc::clone(&released);
+        let growth: GrowthObserver = Box::new(move |old: &[u8], old_len: usize| {
+            log.borrow_mut()
+                .push((old.len(), old_len, old.iter().all(|byte| *byte == 0)));
+        });
+        let mut buffer = SensitiveBuffer::new_observed_full(None, Some(growth), None);
+        buffer.try_push_from_slice(b"abc")?;
+        buffer.try_push_from_slice(b"de")?;
+        buffer.try_push_from_slice(b"fgh")?;
+        let entries = released.borrow();
+        assert!(!entries.is_empty());
+        for &(allocation_len, old_len, zeroed) in entries.iter() {
+            assert!(zeroed);
+            assert!(allocation_len >= old_len);
+        }
+        assert!(
+            entries
+                .iter()
+                .any(|&(allocation_len, old_len, zeroed)| { allocation_len > old_len && zeroed })
+        );
+        assert!(entries.contains(&(6, 5, true)));
+        Ok(())
+    }
+
+    #[test]
+    fn reset_wipes_decoded_bytes_and_reuses_protected_allocation() -> Result<(), ()> {
+        let resets = Rc::new(RefCell::new(Vec::<(usize, bool)>::new()));
+        let log = Rc::clone(&resets);
+        let reset: ResetObserver = Box::new(move |bytes: &[u8]| {
+            log.borrow_mut()
+                .push((bytes.len(), bytes.iter().all(|byte| *byte == 0)));
+        });
+        let mut buffer = SensitiveBuffer::new_observed_full(None, None, Some(reset));
+        buffer.try_push_from_slice(b"synthetic-secret")?;
+        let ptr = buffer.allocation_ptr();
+        let allocation_len = buffer.allocation_len();
+        buffer.wipe_and_clear();
+        assert!(buffer.is_empty());
+        let entries = resets.borrow();
+        assert_eq!(entries[0], (16, true));
+        drop(entries);
+
+        buffer.try_push_from_slice(b"next")?;
+        assert_eq!(buffer.allocation_ptr(), ptr);
+        assert_eq!(buffer.allocation_len(), allocation_len);
+        assert_eq!(buffer.as_bytes(), b"next");
+        Ok(())
     }
 }

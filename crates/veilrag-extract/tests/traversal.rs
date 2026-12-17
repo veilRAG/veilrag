@@ -36,7 +36,7 @@ fn t05_1_root_file_traversal_and_root_errors_do_not_leak_paths() -> Result<(), B
     assert_eq!(report.counters().files_discovered(), 1);
     assert_eq!(report.counters().directories_visited(), 0);
 
-    let unsupported_root = dir.write("root.md", b"SYNTHETIC_ROOT_CONTENT")?;
+    let unsupported_root = dir.write("root.bin", b"SYNTHETIC_ROOT_CONTENT")?;
     let report = traverse_root(
         &unsupported_root,
         ExtractionConfig::default(),
@@ -49,7 +49,7 @@ fn t05_1_root_file_traversal_and_root_errors_do_not_leak_paths() -> Result<(), B
     assert_eq!(report.counters().files_unsupported(), 1);
     let debug = format!("{report:?}");
     assert!(!debug.contains("SYNTHETIC_ROOT_CONTENT"));
-    assert!(!debug.contains("root.md"));
+    assert!(!debug.contains("root.bin"));
 
     let missing_root = dir.path("SYNTHETIC_ROOT_MARKER/missing");
     let error = traverse_root(&missing_root, ExtractionConfig::default(), default_budget());
@@ -125,7 +125,7 @@ fn t05_5_nested_directory_order_is_stable_depth_first_and_each_file_visited_once
 fn t05_5_unsupported_files_are_counted_and_reconcile_totals() -> Result<(), Box<dyn Error>> {
     let dir = TestDir::new()?;
     dir.write("root/a.txt", b"aaa")?;
-    dir.write("root/b.md", b"SYNTHETIC_UNSUPPORTED_MARKER")?;
+    dir.write("root/b.bin", b"SYNTHETIC_UNSUPPORTED_MARKER")?;
     dir.write("root/sub/c.txt", b"ccc")?;
     let root = dir.create_dir("root")?;
 
@@ -156,7 +156,93 @@ fn t05_5_unsupported_files_are_counted_and_reconcile_totals() -> Result<(), Box<
     assert!(report.signals().unsupported_file);
     let debug = format!("{report:?}");
     assert!(!debug.contains("SYNTHETIC_UNSUPPORTED_MARKER"));
-    assert!(!debug.contains("b.md"));
+    assert!(!debug.contains("b.bin"));
+
+    Ok(())
+}
+
+#[test]
+fn t08_4_markdown_files_are_scanned_directly_and_through_nested_traversal()
+-> Result<(), Box<dyn Error>> {
+    let dir = TestDir::new()?;
+    let heading = "# Heading\r\n\r\nParagraph\r\n";
+    let fence = "```text\r\nFenced\r\n```\r\n";
+    let direct = dir.write("root/z-direct.md", heading.as_bytes())?;
+    dir.write("root/a-plain.txt", b"plain")?;
+    let nested = dir.write("root/nested/notes.md", fence.as_bytes())?;
+    let upper = dir.write("root/nested/UPPER.MD", b"# Upper\r\n")?;
+    let root = dir.create_dir("root")?;
+
+    let report = traverse_root(&root, ExtractionConfig::default(), default_budget())?;
+    assert_eq!(
+        texts(&report),
+        vec![
+            Some("plain"),
+            Some("# Upper\r\n"),
+            Some(fence),
+            Some(heading)
+        ]
+    );
+    assert!(report.is_complete());
+    let counters = report.counters();
+    assert_eq!(counters.files_discovered(), 4);
+    assert_eq!(counters.files_extracted(), 4);
+    assert_eq!(counters.files_analyzed(), 4);
+    assert_eq!(fs::read(&direct)?, heading.as_bytes());
+    assert_eq!(fs::read(&nested)?, fence.as_bytes());
+    assert_eq!(fs::read(&upper)?, b"# Upper\r\n");
+
+    let single = traverse_root(&direct, ExtractionConfig::default(), default_budget())?;
+    assert_eq!(texts(&single), vec![Some(heading)]);
+    assert!(single.is_complete());
+    assert_eq!(single.counters().files_discovered(), 1);
+    assert_eq!(single.counters().files_extracted(), 1);
+    assert_eq!(fs::read(&direct)?, heading.as_bytes());
+
+    Ok(())
+}
+
+#[test]
+fn t08_4_markdown_traversal_applies_utf8_and_limit_outcomes() -> Result<(), Box<dyn Error>> {
+    let dir = TestDir::new()?;
+    let bytes = b"# Limit\r\n";
+    let markdown = dir.write("notes.md", bytes)?;
+
+    let exact = traverse_root(
+        &markdown,
+        ExtractionConfig::new(bytes.len()),
+        default_budget(),
+    )?;
+    assert_eq!(texts(&exact), vec![Some("# Limit\r\n")]);
+    assert!(exact.is_complete());
+
+    let truncated = traverse_root(
+        &markdown,
+        ExtractionConfig::new(bytes.len() - 1),
+        default_budget(),
+    )?;
+    assert_eq!(
+        truncated.outcomes(),
+        &[ExtractionOutcome::Truncated {
+            limit: bytes.len() - 1,
+            bytes_read: bytes.len()
+        }]
+    );
+    assert!(truncated.is_incomplete());
+    assert!(truncated.signals().truncated_file);
+    assert_eq!(truncated.counters().files_truncated(), 1);
+
+    let invalid = dir.write("invalid.md", b"# Invalid \xFF")?;
+    let report = traverse_root(&invalid, ExtractionConfig::default(), default_budget())?;
+    assert_eq!(
+        report.outcomes(),
+        &[ExtractionOutcome::Unreadable(UnreadableReason::InvalidUtf8)]
+    );
+    assert!(report.is_incomplete());
+    assert!(report.signals().unreadable_file);
+    assert_eq!(report.counters().files_unreadable(), 1);
+    assert_eq!(fs::read(&markdown)?, bytes);
+    assert_eq!(fs::read(&invalid)?, b"# Invalid \xFF");
 
     Ok(())
 }
