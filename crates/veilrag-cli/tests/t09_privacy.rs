@@ -314,19 +314,16 @@ fn panic_message(payload: &(dyn Any + Send)) -> Result<String, Box<dyn Error>> {
 }
 
 fn run_with_unwritable_stdout<I, S>(
-    stdout_source: &Path,
+    input_path: &Path,
+    sink_path: &Path,
     args: I,
 ) -> Result<RunOutput, Box<dyn Error>>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let read_only_stdout = fs::File::open(stdout_source)?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_veilrag"))
-        .args(args)
-        .stdout(Stdio::from(read_only_stdout))
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut command = unwritable_stdout_command(input_path, sink_path, args)?;
+    let mut child = command.stderr(Stdio::piped()).spawn()?;
     let mut stderr_bytes = Vec::new();
     if let Some(mut stderr) = child.stderr.take() {
         stderr.read_to_end(&mut stderr_bytes)?;
@@ -337,6 +334,70 @@ where
         stdout: String::new(),
         stderr: String::from_utf8(stderr_bytes)?,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn unwritable_stdout_command<I, S>(
+    _input_path: &Path,
+    _sink_path: &Path,
+    args: I,
+) -> Result<Command, Box<dyn Error>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    // Rust stdout treats EBADF as success, so a read-only file descriptor is
+    // not enough on Unix. Writing to /dev/full fails with ENOSPC instead.
+    let full_stdout = fs::OpenOptions::new().write(true).open("/dev/full")?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_veilrag"));
+    command.args(args).stdout(Stdio::from(full_stdout));
+    Ok(command)
+}
+
+#[cfg(windows)]
+fn unwritable_stdout_command<I, S>(
+    input_path: &Path,
+    _sink_path: &Path,
+    args: I,
+) -> Result<Command, Box<dyn Error>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    // A read-only handle rejects writes with an access error on Windows and
+    // keeps the fixture bytes unchanged.
+    let read_only_stdout = fs::File::open(input_path)?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_veilrag"));
+    command.args(args).stdout(Stdio::from(read_only_stdout));
+    Ok(command)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unwritable_stdout_command<I, S>(
+    _input_path: &Path,
+    sink_path: &Path,
+    args: I,
+) -> Result<Command, Box<dyn Error>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    if let Ok(full_stdout) = fs::OpenOptions::new().write(true).open("/dev/full") {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_veilrag"));
+        command.args(args).stdout(Stdio::from(full_stdout));
+        return Ok(command);
+    }
+    // Without /dev/full, ignore SIGXFSZ and cap the file size limit at zero so
+    // the binary's stdout write fails with EFBIG instead of succeeding.
+    let sink = fs::File::create(sink_path)?;
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 0 || exit 125; exec \"$0\" \"$@\"")
+        .arg(env!("CARGO_BIN_EXE_veilrag"))
+        .args(args)
+        .stdout(Stdio::from(sink));
+    Ok(command)
 }
 
 #[test]
@@ -903,6 +964,8 @@ fn t09_unwritable_stdout_internal_failure_exit_four_is_private() -> Result<(), B
     let content = format!("marker={EXIT4_CONTENT_MARKER}\n{}\n", inline_all_nine());
     let path = temp.write(&relative, content.as_bytes())?;
     let path_text = path.to_string_lossy().into_owned();
+    let stdout_sink = temp.join("stdout_sink");
+    fs::write(&stdout_sink, b"")?;
     let before = snapshot_tree(temp.path())?;
     let markers = marker_list(EXIT4_CONTENT_MARKER, &[]);
     let path_os = path.as_os_str().to_os_string();
@@ -921,7 +984,7 @@ fn t09_unwritable_stdout_internal_failure_exit_four_is_private() -> Result<(), B
     ];
 
     for (name, args) in cases {
-        let output = run_with_unwritable_stdout(&path, args)?;
+        let output = run_with_unwritable_stdout(&path, &stdout_sink, args)?;
         let case_id = format!("unwritable_stdout_{name}");
         assert_scan_result(
             &case_id,
