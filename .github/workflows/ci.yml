@@ -56,5 +56,8 @@ jobs:
       - name: Build workspace
         run: cargo build --workspace --locked
 
+      - name: Report corpus quality metrics
+        run: cargo test -p veilrag-cli --locked --test corpus_quality -- --nocapture
+
       - name: Run workspace tests
         run: cargo test --workspace --locked
