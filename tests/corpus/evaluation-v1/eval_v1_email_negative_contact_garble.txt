@@ -1,0 +1,1 @@
+Email descartes: billing.ops@localhost, a@b.c, double..dot@example.com, trailing.@example.org, @example.net, user@-example.com, user@example.-com, user@example.123

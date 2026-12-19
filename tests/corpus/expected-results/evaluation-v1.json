@@ -1,0 +1,248 @@
+{
+  "corpus_version": "evaluation-v1",
+  "fixtures": [
+    {
+      "id": "eval_v1_dni_matching_badge_table",
+      "path": "tests/corpus/evaluation-v1/eval_v1_dni_matching_badge_table.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=matching-badge-table-dni-seed=0xE0910001",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "dni",
+          "start": 14,
+          "end": 23
+        },
+        {
+          "detector": "dni",
+          "start": 31,
+          "end": 41
+        }
+      ]
+    },
+    {
+      "id": "eval_v1_dni_negative_scanner_garble",
+      "path": "tests/corpus/evaluation-v1/eval_v1_dni_negative_scanner_garble.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=negative-scanner-garble-dni-seed=0xE0910002",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "eval_v1_nie_matching_residency_label",
+      "path": "tests/corpus/evaluation-v1/eval_v1_nie_matching_residency_label.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=matching-residency-label-nie-seed=0xE1E10001",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "nie",
+          "start": 12,
+          "end": 23
+        },
+        {
+          "detector": "nie",
+          "start": 31,
+          "end": 40
+        }
+      ]
+    },
+    {
+      "id": "eval_v1_nie_negative_residency_garble",
+      "path": "tests/corpus/evaluation-v1/eval_v1_nie_negative_residency_garble.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=negative-residency-garble-nie-seed=0xE1E10002",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "eval_v1_cif_matching_registry_ledger",
+      "path": "tests/corpus/evaluation-v1/eval_v1_cif_matching_registry_ledger.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=matching-registry-ledger-cif-seed=0xC1F10001",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "cif",
+          "start": 14,
+          "end": 23
+        },
+        {
+          "detector": "cif",
+          "start": 31,
+          "end": 40
+        }
+      ]
+    },
+    {
+      "id": "eval_v1_cif_negative_registry_garble",
+      "path": "tests/corpus/evaluation-v1/eval_v1_cif_negative_registry_garble.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=negative-registry-garble-cif-seed=0xC1F10002",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "eval_v1_nif_matching_payroll_header",
+      "path": "tests/corpus/evaluation-v1/eval_v1_nif_matching_payroll_header.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=matching-payroll-header-nif-seed=0xA1F10001",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "nif",
+          "start": 9,
+          "end": 18
+        },
+        {
+          "detector": "nif",
+          "start": 26,
+          "end": 37
+        }
+      ]
+    },
+    {
+      "id": "eval_v1_nif_negative_payroll_garble",
+      "path": "tests/corpus/evaluation-v1/eval_v1_nif_negative_payroll_garble.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=negative-payroll-garble-nif-seed=0xA1F10002",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "eval_v1_nuss_matching_affiliation_strip",
+      "path": "tests/corpus/evaluation-v1/eval_v1_nuss_matching_affiliation_strip.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=matching-affiliation-strip-nuss-seed=0xA0550001",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "nuss",
+          "start": 13,
+          "end": 27
+        },
+        {
+          "detector": "nuss",
+          "start": 35,
+          "end": 47
+        }
+      ]
+    },
+    {
+      "id": "eval_v1_nuss_negative_affiliation_garble",
+      "path": "tests/corpus/evaluation-v1/eval_v1_nuss_negative_affiliation_garble.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=negative-affiliation-garble-nuss-seed=0xA0550002",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "eval_v1_email_matching_contact_footer",
+      "path": "tests/corpus/evaluation-v1/eval_v1_email_matching_contact_footer.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=matching-contact-footer-email-seed=0xE0A10001",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "email",
+          "start": 10,
+          "end": 38
+        },
+        {
+          "detector": "email",
+          "start": 40,
+          "end": 66
+        }
+      ]
+    },
+    {
+      "id": "eval_v1_email_negative_contact_garble",
+      "path": "tests/corpus/evaluation-v1/eval_v1_email_negative_contact_garble.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=negative-contact-garble-email-seed=0xE0A10002",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "eval_v1_iban_matching_invoice_footer",
+      "path": "tests/corpus/evaluation-v1/eval_v1_iban_matching_invoice_footer.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=matching-invoice-footer-iban-seed=0x1BA10001",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "iban",
+          "start": 9,
+          "end": 38
+        },
+        {
+          "detector": "iban",
+          "start": 46,
+          "end": 73
+        }
+      ]
+    },
+    {
+      "id": "eval_v1_iban_negative_invoice_garble",
+      "path": "tests/corpus/evaluation-v1/eval_v1_iban_negative_invoice_garble.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=negative-invoice-garble-iban-seed=0x1BA10002",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "eval_v1_es_phone_matching_desk_directory",
+      "path": "tests/corpus/evaluation-v1/eval_v1_es_phone_matching_desk_directory.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=matching-desk-directory-es_phone-seed=0x9F000001",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "es_phone",
+          "start": 12,
+          "end": 23
+        },
+        {
+          "detector": "es_phone",
+          "start": 32,
+          "end": 47
+        }
+      ]
+    },
+    {
+      "id": "eval_v1_es_phone_negative_desk_garble",
+      "path": "tests/corpus/evaluation-v1/eval_v1_es_phone_negative_desk_garble.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=negative-desk-garble-es_phone-seed=0x9F000002",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "eval_v1_payment_card_matching_expense_stub",
+      "path": "tests/corpus/evaluation-v1/eval_v1_payment_card_matching_expense_stub.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=matching-expense-stub-payment_card-seed=0xCA7D0001",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "payment_card",
+          "start": 11,
+          "end": 30
+        },
+        {
+          "detector": "payment_card",
+          "start": 38,
+          "end": 57
+        }
+      ]
+    },
+    {
+      "id": "eval_v1_payment_card_negative_expense_garble",
+      "path": "tests/corpus/evaluation-v1/eval_v1_payment_card_negative_expense_garble.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v1-family=negative-expense-garble-payment_card-seed=0xCA7D0002",
+      "expected_completeness": "complete",
+      "findings": []
+    }
+  ]
+}
