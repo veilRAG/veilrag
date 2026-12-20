@@ -242,13 +242,16 @@ fn parse_00_prefix(input: &str, start: usize, prefix: &[u8]) -> Option<RawPhone>
 
 fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
     let bytes = input.as_bytes();
+    // One fixed lookback window, measured from the first national digit. Every
+    // prefix check below shares it; none of them starts a new lookback.
+    let min = prefix_lookback_start(input, raw.start);
     if !has_valid_left_boundary(input, raw.start) {
         return None;
     }
     if raw.is_plus && raw.start.checked_sub(1).and_then(|index| bytes.get(index)) == Some(&b'+') {
         return None;
     }
-    if has_plus_prefix_before(input, raw.start) {
+    if has_plus_prefix_within(input, min, raw.start) {
         return None;
     }
     if !raw.prefixed && raw.start > 0 && bytes.get(raw.start - 1) == Some(&b'.') {
@@ -261,8 +264,9 @@ fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
         return None;
     }
     if !raw.prefixed
-        && (has_international_prefix_before(input, raw.start)
-            || has_disqualifying_prefix_before(input, raw.start))
+        && (has_international_prefix_within(input, min, raw.start)
+            || has_disqualifying_prefix_within(input, min, raw.start)
+            || has_foreign_round_wrapper_within(input, min, raw.start))
     {
         return None;
     }
@@ -610,9 +614,8 @@ fn classify_parenthesized_prefix(bytes: &[u8], open: usize, close: usize) -> Par
     ParenthesizedPrefix::Other
 }
 
-fn has_international_prefix_before(input: &str, start: usize) -> bool {
+fn has_international_prefix_within(input: &str, min: usize, start: usize) -> bool {
     let bytes = input.as_bytes();
-    let min = prefix_lookback_start(input, start);
     let cursor = skip_prefix_gaps_back(bytes, min, start);
     if let Some((open, close)) = parse_parenthesized_prefix_group(bytes, min, cursor) {
         return match classify_parenthesized_prefix(bytes, open, close) {
@@ -638,15 +641,90 @@ fn has_international_prefix_before(input: &str, start: usize) -> bool {
 }
 
 fn has_country_prefix_ending_at(input: &str, min: usize, end: usize) -> bool {
+    country_code_ending_at(input, min, end).is_some()
+}
+
+/// The country-code digits of a recognized international prefix ending at `end`.
+///
+/// `len` is the full digit count; `digits` holds the first three. This keeps the
+/// existing acceptance of longer prefix groups while allowing the Spanish
+/// country code (`34`) to be distinguished from a foreign one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CountryCode {
+    digits: [u8; 3],
+    len: usize,
+}
+
+impl CountryCode {
+    fn from_digits(digits: &[u8]) -> Option<Self> {
+        if digits.is_empty() || digits.len() > 3 {
+            return None;
+        }
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let mut code = [0u8; 3];
+        let copy = digits.len().min(code.len());
+        code[..copy].copy_from_slice(&digits[..copy]);
+        Some(Self {
+            digits: code,
+            len: digits.len(),
+        })
+    }
+
+    fn is_spanish(self) -> bool {
+        self.len == 2 && self.digits[0] == b'3' && self.digits[1] == b'4'
+    }
+}
+
+fn country_code_in_group(interior: &[u8]) -> Option<CountryCode> {
+    let mut collected = [0u8; 8];
+    let mut count = 0usize;
+    let mut saw_plus = false;
+    for &byte in interior {
+        if is_prefix_gap(byte) {
+            continue;
+        }
+        if byte == b'+' {
+            saw_plus = true;
+            continue;
+        }
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        if count < collected.len() {
+            collected[count] = byte;
+        }
+        count += 1;
+    }
+    let start = if saw_plus {
+        0
+    } else {
+        if count < 2 || collected[0] != b'0' || collected[1] != b'0' {
+            return None;
+        }
+        2
+    };
+    let len = count - start;
+    if len == 0 {
+        return None;
+    }
+    let mut digits = [0u8; 3];
+    let copy = len.min(digits.len());
+    digits[..copy].copy_from_slice(&collected[start..start + copy]);
+    Some(CountryCode { digits, len })
+}
+
+fn country_code_ending_at(input: &str, min: usize, end: usize) -> Option<CountryCode> {
     let bytes = input.as_bytes();
     if end <= min {
-        return false;
+        return None;
     }
     if let Some((open, close)) = parse_parenthesized_prefix_group(bytes, min, end) {
-        return matches!(
-            classify_parenthesized_prefix(bytes, open, close),
-            ParenthesizedPrefix::Prefix
-        );
+        return match classify_parenthesized_prefix(bytes, open, close) {
+            ParenthesizedPrefix::Prefix => country_code_in_group(bytes.get(open + 1..close)?),
+            ParenthesizedPrefix::Trunk | ParenthesizedPrefix::Other => None,
+        };
     }
 
     let mut cursor = end;
@@ -661,7 +739,7 @@ fn has_country_prefix_ending_at(input: &str, min: usize, end: usize) -> bool {
         plus_digits += 1;
     }
     if (1..=3).contains(&plus_digits) && cursor > min && bytes.get(cursor - 1) == Some(&b'+') {
-        return true;
+        return CountryCode::from_digits(bytes.get(cursor..end)?);
     }
 
     let mut cursor = end;
@@ -681,7 +759,7 @@ fn has_country_prefix_ending_at(input: &str, min: usize, end: usize) -> bool {
             .is_some_and(|digits| digits.starts_with(b"00"))
         && has_valid_left_boundary(input, cursor)
     {
-        return true;
+        return CountryCode::from_digits(bytes.get(cursor + 2..end)?);
     }
 
     let mut cursor = end;
@@ -704,10 +782,10 @@ fn has_country_prefix_ending_at(input: &str, min: usize, end: usize) -> bool {
             && bytes.get(zero_start..join_start) == Some(b"00".as_slice())
             && has_valid_left_boundary(input, zero_start)
         {
-            return true;
+            return CountryCode::from_digits(bytes.get(join_end..end)?);
         }
     }
-    false
+    None
 }
 
 fn is_prefix_gap_char(ch: char) -> bool {
@@ -741,8 +819,7 @@ fn skip_prefix_gaps_back_chars(input: &str, min: usize, mut cursor: usize) -> us
     cursor
 }
 
-fn has_plus_prefix_before(input: &str, start: usize) -> bool {
-    let min = prefix_lookback_start(input, start);
+fn has_plus_prefix_within(input: &str, min: usize, start: usize) -> bool {
     let cursor = skip_prefix_gaps_back_chars(input, min, start);
     prev_prefix_char(input, min, cursor).is_some_and(|(_, ch)| ch == '+')
 }
@@ -820,8 +897,7 @@ fn classify_prefix_group_interior(interior: &str) -> PrefixGroupKind {
     PrefixGroupKind::Other
 }
 
-fn has_disqualifying_prefix_before(input: &str, start: usize) -> bool {
-    let min = prefix_lookback_start(input, start);
+fn has_disqualifying_prefix_within(input: &str, min: usize, start: usize) -> bool {
     let mut cursor = start;
     let mut chain_tokens = 0usize;
     loop {
@@ -917,6 +993,41 @@ fn has_disqualifying_prefix_before(input: &str, start: usize) -> bool {
             _ => return false,
         }
     }
+}
+
+/// Suppresses the local fallback for an NSN inside round parentheses when the
+/// wrapper follows a recognized foreign international prefix.
+///
+/// `min` is the one fixed window start computed from the first national digit.
+/// Opening wrappers are skipped backwards strictly inside that window, and the
+/// shared prefix checks reuse `min`; no lookback is restarted at a wrapper.
+/// Square and curly NSN wrappers are deliberately left alone.
+fn has_foreign_round_wrapper_within(input: &str, min: usize, start: usize) -> bool {
+    let mut cursor = start;
+    let mut wrappers = 0usize;
+    loop {
+        cursor = skip_prefix_gaps_back_chars(input, min, cursor);
+        let Some((index, ch)) = prev_prefix_char(input, min, cursor) else {
+            return false;
+        };
+        if ch != '(' {
+            break;
+        }
+        wrappers += 1;
+        cursor = index;
+    }
+    wrappers > 0 && has_foreign_prefix_ending_at(input, min, cursor)
+}
+
+/// A Spanish country prefix directly before a wrapper keeps the inner NSN as a
+/// local finding; any other recognized prefix or trunk delimiter disqualifies it.
+fn has_foreign_prefix_ending_at(input: &str, min: usize, end: usize) -> bool {
+    let end = skip_prefix_gaps_back_chars(input, min, end);
+    if country_code_ending_at(input, min, end).is_some_and(CountryCode::is_spanish) {
+        return false;
+    }
+    has_international_prefix_within(input, min, end)
+        || has_disqualifying_prefix_within(input, min, end)
 }
 
 #[cfg(test)]
@@ -1498,6 +1609,109 @@ mod tests {
         assert_eq!(find_spain_phone_candidates("+44\t612345678").count(), 0);
         let trunk = "+44 (\n0) 612345678";
         assert_eq!(find_spain_phone_candidates(trunk).count(), 1);
+    }
+
+    #[test]
+    fn foreign_parenthesized_nsn_does_not_fall_back_to_a_local_phone() {
+        for input in [
+            "+33 (612 345 678)",
+            "+33 (612345678)",
+            "0033 (612345678)",
+            "0033 (612 345 678)",
+            "+33 (0) (612345678)",
+            "+33 (0) (612 345 678)",
+            "(+33) (612 345 678)",
+            "(0033) (612345678)",
+            "(00 33) (612345678)",
+            "00 33 (612 345 678)",
+            "00-33-(612-345-678)",
+            "+33 ((612345678))",
+            "+33 (((612 345 678)))",
+            "+33 (0) ((612345678))",
+            "+33\u{00A0}(612345678)",
+            "+33/ (612 345 678)",
+            "+33 [0] (612345678)",
+        ] {
+            assert_no_spans(input);
+            assert_eq!(normalize_spain_phone(input), None, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn parenthesized_nsn_positive_controls_keep_their_local_spans() {
+        assert_spans("(612 345 678)", &[(1, 12, "612 345 678")]);
+        assert_spans("(612345678)", &[(1, 10, "612345678")]);
+        assert_spans("+34 (612 345 678)", &[(5, 16, "612 345 678")]);
+        assert_spans("+34 (612345678)", &[(5, 14, "612345678")]);
+        assert_spans("0034 (612345678)", &[(6, 15, "612345678")]);
+        assert_spans("0034 (612 345 678)", &[(6, 17, "612 345 678")]);
+        assert_spans("(+34) (612345678)", &[(7, 16, "612345678")]);
+        assert_spans("00 34 (612345678)", &[(7, 16, "612345678")]);
+        assert_spans("+34 612 345 678", &[(0, 15, "+34 612 345 678")]);
+    }
+
+    #[test]
+    fn foreign_wrapper_check_keeps_delimiters_and_out_of_scope_wrappers() {
+        for input in [
+            "+34 (0) (612345678)",
+            "0034 (0) (612 345 678)",
+            "(0) (612345678)",
+            "+33 (0) 612 345 678",
+            "+34 (0) 612 345 678",
+        ] {
+            assert_no_spans(input);
+        }
+
+        // Square and curly NSN wrappers are out of scope; the local span is unchanged.
+        assert_spans("+33 [612345678]", &[(5, 14, "612345678")]);
+        assert_spans("+33 {612 345 678}", &[(5, 16, "612 345 678")]);
+    }
+
+    #[test]
+    fn foreign_wrapper_lookback_uses_one_fixed_window_with_utf8_and_vertical_boundaries() {
+        // "+33" + 60 spaces + "(" is exactly 64 bytes before the first national digit.
+        let at_limit = format!("+33{}(612345678)", " ".repeat(60));
+        assert_no_spans(&at_limit);
+
+        // One byte past the window hides the prefix: the lookback must not restart at "(".
+        let beyond_limit = format!("+33{}(612345678)", " ".repeat(61));
+        let start = 3 + 61 + 1;
+        assert_spans(&beyond_limit, &[(start, start + 9, "612345678")]);
+
+        // A long wrapper chain stays bounded and keeps the local span.
+        let long_wrappers = format!("+33{}612345678", "(".repeat(10_000));
+        let wrapped_start = 3 + 10_000;
+        assert_spans(
+            &long_wrappers,
+            &[(wrapped_start, wrapped_start + 9, "612345678")],
+        );
+
+        // A vertical separator ends the window; a local number on a new line is independent.
+        assert_spans("+33\n(612345678)", &[(5, 14, "612345678")]);
+        assert_spans("+33\u{2028}(612345678)", &[(7, 16, "612345678")]);
+
+        // The window start is a UTF-8 char boundary inside a multibyte gap run.
+        let multibyte = format!("+33{}(612345678)", "\u{00A0}".repeat(32));
+        let multibyte_start = 3 + 64 + 1;
+        assert_spans(
+            &multibyte,
+            &[(multibyte_start, multibyte_start + 9, "612345678")],
+        );
+    }
+
+    #[test]
+    fn spain_phone_detector_ignores_foreign_wrapped_nsn_without_leaking_markers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(SpainPhoneDetector).build()?;
+        let report = scanner.scan("Tel +33 (612 345 678); Móvil 612 345 678")?;
+        assert!(report.is_complete());
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(report.findings()[0].severity(), Severity::Medium);
+        assert_eq!(report.findings()[0].span().as_range(), 30..41);
+        let debug = format!("{report:?}");
+        assert!(!debug.contains("612 345 678"));
+        assert!(!debug.contains("612345678"));
+        Ok(())
     }
 
     #[test]
