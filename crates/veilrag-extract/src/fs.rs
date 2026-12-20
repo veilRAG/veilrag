@@ -140,44 +140,52 @@ impl FileSystem for StdFileSystem {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileFormat {
+    Structured(StructuredFormat),
+    Text,
+}
+
+/// Classifies a path by matching ASCII portions of its native filename.
+///
+/// Native encoded bytes preserve non-Unicode filename portions, so an unrelated
+/// surrogate or invalid byte cannot hide a supported extension. Dotenv names
+/// take priority over extensions such as `.env.json`.
+fn file_format(path: &Path) -> Option<FileFormat> {
+    let name = path.file_name()?.as_encoded_bytes();
+    if name.eq_ignore_ascii_case(b".env")
+        || (name.len() > 5 && name[..4].eq_ignore_ascii_case(b".env") && name[4] == b'.')
+    {
+        return Some(FileFormat::Structured(StructuredFormat::Dotenv));
+    }
+
+    let extension = path.extension()?.as_encoded_bytes();
+    if extension.eq_ignore_ascii_case(b"env") {
+        Some(FileFormat::Structured(StructuredFormat::Dotenv))
+    } else if extension.eq_ignore_ascii_case(b"csv") {
+        Some(FileFormat::Structured(StructuredFormat::Csv))
+    } else if extension.eq_ignore_ascii_case(b"json") {
+        Some(FileFormat::Structured(StructuredFormat::Json))
+    } else if extension.eq_ignore_ascii_case(b"txt") || extension.eq_ignore_ascii_case(b"md") {
+        Some(FileFormat::Text)
+    } else {
+        None
+    }
+}
+
 /// Classifies whether one path uses a supported whole-file UTF-8 format.
 ///
 /// Plain text (`.txt`) and whole-file Markdown (`.md`) share the same bounded
 /// UTF-8 read path and preserve original bytes and byte offsets. Structured
 /// formats retain their original source and a valid bounded prefix on overflow.
-/// Dotenv names take priority over extensions such as `.env.json`.
 pub(crate) fn has_supported_extension(path: &Path) -> bool {
-    structured_format(path).is_some()
-        || path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md")
-            })
+    file_format(path).is_some()
 }
 
 pub(crate) fn structured_format(path: &Path) -> Option<StructuredFormat> {
-    let name = path.file_name()?.to_str()?;
-    if name.eq_ignore_ascii_case(".env")
-        || name.get(..4).is_some_and(|prefix| {
-            prefix.eq_ignore_ascii_case(".env")
-                && name
-                    .get(4..)
-                    .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
-        })
-    {
-        return Some(StructuredFormat::Dotenv);
-    }
-
-    let extension = path.extension()?.to_str()?;
-    if extension.eq_ignore_ascii_case("env") {
-        Some(StructuredFormat::Dotenv)
-    } else if extension.eq_ignore_ascii_case("csv") {
-        Some(StructuredFormat::Csv)
-    } else if extension.eq_ignore_ascii_case("json") {
-        Some(StructuredFormat::Json)
-    } else {
-        None
+    match file_format(path) {
+        Some(FileFormat::Structured(format)) => Some(format),
+        Some(FileFormat::Text) | None => None,
     }
 }
 
@@ -230,10 +238,47 @@ pub(crate) fn extract_regular_file<F: FileSystem>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(unix, windows))]
+    use std::ffi::{OsStr, OsString};
     use std::path::Path;
 
     use super::{has_supported_extension, structured_format};
     use crate::read::StructuredFormat;
+
+    #[cfg(windows)]
+    fn non_unicode_name(prefix: &str, suffix: &str) -> OsString {
+        use std::os::windows::ffi::OsStringExt;
+
+        let wide: Vec<u16> = prefix
+            .encode_utf16()
+            .chain([0xD800])
+            .chain(suffix.encode_utf16())
+            .collect();
+        OsString::from_wide(&wide)
+    }
+
+    #[cfg(unix)]
+    fn non_unicode_name(prefix: &str, suffix: &str) -> OsString {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut bytes = prefix.as_bytes().to_vec();
+        bytes.push(0xFF);
+        bytes.extend_from_slice(suffix.as_bytes());
+        OsString::from_vec(bytes)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn assert_non_unicode_classification(
+        case: &str,
+        name: &OsStr,
+        format: Option<StructuredFormat>,
+        supported: bool,
+    ) {
+        assert!(name.to_str().is_none(), "case={case}");
+        let path = Path::new(name);
+        assert_eq!(structured_format(path), format, "case={case}");
+        assert_eq!(has_supported_extension(path), supported, "case={case}");
+    }
 
     #[test]
     fn t08_routes_structured_names_with_dotenv_priority_and_preserves_txt_markdown() {
@@ -256,6 +301,105 @@ mod tests {
         }
         for name in [".env.", "environment", "data.bin"] {
             assert!(!has_supported_extension(Path::new(name)), "name={name}");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn issue_12_non_unicode_names_use_native_ascii_format_classification() {
+        for (case, name, format, supported) in [
+            (
+                "json",
+                non_unicode_name("doc", ".json"),
+                Some(StructuredFormat::Json),
+                true,
+            ),
+            (
+                "json-mixed-case",
+                non_unicode_name("doc", ".JsOn"),
+                Some(StructuredFormat::Json),
+                true,
+            ),
+            (
+                "csv-mixed-case",
+                non_unicode_name("doc", ".CsV"),
+                Some(StructuredFormat::Csv),
+                true,
+            ),
+            (
+                "env-mixed-case",
+                non_unicode_name("doc", ".EnV"),
+                Some(StructuredFormat::Dotenv),
+                true,
+            ),
+            (
+                "dotenv-suffix-json",
+                non_unicode_name(".env.", ".json"),
+                Some(StructuredFormat::Dotenv),
+                true,
+            ),
+            (
+                "dotenv-suffix-text",
+                non_unicode_name(".env.", ".txt"),
+                Some(StructuredFormat::Dotenv),
+                true,
+            ),
+            (
+                "dotenv-suffix-mixed-case",
+                non_unicode_name(".EnV.", ".md"),
+                Some(StructuredFormat::Dotenv),
+                true,
+            ),
+            (
+                "dotenv-suffix-without-extension",
+                non_unicode_name(".env.", ""),
+                Some(StructuredFormat::Dotenv),
+                true,
+            ),
+            (
+                "dotenv-near-miss-json",
+                non_unicode_name(".env", ".json"),
+                Some(StructuredFormat::Json),
+                true,
+            ),
+            (
+                "dotenv-near-miss-text",
+                non_unicode_name(".env", ".txt"),
+                None,
+                true,
+            ),
+            (
+                "text-mixed-case",
+                non_unicode_name("doc", ".TxT"),
+                None,
+                true,
+            ),
+            (
+                "markdown-mixed-case",
+                non_unicode_name("doc", ".Md"),
+                None,
+                true,
+            ),
+            (
+                "unsupported-extension",
+                non_unicode_name("doc", ".bin"),
+                None,
+                false,
+            ),
+            (
+                "missing-extension",
+                non_unicode_name("doc", ""),
+                None,
+                false,
+            ),
+            (
+                "empty-extension-after-env",
+                non_unicode_name("doc", ".env."),
+                None,
+                false,
+            ),
+        ] {
+            assert_non_unicode_classification(case, &name, format, supported);
         }
     }
 }
