@@ -285,8 +285,14 @@ fn exercise_case(
     let bytes = contents(kind, &dni);
     let temp = TempDir::new(case_id)?;
     let parent = temp.create_dir(PARENT_MARKER)?;
-    let path = parent.join(file_name(kind, variant));
+    let expected_name = file_name(kind, variant);
+    let path = parent.join(&expected_name);
     fs::write(&path, &bytes)?;
+    let entries = fs::read_dir(&parent)?.collect::<Result<Vec<_>, _>>()?;
+    assert!(
+        entries.len() == 1 && entries[0].file_name() == expected_name,
+        "filesystem did not preserve the fixture name in case={case_id}"
+    );
     let scan_root = match target {
         ScanTarget::DirectFile => path.clone(),
         ScanTarget::Directory => parent,
