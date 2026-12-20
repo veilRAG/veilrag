@@ -99,12 +99,17 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                 && pos + 6 < len
                 && is_horizontal_whitespace(bytes[pos + 6])
             {
-                pos += 6;
-                while pos < len && is_horizontal_whitespace(bytes[pos]) {
-                    pos += 1;
+                let mut next = pos + 6;
+                while next < len && is_horizontal_whitespace(bytes[next]) {
+                    next += 1;
                 }
-                if pos >= len {
+                if next >= len {
                     return self.incomplete_line();
+                }
+                // `export` is also a valid key; only treat it as a prefix
+                // when the next non-whitespace byte is not `=`.
+                if bytes[next] != b'=' {
+                    pos = next;
                 }
             }
 
@@ -807,6 +812,215 @@ mod tests {
             assert_eq!(sink.calls, fail_at);
             assert!(sink.active.is_none() || sink.segments.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dotenv_export_key_before_equals_stays_a_key_across_spacing_quotes_and_values() -> ParseResult
+    {
+        let source = "export = ok\nNEXT=value";
+        let mut sink = RecordingSink::new(source);
+        parse(source, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(
+            sink.segments,
+            vec![
+                value(9, 11, "ok", &[(9, 11, None)]),
+                value(17, 22, "value", &[(17, 22, None)]),
+            ]
+        );
+
+        let source = "export=ok";
+        let mut sink = RecordingSink::new(source);
+        parse(source, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(sink.segments, vec![value(7, 9, "ok", &[(7, 9, None)])]);
+
+        let source = "export\t=\ttwo";
+        let mut sink = RecordingSink::new(source);
+        parse(source, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(sink.segments, vec![value(9, 12, "two", &[(9, 12, None)])]);
+
+        let source = "export\texport = value";
+        let mut sink = RecordingSink::new(source);
+        parse(source, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(
+            sink.segments,
+            vec![value(16, 21, "value", &[(16, 21, None)])]
+        );
+
+        let source = "export = \"quoted\"";
+        let mut sink = RecordingSink::new(source);
+        parse(source, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(
+            sink.segments,
+            vec![value(10, 16, "quoted", &[(10, 16, None)])]
+        );
+
+        let source = "export = 'single'";
+        let mut sink = RecordingSink::new(source);
+        parse(source, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(
+            sink.segments,
+            vec![value(10, 16, "single", &[(10, 16, None)])]
+        );
+
+        let source = "export = ";
+        let mut sink = RecordingSink::new(source);
+        parse(source, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(sink.segments, vec![value(9, 9, "", &[])]);
+
+        let source = "export =\n";
+        let mut sink = RecordingSink::new(source);
+        parse(source, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(sink.segments, vec![value(8, 8, "", &[])]);
+
+        let source = "export = \"\"";
+        let mut sink = RecordingSink::new(source);
+        parse(source, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(sink.segments, vec![value(10, 10, "", &[])]);
+        Ok(())
+    }
+
+    #[test]
+    fn dotenv_export_ambiguity_retains_prior_values_and_distinguishes_truncation() -> ParseResult {
+        let source = "A=1\nexport = ok\nNEXT=part";
+        let mut sink = RecordingSink::new(source);
+        assert_eq!(
+            parse(source, InputEnd::Truncated, LIMITS, &mut sink),
+            Err(ParseError::Limit(LimitKind::FileBytes))
+        );
+        assert_eq!(
+            sink.segments,
+            vec![
+                value(2, 3, "1", &[(2, 3, None)]),
+                value(13, 15, "ok", &[(13, 15, None)]),
+            ]
+        );
+
+        let mut sink = RecordingSink::new(source);
+        parse(source, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(
+            sink.segments,
+            vec![
+                value(2, 3, "1", &[(2, 3, None)]),
+                value(13, 15, "ok", &[(13, 15, None)]),
+                value(21, 25, "part", &[(21, 25, None)]),
+            ]
+        );
+
+        let malformed = "A=1\nexport = ok\nB=\"bad\\x\"\nC=never";
+        let mut sink = RecordingSink::new(malformed);
+        assert_eq!(
+            parse(malformed, InputEnd::Eof, LIMITS, &mut sink),
+            Err(ParseError::Syntax)
+        );
+        assert_eq!(
+            sink.segments,
+            vec![
+                value(2, 3, "1", &[(2, 3, None)]),
+                value(13, 15, "ok", &[(13, 15, None)]),
+            ]
+        );
+
+        let syntax_before_truncated = "A=1\nexport = ok\nB=\"bad\\x";
+        let mut sink = RecordingSink::new(syntax_before_truncated);
+        assert_eq!(
+            parse(
+                syntax_before_truncated,
+                InputEnd::Truncated,
+                LIMITS,
+                &mut sink
+            ),
+            Err(ParseError::Syntax)
+        );
+        assert_eq!(
+            sink.segments,
+            vec![
+                value(2, 3, "1", &[(2, 3, None)]),
+                value(13, 15, "ok", &[(13, 15, None)]),
+            ]
+        );
+
+        for source in ["export", "export ", "export\t", "export  \t "] {
+            let mut sink = RecordingSink::new(source);
+            assert_eq!(
+                parse(source, InputEnd::Eof, LIMITS, &mut sink),
+                Err(ParseError::Syntax)
+            );
+            assert!(sink.segments.is_empty());
+
+            let mut sink = RecordingSink::new(source);
+            assert_eq!(
+                parse(source, InputEnd::Truncated, LIMITS, &mut sink),
+                Err(ParseError::Limit(LimitKind::FileBytes))
+            );
+            assert!(sink.segments.is_empty());
+        }
+
+        for (source, len) in [("export =", 8), ("export = ", 9), ("export\t=\t", 9)] {
+            let mut sink = RecordingSink::new(source);
+            parse(source, InputEnd::Eof, LIMITS, &mut sink)?;
+            assert_eq!(sink.segments, vec![value(len, len, "", &[])]);
+
+            let mut sink = RecordingSink::new(source);
+            assert_eq!(
+                parse(source, InputEnd::Truncated, LIMITS, &mut sink),
+                Err(ParseError::Limit(LimitKind::FileBytes))
+            );
+            assert!(sink.segments.is_empty());
+        }
+
+        let truncated_value = "export = ok";
+        let mut sink = RecordingSink::new(truncated_value);
+        assert_eq!(
+            parse(truncated_value, InputEnd::Truncated, LIMITS, &mut sink),
+            Err(ParseError::Limit(LimitKind::FileBytes))
+        );
+        assert!(sink.segments.is_empty());
+
+        let truncated_quote = "export = \"ok";
+        let mut sink = RecordingSink::new(truncated_quote);
+        assert_eq!(
+            parse(truncated_quote, InputEnd::Truncated, LIMITS, &mut sink),
+            Err(ParseError::Limit(LimitKind::FileBytes))
+        );
+        assert!(sink.segments.is_empty());
+
+        let mut sink = RecordingSink::new(truncated_quote);
+        assert_eq!(
+            parse(truncated_quote, InputEnd::Eof, LIMITS, &mut sink),
+            Err(ParseError::Syntax)
+        );
+        assert!(sink.segments.is_empty());
+
+        for source in [
+            "export foo",
+            "export foo bar=baz",
+            "export \nA=1",
+            "export - = ok",
+        ] {
+            let mut sink = RecordingSink::new(source);
+            assert_eq!(
+                parse(source, InputEnd::Eof, LIMITS, &mut sink),
+                Err(ParseError::Syntax)
+            );
+            assert!(sink.segments.is_empty());
+        }
+
+        let incomplete = "export foo";
+        let mut sink = RecordingSink::new(incomplete);
+        assert_eq!(
+            parse(incomplete, InputEnd::Truncated, LIMITS, &mut sink),
+            Err(ParseError::Limit(LimitKind::FileBytes))
+        );
+        assert!(sink.segments.is_empty());
+
+        let established = "export foo bar";
+        let mut sink = RecordingSink::new(established);
+        assert_eq!(
+            parse(established, InputEnd::Truncated, LIMITS, &mut sink),
+            Err(ParseError::Syntax)
+        );
+        assert!(sink.segments.is_empty());
         Ok(())
     }
 }
