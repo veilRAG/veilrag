@@ -13,6 +13,7 @@ use common::{RunOutput, TempDir, assert_bytes_unchanged, run_veilrag, workspace_
 const PARENT_MARKER: &str = "SYNTH_PARENT_MARKER_T08_ACCEPTANCE_7A1C";
 const FILENAME_MARKER: &str = "SYNTH_FILENAME_MARKER_T08_ACCEPTANCE_9B2E";
 const ESCAPED_JSON_SOURCE: &str = r"\u0031\u0032\u0033\u0034\u0035\u0036\u0037\u0038\u005A";
+const EXPORT_RAW_MARKER: &str = "SYNTH_RAW_PRIVACY_MARKER_ISSUE13_EXPORT";
 
 fn parse_summary(stdout: &str) -> Result<HashMap<String, String>, Box<dyn Error>> {
     let mut fields = HashMap::new();
@@ -292,6 +293,108 @@ fn assert_incomplete_fixture(
     Ok(())
 }
 
+fn dotenv_export_dni_content(first_line: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut content = Vec::new();
+    content.extend_from_slice(first_line.as_bytes());
+    content.push(b'\n');
+    content.extend_from_slice(b"NEXT=");
+    content.extend_from_slice(&workspace_fixture("tests/corpus/dni/valid.txt")?);
+    content.push(b'\n');
+    Ok(content)
+}
+
+fn assert_complete_export_scan(case_id: &str, first_line: &str) -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("t08-export-complete")?;
+    let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/issue13.env");
+    let content = dotenv_export_dni_content(first_line)?;
+    let path = temp.write(&relative, &content)?;
+    let path_text = path.to_string_lossy().into_owned();
+    let markers = [PARENT_MARKER, FILENAME_MARKER, "ID 12345678Z", "12345678Z"];
+
+    for (flags_id, flags) in [
+        ("fail_on_high", &["--fail-on", "high"][..]),
+        (
+            "allow_incomplete_fail_on_high",
+            &["--allow-incomplete", "--fail-on", "high"][..],
+        ),
+    ] {
+        let case = format!("{case_id}_{flags_id}");
+        let output = scan_with_flags(&path, flags)?;
+        let fields = parse_summary(&output.stdout)?;
+        let observed = (
+            output.code,
+            summary_text(&fields, "Status")?.to_owned(),
+            summary_usize(&fields, "DNI")?,
+        );
+        assert_eq!(
+            observed,
+            (Some(1), "COMPLETE".to_owned(), 1),
+            "unexpected scan outcome in case={case}"
+        );
+        assert_complete_counts(&output.stdout, &[("DNI", 1), ("Total findings", 1)], 1, 1)?;
+        assert!(
+            output.stderr.is_empty(),
+            "expected empty stderr in case={case}"
+        );
+        assert_private_outputs(&case, &output, &path_text, &markers);
+        assert_bytes_unchanged(&case, &path, &content)?;
+    }
+    Ok(())
+}
+
+fn assert_invalid_export_retains_prior_value(
+    case_id: &str,
+    invalid_line: &str,
+) -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("t08-export-invalid")?;
+    let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/invalid_export.env");
+    let content = format!("GOOD=12345678Z\n{invalid_line}\n");
+    let path = temp.write(&relative, content.as_bytes())?;
+    let path_text = path.to_string_lossy().into_owned();
+    let markers = [
+        PARENT_MARKER,
+        FILENAME_MARKER,
+        "12345678Z",
+        "00123456S",
+        EXPORT_RAW_MARKER,
+    ];
+
+    let output = scan_path(&path)?;
+    assert_exit_code(case_id, &output, 3);
+    assert_incomplete_counts(
+        case_id,
+        &output.stdout,
+        &[("DNI", 1), ("Total findings", 1)],
+        1,
+        0,
+    )?;
+    assert!(
+        output
+            .stderr
+            .contains("Warning: incomplete scan - structured syntax error."),
+        "missing structured syntax warning in case={case_id}"
+    );
+    assert_private_outputs(case_id, &output, &path_text, &markers);
+    assert_bytes_unchanged(case_id, &path, content.as_bytes())?;
+
+    let allowed = scan_with_flags(&path, &["--allow-incomplete", "--fail-on", "high"])?;
+    assert_exit_code(case_id, &allowed, 1);
+    assert_incomplete_counts(
+        case_id,
+        &allowed.stdout,
+        &[("DNI", 1), ("Total findings", 1)],
+        1,
+        0,
+    )?;
+    assert!(
+        allowed.stderr == output.stderr,
+        "allow-incomplete changed preserved warnings in case={case_id}"
+    );
+    assert_private_outputs(case_id, &allowed, &path_text, &markers);
+    assert_bytes_unchanged(case_id, &path, content.as_bytes())?;
+    Ok(())
+}
+
 #[test]
 fn t08_markdown_binary_scans_headings_paragraphs_and_fenced_text_and_preserves_privacy()
 -> Result<(), Box<dyn Error>> {
@@ -504,6 +607,71 @@ fn t08_dotenv_binary_malformed_partial_reports_incomplete_and_keeps_validated_va
             "00123456S",
         ],
     )
+}
+
+#[test]
+fn t08_dotenv_export_key_controls_and_prefixed_forms_scan_following_dni()
+-> Result<(), Box<dyn Error>> {
+    for (case_id, first_line) in [
+        ("export_no_space", "export=ok"),
+        ("export_empty_no_space", "export="),
+        ("export_prefix_key_no_space", "export KEY=ok"),
+        ("export_prefix_key_space", "export KEY = ok"),
+        ("export_prefix_key_tab", "export\tKEY\t=\tok"),
+        ("export_prefix_export_no_space", "export export=ok"),
+        ("export_prefix_export_space", "export export = ok"),
+        ("export_prefix_export_tab", "export export\t= ok"),
+        ("export_prefix_export_empty", "export export="),
+    ] {
+        assert_complete_export_scan(case_id, first_line)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn t08_dotenv_export_key_space_before_equals_scans_following_dni() -> Result<(), Box<dyn Error>> {
+    for (case_id, first_line) in [
+        ("export_space_value", "export = ok"),
+        ("export_space_empty_value", "export ="),
+        ("export_mixed_whitespace_value", "export \t = ok"),
+    ] {
+        assert_complete_export_scan(case_id, first_line)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn t08_dotenv_export_key_tab_before_equals_scans_following_dni() -> Result<(), Box<dyn Error>> {
+    for (case_id, first_line) in [
+        ("export_tab_value", "export\t= ok"),
+        ("export_tab_empty_value", "export\t="),
+        ("export_tab_no_rhs_space", "export\t=ok"),
+    ] {
+        assert_complete_export_scan(case_id, first_line)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn t08_dotenv_export_invalid_declaration_retains_prior_value_and_privacy()
+-> Result<(), Box<dyn Error>> {
+    for (case_id, invalid_line) in [
+        (
+            "export_prefix_missing_equals",
+            format!("export BROKEN 00123456S {EXPORT_RAW_MARKER}"),
+        ),
+        (
+            "export_prefix_invalid_key",
+            format!("export 1BAD=00123456S {EXPORT_RAW_MARKER}"),
+        ),
+        (
+            "export_key_unterminated_quote",
+            format!("export = \"unterminated 00123456S {EXPORT_RAW_MARKER}"),
+        ),
+    ] {
+        assert_invalid_export_retains_prior_value(case_id, &invalid_line)?;
+    }
+    Ok(())
 }
 
 #[test]
