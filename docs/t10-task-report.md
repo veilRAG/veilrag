@@ -28,10 +28,7 @@ medium. The final review requires fresh DeepSeek Flash low mechanical
 verification, Gemini 4 Neon medium black-box validation, and DeepSeek Flash
 max privacy review.
 
-## Preliminary evidence
-
-This evidence predates the final integrated snapshot. The release checklist
-remains open while implementation and independent checks run.
+## Implementation evidence
 
 - GitHub initially reported private vulnerability reporting as disabled. The
   user authorized activation, and the same read-only API endpoint
@@ -78,6 +75,30 @@ and added filesystem identity and unwiped metadata residuals identified by
 the other candidate. Performance and test quality were unmeasured and
 excluded equally from the comparison weights.
 
-Final snapshot checks, independent review and hosted workflow evidence are
-pending. Scheduled auditing begins after the workflow reaches the default
-branch. Token usage, quota deltas and equivalent cost data are unavailable.
+DeepSeek Flash low mechanical verification, Gemini 4 Neon medium black-box
+validation and DeepSeek Flash max privacy review independently examined
+`62ddabe6`. The mechanical reviewer reproduced all 427 workspace tests,
+17 corpus checks, the i686 check, locked build, Clippy, cargo-deny,
+cargo-audit and actionlint. Black-box validation ran all 16 quick-start
+commands in the two READMEs and three network-isolated Linux scans. All
+expected results matched, with no network syscalls, marker disclosures or
+changed inputs. The privacy review identified inconsistent status claims
+and missing zeroization residuals. The docs-only correction at `1d3fbe92`
+passed a fresh DeepSeek Flash max recheck and a local check of 306 links.
+
+| Criterion | Reviewed result | Status |
+| --- | --- | --- |
+| T10.1 | Canonical MIT and Apache-2.0 texts match the three Cargo license declarations. | PASS |
+| T10.2 | GitHub private reporting enabled and independently confirmed before publication. | PASS |
+| T10.3 | All six STRIDE categories mapped to controls, tests or residual risks and independently reviewed. | PASS |
+| T10.4 | cargo-deny passes the locked tree locally. The hosted pull-request job is pending. | BLOCKED |
+| T10.5 | Daily and manual audit are configured. The hosted manual run is pending. | BLOCKED |
+| T10.6 | Locked all-targets dependency tree contains no web, async or database runtimes. | PASS |
+| T10.7 | Independent Linux binary checks verified complete scans and zero network syscalls in the isolated synthetic cases. | PASS |
+| T10.8 | Independent clean locked build and both quick starts passed. Both READMEs describe the prerelease status. | PASS |
+
+Optional workflow coverage, concurrency and lockfile parser changes were
+deferred because the existing configuration meets the requested trigger
+scope and reports the verified current lockfile. Scheduled auditing begins
+after the workflow reaches the default branch. Token usage, quota deltas
+and equivalent cost data are unavailable.
