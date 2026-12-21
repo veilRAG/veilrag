@@ -1,0 +1,63 @@
+# T10 · Establish security and release checks
+
+## Scope and plan
+
+T10.1–T10.8 cover release licensing, private reporting, a defensive STRIDE
+model, locked dependency checks, offline execution and bilingual release
+instructions. The clean task branch started from `origin/main` at
+`f34b8eae57c1dbe5d552cfe095f91e548c67f099`. The overall risk is high under
+the [assignment table](agent-assignments.md). The applicable acceptance and
+closure rules are the T10 release row and T00.10 in the
+[testing strategy](testing-strategy.md).
+
+## Agent assignments
+
+| Scope | Owner and effort | Files or evidence |
+| --- | --- | --- |
+| Planning and binding revision | GPT-6.3 Astra medium | Read-only plan and staffing |
+| Architecture | Gemini 4 Neon medium | Read-only architecture and release constraints |
+| T10.1–T10.2 | DeepSeek V4.1 Flash max | License texts and security policy |
+| T10.3 | DeepSeek V4.1 Flash max and Gemini Helium xhigh | Two isolated STRIDE candidates from the same base |
+| T10.4–T10.5 | DeepSeek V4.1 Flash max | Dependency policy and existing CI workflow |
+| T10.6–T10.7 | Coordinator | Command-only release dependency and offline checks |
+| T10.8 | DeepSeek V4.1 Flash max | Both READMEs and quick-start evidence |
+
+T10.1 uses the verbatim license exception. T10.6 and T10.7 use the
+command-only exception. The planned independent comparison is Gemini 4 Neon
+medium. The final review requires fresh DeepSeek Flash low mechanical
+verification, Gemini 4 Neon medium black-box validation, and DeepSeek Flash
+max privacy review.
+
+## Preliminary evidence
+
+This evidence predates the final integrated snapshot. The release checklist
+remains open while implementation and independent checks run.
+
+- GitHub initially reported private vulnerability reporting as disabled. The
+  user authorized activation, and the same read-only API endpoint
+  then returned `enabled: true`. The license and policy implementer reproduced
+  the enabled state independently. No advisory was submitted.
+- Locked Cargo metadata reported `MIT OR Apache-2.0` for all three packages.
+  The MIT notice uses “VeilRAG contributors” as the copyright holder because
+  repository history does not identify a specific owner.
+- The locked, all-targets normal and build graph for CLI and core showed
+  `zeroize 1.9.2` as the sole external crate. It has no enabled optional
+  features. The graph contained no web, async or database runtimes.
+- A locked workspace build on Ubuntu 22.04 under WSL used the pinned Rust
+  version. The built CLI ran unprivileged under `unshare -n` with only
+  loopback and no IPv4 or IPv6 routes. Positive and wrong-check-letter
+  synthetic samples both exited 0 with complete coverage and produced one
+  and zero findings respectively. `strace -fqq -e trace=%network` recorded
+  zero network syscalls for each run. A separate socket-only control
+  produced a trace event. Private markers were absent from the scan streams,
+  and the synthetic input digests matched before and after each run.
+- On the Windows baseline, formatting, strict workspace Clippy, locked build,
+  427 workspace tests, all 17 corpus-quality tests and the i686 workspace
+  check passed.
+
+## Review and closure
+
+Final snapshot checks, independent comparison, independent review and hosted
+workflow evidence are pending. Scheduled auditing begins after the workflow
+reaches the default branch. Token usage, quota deltas and equivalent cost
+data are unavailable.
