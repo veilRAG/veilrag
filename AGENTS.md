@@ -46,6 +46,8 @@ Start every implementation PR description with the same three-to-five-sentence a
 
 At the end of every implementation run, including partial or blocked runs, tell the user what happened in their language. Lead with a short paragraph of three to five sentences. Describe what changed for the user, the main obstacle and how it was resolved or why it remains open. Include a concrete verification result and any remaining limitation or PR status. Mention an alternative or correction only if it affected the outcome. Use the actual evidence and never invent an obstacle. Keep detailed checklists and agent logs in the task record.
 
+At the end of the response (for both implementation runs and direct edits), include a clear, approachable explanation of what was done aimed at a recent computer science graduate with no prior work experience. Explain what changed, why it was needed, how the pieces fit together, and briefly clarify any unfamiliar industry tooling, architecture, or engineering jargon used.
+
 ## Every assigned agent
 
 If you detect context compaction, notify the coordinator at the first opportunity with `CONTEXT_COMPACTED`. Include the task IDs, snapshot, changed files, completed checks, outstanding work and any uncertainty. If you are implementing, leave the checkout intact and stop editing at a safe point for handoff. Never infer compaction from session length alone.
