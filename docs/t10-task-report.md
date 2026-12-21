@@ -56,6 +56,17 @@ remains open while implementation and independent checks run.
 - On the Windows baseline, formatting, strict workspace Clippy, locked build,
   427 workspace tests, all 17 corpus-quality tests and the i686 workspace
   check passed.
+- The initial dependency policy rejected the two path-only CLI dependencies
+  because Cargo represented them as wildcard requirements. Declaring their
+  existing `0.1.0` versions satisfied the policy without changing
+  `Cargo.lock`. At `0017638`, cargo-deny 0.22.3 passed all four checks,
+  cargo-audit 0.23.0 scanned all four locked packages successfully, and
+  actionlint 1.7.12 passed. The same snapshot passed locked Cargo metadata,
+  formatting, strict Clippy and all 427 workspace tests on Windows.
+- The bilingual documentation owner reproduced all v0.1.0 quick-start
+  commands against a fresh locked build. All 42 cases passed, covering both
+  languages, exit statuses 0 through 3, privacy, and unchanged inputs. Exit
+  4 is exercised by existing workspace tests.
 
 ## Review and closure
 
