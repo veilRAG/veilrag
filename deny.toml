@@ -1,0 +1,24 @@
+# cargo-deny configuration for VeilRAG (T10.4).
+# Run with cargo-deny 0.22.3: cargo deny --locked check
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "MIT",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = [
+    "https://github.com/rust-lang/crates.io-index",
+]
