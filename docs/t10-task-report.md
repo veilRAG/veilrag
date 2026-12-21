@@ -51,6 +51,8 @@ remains open while implementation and independent checks run.
   zero network syscalls for each run. A separate socket-only control
   produced a trace event. Private markers were absent from the scan streams,
   and the synthetic input digests matched before and after each run.
+  The optimized binary built with `cargo build --workspace --locked --release`
+  repeated both outcomes with zero network syscalls.
 - On the Windows baseline, formatting, strict workspace Clippy, locked build,
   427 workspace tests, all 17 corpus-quality tests and the i686 workspace
   check passed.
