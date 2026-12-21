@@ -1,6 +1,6 @@
 # Security Policy
 
-VeilRAG is a local, offline scanner for personal identifiers and secrets. We
+VeilRAG v0.1.0 is a local, offline scanner for personal identifiers. We
 welcome private reports of security vulnerabilities affecting this repository
 and its crates (`veilrag-core`, `veilrag-extract` and `veilrag-cli`).
 
