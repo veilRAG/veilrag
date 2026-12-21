@@ -7,6 +7,8 @@ use crate::text::{
     LimitKind, ParseError, ParseLimits, ParseResult, SegmentKind, SegmentSink, StructuredError,
 };
 
+/// Fixed charge for one escape checkpoint, independent of the target's
+/// pointer width. Parsers charge the same 32 logical bytes on every target.
 const LOGICAL_CHECKPOINT_BYTES: usize = 32;
 
 /// One committed decoded field and its mapping back to original source bytes.
@@ -95,7 +97,13 @@ struct MappingCheckpoint {
     source: Range<usize>,
 }
 
-const _: () = assert!(size_of::<MappingCheckpoint>() == LOGICAL_CHECKPOINT_BYTES);
+/// Physical size on this target: two `Range<usize>` pairs, so 32 bytes on
+/// 64-bit targets and 16 bytes on 32-bit targets. It must be nonzero and
+/// never exceed the logical charge, so physical allocation is bounded by
+/// the metadata budget whenever the slot count is clamped to that charge.
+const PHYSICAL_CHECKPOINT_BYTES: usize = size_of::<MappingCheckpoint>();
+const _: () =
+    assert!(PHYSICAL_CHECKPOINT_BYTES > 0 && PHYSICAL_CHECKPOINT_BYTES <= LOGICAL_CHECKPOINT_BYTES);
 
 pub(super) struct MappingSink<'a, 'b> {
     source: &'a str,
@@ -155,13 +163,19 @@ impl<'a, 'b> MappingSink<'a, 'b> {
         Ok(())
     }
 
+    /// Grows the checkpoint vector geometrically. The slot count is clamped
+    /// by the fixed logical charge (not the smaller physical size) and by
+    /// `max_checkpoints`, so five logical checkpoints cannot reserve eight
+    /// physical slots on a 32-bit target under a 160-byte budget. Because a
+    /// reserve may round the allocation up, recheck both the slot count and
+    /// the actual bytes afterwards and discard an over-large allocation.
     fn ensure_checkpoint_capacity(&mut self, required: usize) -> ParseResult {
         let checkpoints = &mut self.segment.checkpoints;
         let capacity = checkpoints.capacity();
         if capacity >= required {
             return Ok(());
         }
-        let max_capacity = (self.limits.max_metadata_bytes / size_of::<MappingCheckpoint>())
+        let max_capacity = (self.limits.max_metadata_bytes / LOGICAL_CHECKPOINT_BYTES)
             .min(self.limits.max_checkpoints);
         if required > max_capacity {
             return Err(ParseError::Limit(LimitKind::MetadataBytes));
@@ -170,13 +184,20 @@ impl<'a, 'b> MappingSink<'a, 'b> {
         checkpoints
             .try_reserve_exact(target - checkpoints.len())
             .map_err(|_| ParseError::Limit(LimitKind::Allocation))?;
-        if checkpoints.capacity() > max_capacity {
+        let physical_bytes = checkpoints
+            .capacity()
+            .checked_mul(PHYSICAL_CHECKPOINT_BYTES);
+        if checkpoints.capacity() > max_capacity
+            || physical_bytes.is_none_or(|bytes| bytes > self.limits.max_metadata_bytes)
+        {
             *checkpoints = Vec::new();
             return Err(ParseError::Limit(LimitKind::MetadataBytes));
         }
         Ok(())
     }
 
+    /// Charges the fixed 32 logical bytes per live checkpoint with overflow
+    /// checked arithmetic, then bounds the resulting physical allocation.
     fn charge_escape_metadata(&mut self, required: usize) -> ParseResult {
         let logical_bytes = required
             .checked_mul(LOGICAL_CHECKPOINT_BYTES)
@@ -325,7 +346,10 @@ mod tests {
     use std::error::Error;
     use std::rc::Rc;
 
-    use super::{LOGICAL_CHECKPOINT_BYTES, MappingCheckpoint, MappingSink, StructuredSegment};
+    use super::{
+        LOGICAL_CHECKPOINT_BYTES, MappingCheckpoint, MappingSink, PHYSICAL_CHECKPOINT_BYTES,
+        StructuredSegment,
+    };
     use crate::buffer::{DropObserver, GrowthObserver, ResetObserver};
     use crate::text::{
         InputEnd, LimitKind, ParseError, ParseLimits, SegmentKind, SegmentSink, StructuredError,
@@ -420,7 +444,13 @@ mod tests {
         );
         assert!(!segment.debug.contains("a\nb\u{e9}\u{1F600}"));
         assert!(!segment.debug.contains("12345678"));
-        assert_eq!(size_of::<MappingCheckpoint>(), LOGICAL_CHECKPOINT_BYTES);
+        // The production const assertion enforces 0 < physical <= 32 here;
+        // this keeps the observed size tied to the constant used by the sink.
+        assert_eq!(size_of::<MappingCheckpoint>(), PHYSICAL_CHECKPOINT_BYTES);
+        assert!(
+            segment.checkpoint_capacity * PHYSICAL_CHECKPOINT_BYTES
+                <= ParseLimits::default().max_metadata_bytes
+        );
         Ok(())
     }
 
@@ -442,22 +472,273 @@ mod tests {
 
     #[test]
     fn checkpoint_growth_is_geometric_and_clamped_to_exact_cap() -> Result<(), Box<dyn Error>> {
+        // On a 32-bit target five logical checkpoints could otherwise reserve
+        // eight 16-byte slots (128 bytes) under this 160-byte budget. Growth
+        // is clamped to the logical charge so the sequence is portable.
         let source = "\\n".repeat(6);
         let limits = ParseLimits {
             max_metadata_bytes: 5 * LOGICAL_CHECKPOINT_BYTES,
             ..ParseLimits::default()
         };
+        let max_capacity = limits.max_metadata_bytes / LOGICAL_CHECKPOINT_BYTES;
+        assert_eq!(max_capacity, 5);
         let mut consumer = |_: &StructuredSegment| Ok(());
         let mut sink = MappingSink::new(&source, limits, &mut consumer);
         sink.begin(SegmentKind::JsonString, 0)?;
         for (index, capacity) in [1, 2, 4, 4, 5].into_iter().enumerate() {
             sink.decoded('\n', index * 2..index * 2 + 2)?;
             assert_eq!(sink.segment.checkpoints.capacity(), capacity);
+            assert_eq!(sink.segment.checkpoints.len(), index + 1);
+            assert!(capacity <= max_capacity);
+            assert!(capacity * PHYSICAL_CHECKPOINT_BYTES <= limits.max_metadata_bytes);
+        }
+        // A sixth escape charges 6 * 32 = 192 logical bytes and is rejected.
+        assert_eq!(
+            sink.decoded('\n', 10..12),
+            Err(ParseError::Limit(LimitKind::MetadataBytes))
+        );
+        assert!(sink.segment.text.is_empty());
+        assert!(sink.segment.checkpoints.is_empty());
+        let capacity = sink.segment.checkpoints.capacity();
+        assert!(capacity <= max_capacity);
+        assert!(capacity * PHYSICAL_CHECKPOINT_BYTES <= limits.max_metadata_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn escape_metadata_boundaries_follow_fixed_logical_charge() -> Result<(), Box<dyn Error>> {
+        for (cap, allowed) in [
+            (0usize, 0usize),
+            (31, 0),
+            (32, 1),
+            (33, 1),
+            (63, 1),
+            (64, 2),
+        ] {
+            let limits = ParseLimits {
+                max_metadata_bytes: cap,
+                ..ParseLimits::default()
+            };
+            let source = "\\n".repeat(allowed + 1);
+            let mut consumer = |_: &StructuredSegment| Ok(());
+            let mut sink = MappingSink::new(&source, limits, &mut consumer);
+            sink.begin(SegmentKind::JsonString, 0)?;
+            for index in 0..allowed {
+                sink.decoded('\n', index * 2..index * 2 + 2)?;
+                let capacity = sink.segment.checkpoints.capacity();
+                assert!(capacity > index);
+                assert!(capacity <= cap / LOGICAL_CHECKPOINT_BYTES);
+                assert!(capacity <= limits.max_checkpoints);
+                assert!(capacity * PHYSICAL_CHECKPOINT_BYTES <= cap);
+            }
+            assert_eq!(
+                sink.decoded('\n', allowed * 2..allowed * 2 + 2),
+                Err(ParseError::Limit(LimitKind::MetadataBytes))
+            );
+            assert!(sink.segment.text.is_empty());
+            assert!(sink.segment.checkpoints.is_empty());
+            let capacity = sink.segment.checkpoints.capacity();
+            assert!(capacity <= cap / LOGICAL_CHECKPOINT_BYTES);
+            assert!(capacity * PHYSICAL_CHECKPOINT_BYTES <= cap);
+            assert_eq!(sink.end(source.len()), Err(ParseError::InvalidMapping));
+            drop(sink);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_reserve_is_clamped_to_logical_and_physical_bounds() -> Result<(), Box<dyn Error>>
+    {
+        for (metadata, checkpoints, max_capacity) in [
+            (0usize, 8usize, 0usize),
+            (31, 8, 0),
+            (32, 8, 1),
+            (33, 8, 1),
+            (63, 8, 1),
+            (64, 8, 2),
+            (160, 8, 5),
+            (160, 3, 3),
+            (4 * 1024 * 1024, 3, 3),
+        ] {
+            let limits = ParseLimits {
+                max_metadata_bytes: metadata,
+                max_checkpoints: checkpoints,
+                ..ParseLimits::default()
+            };
+            let mut consumer = |_: &StructuredSegment| Ok(());
+            let mut sink = MappingSink::new("", limits, &mut consumer);
+            let by_metadata = metadata / LOGICAL_CHECKPOINT_BYTES;
+            assert_eq!(max_capacity, by_metadata.min(checkpoints));
+            for required in 1..=max_capacity {
+                sink.ensure_checkpoint_capacity(required)?;
+                let capacity = sink.segment.checkpoints.capacity();
+                assert!(capacity >= required);
+                assert!(capacity <= max_capacity);
+                assert!(capacity <= by_metadata);
+                assert!(capacity <= checkpoints);
+                assert!(capacity * PHYSICAL_CHECKPOINT_BYTES <= metadata);
+            }
+            if max_capacity < checkpoints {
+                assert_eq!(
+                    sink.ensure_checkpoint_capacity(max_capacity + 1),
+                    Err(ParseError::Limit(LimitKind::MetadataBytes))
+                );
+            }
+            let capacity = sink.segment.checkpoints.capacity();
+            assert!(capacity <= max_capacity);
+            assert!(capacity * PHYSICAL_CHECKPOINT_BYTES <= metadata);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn five_escapes_map_to_original_source_and_sixth_is_rejected() -> Result<(), Box<dyn Error>> {
+        let source = "\\n".repeat(6);
+        let limits = ParseLimits {
+            max_metadata_bytes: 5 * LOGICAL_CHECKPOINT_BYTES,
+            ..ParseLimits::default()
+        };
+        let queries = (0..5).map(|index| index..index + 1).collect::<Vec<_>>();
+        let observed = RefCell::new(Vec::new());
+        let mut consumer = |segment: &StructuredSegment| -> Result<(), StructuredError> {
+            observed
+                .borrow_mut()
+                .push(observe_segment(segment, &queries));
+            Ok(())
+        };
+        let mut sink = MappingSink::new(&source, limits, &mut consumer);
+        sink.begin(SegmentKind::JsonString, 0)?;
+        for index in 0..5 {
+            sink.decoded('\n', index * 2..index * 2 + 2)?;
+        }
+        sink.end(10)?;
+        drop(sink);
+        let observed = observed.into_inner();
+        let segment = observed.first().ok_or("missing committed segment")?;
+        assert_eq!(segment.text, "\n\n\n\n\n");
+        assert_eq!(segment.source, 0..10);
+        assert_eq!(segment.checkpoints, 5);
+        assert!(segment.checkpoint_capacity <= 5);
+        assert!(
+            segment.checkpoint_capacity * PHYSICAL_CHECKPOINT_BYTES <= limits.max_metadata_bytes
+        );
+        assert_eq!(
+            segment.queries,
+            (0..5)
+                .map(|index| (index..index + 1, Some(index * 2..index * 2 + 2)))
+                .collect::<Vec<_>>()
+        );
+        assert!(!segment.debug.contains("\n\n\n\n\n"));
+
+        let resets = Rc::new(RefCell::new(Vec::<(usize, bool)>::new()));
+        let reset_log = Rc::clone(&resets);
+        let reset_observer: ResetObserver = Box::new(move |bytes: &[u8]| {
+            reset_log
+                .borrow_mut()
+                .push((bytes.len(), bytes.iter().all(|byte| *byte == 0)));
+        });
+        let commits = RefCell::new(0usize);
+        let mut consumer = |_: &StructuredSegment| -> Result<(), StructuredError> {
+            *commits.borrow_mut() += 1;
+            Ok(())
+        };
+        let mut sink = MappingSink::new(&source, limits, &mut consumer);
+        sink.set_buffer_observers(None, None, Some(reset_observer));
+        sink.begin(SegmentKind::JsonString, 0)?;
+        for index in 0..5 {
+            sink.decoded('\n', index * 2..index * 2 + 2)?;
         }
         assert_eq!(
             sink.decoded('\n', 10..12),
             Err(ParseError::Limit(LimitKind::MetadataBytes))
         );
+        assert_eq!(sink.end(12), Err(ParseError::InvalidMapping));
+        assert!(sink.segment.text.is_empty());
+        assert!(sink.segment.checkpoints.is_empty());
+        let capacity = sink.segment.checkpoints.capacity();
+        assert!(capacity <= 5);
+        assert!(capacity * PHYSICAL_CHECKPOINT_BYTES <= limits.max_metadata_bytes);
+        drop(sink);
+        assert_eq!(*commits.borrow(), 0);
+        let resets = resets.borrow();
+        assert!(resets.iter().any(|&(len, zeroed)| len == 5 && zeroed));
+        assert!(resets.iter().all(|&(_, zeroed)| zeroed));
+        Ok(())
+    }
+
+    #[test]
+    fn max_checkpoints_still_caps_escapes_and_clamps_growth() -> Result<(), Box<dyn Error>> {
+        let source = "\\n".repeat(4);
+        let limits = ParseLimits {
+            max_checkpoints: 3,
+            ..ParseLimits::default()
+        };
+        let queries = [0..1, 1..2, 2..3, 0..3];
+        let observed = RefCell::new(Vec::new());
+        let mut consumer = |segment: &StructuredSegment| -> Result<(), StructuredError> {
+            observed
+                .borrow_mut()
+                .push(observe_segment(segment, &queries));
+            Ok(())
+        };
+        let mut sink = MappingSink::new(&source, limits, &mut consumer);
+        sink.begin(SegmentKind::JsonString, 0)?;
+        for index in 0..3 {
+            sink.decoded('\n', index * 2..index * 2 + 2)?;
+            let capacity = sink.segment.checkpoints.capacity();
+            assert!(capacity <= 3);
+            assert!(capacity * PHYSICAL_CHECKPOINT_BYTES <= limits.max_metadata_bytes);
+        }
+        sink.end(6)?;
+        assert_eq!(sink.decoded('\n', 6..8), Err(ParseError::InvalidMapping));
+        drop(sink);
+        let observed = observed.into_inner();
+        let segment = observed.first().ok_or("missing committed segment")?;
+        assert_eq!(segment.checkpoints, 3);
+        assert!(segment.checkpoint_capacity <= 3);
+        assert_eq!(
+            segment.queries,
+            vec![
+                (0..1, Some(0..2)),
+                (1..2, Some(2..4)),
+                (2..3, Some(4..6)),
+                (0..3, Some(0..6)),
+            ]
+        );
+
+        let limited = ParseLimits {
+            max_checkpoints: 2,
+            ..ParseLimits::default()
+        };
+        let mut consumer = |_: &StructuredSegment| Ok(());
+        let mut sink = MappingSink::new(&source, limited, &mut consumer);
+        sink.begin(SegmentKind::JsonString, 0)?;
+        sink.decoded('\n', 0..2)?;
+        sink.decoded('\n', 2..4)?;
+        assert_eq!(
+            sink.decoded('\n', 4..6),
+            Err(ParseError::Limit(LimitKind::Checkpoints))
+        );
+        assert!(sink.segment.text.is_empty());
+        assert!(sink.segment.checkpoints.is_empty());
+        assert!(sink.segment.checkpoints.capacity() <= 2);
+        assert!(
+            sink.segment.checkpoints.capacity() * PHYSICAL_CHECKPOINT_BYTES
+                <= limited.max_metadata_bytes
+        );
+
+        let zero = ParseLimits {
+            max_checkpoints: 0,
+            ..ParseLimits::default()
+        };
+        let mut consumer = |_: &StructuredSegment| Ok(());
+        let mut sink = MappingSink::new(&source, zero, &mut consumer);
+        sink.begin(SegmentKind::JsonString, 0)?;
+        assert_eq!(
+            sink.decoded('\n', 0..2),
+            Err(ParseError::Limit(LimitKind::Checkpoints))
+        );
+        assert_eq!(sink.segment.checkpoints.capacity(), 0);
         Ok(())
     }
 
@@ -693,7 +974,8 @@ mod tests {
             assert_eq!(segment.text_capacity, first.text_capacity);
             assert_eq!(segment.checkpoints, 1);
             assert_eq!(segment.checkpoint_capacity, 1);
-            assert!(segment.checkpoint_capacity * size_of::<MappingCheckpoint>() <= 32);
+            assert!(segment.checkpoint_capacity * PHYSICAL_CHECKPOINT_BYTES <= 32);
+            assert!(segment.checkpoint_capacity <= 32 / LOGICAL_CHECKPOINT_BYTES);
         }
         let growths = growths.borrow();
         assert!(!growths.is_empty());
