@@ -6,7 +6,7 @@
 
 Detecta información sensible en local hoy; el saneamiento, la verificación de integridad con manifiestos SHA-256 y la trazabilidad de datos en IA están planificados para versiones posteriores, todo diseñado para ejecutarse en local sin APIs externas ni telemetría.
 
-> 🚧 **Pre-`v0.1.0`** — La CLI local `veilrag scan` implementa el alcance de análisis de texto y formatos estructurados de `v0.1.0` para archivos y directorios UTF-8 de texto/Markdown (`.txt`, `.md`), CSV, JSON y dotenv, con nueve detectores validados de PII española/UE y el contrato de salida `--fail-on` / `--allow-incomplete`. El endurecimiento de la versión y los controles de seguridad y publicación de `T10` aún se están añadiendo (no se afirma aquí un resultado de CI alojada); las capacidades de `v0.2.0+` siguen planificadas.
+> 🚧 **Pre-`v0.1.0`** — La CLI local `veilrag scan` analiza archivos y directorios con texto UTF-8, Markdown, CSV, JSON y dotenv. Incluye nueve detectores de PII de España y la UE y el contrato de salida `--fail-on` / `--allow-incomplete`.
 
 ---
 
@@ -85,7 +85,7 @@ Invocación: `veilrag scan ./documentos --target-ai "soporte-rag-v1" --output ./
 Para publicar primero una base pequeña, auditada y bien probada, **`v0.1.0`** se centra estrictamente en:
 - Binario único CLI en Rust + formatos de texto plano/estructurado (`.txt`, `.md`, `.csv`, `.json`, `.env`) — implementado en la pre-release.
 - Detectores validados de PII española y europea común (`DNI/NIE`, `CIF` de entidad, NIF personal numérico `K/L/M`, `IBAN`, `NUSS`, tarjetas `Luhn`, teléfonos ES, emails) — implementados en la pre-release.
-- Códigos de salida documentados y corpus sintético reproducible (`tests/corpus/`) — implementados. El endurecimiento de versión `T10` en curso está añadiendo los textos de licencia dual, `SECURITY.md`, `THREAT_MODEL.md`, `deny.toml`/`cargo-deny` en pull requests, `cargo-audit` programado y comprobaciones del árbol de dependencias y de ejecución offline. La configuración de CI cubre formato, Clippy, compilaciones/pruebas con `--locked` y calidad del corpus; los resultados de CI alojada no se afirman aquí.
+- Códigos de salida documentados y corpus sintético reproducible (`tests/corpus/`). Los resultados de las comprobaciones de publicación están en el [registro de T10](docs/t10-task-report.md).
 
 ---
 
@@ -150,7 +150,7 @@ El orden de severidad es `low < medium < high < critical`. Los niveles aceptan m
 | :--- | :---: | :---: |
 | CLI + texto plano/estructurado (`.txt`, `.md`, `.csv`, `.json`, `.env`) | ✅ Implementado (pre-release) | `v0.1.0` |
 | Detectores validados de PII española/UE (`common/` + `spain/`) | ✅ Implementado (pre-release) | `v0.1.0` |
-| Textos de licencia, `SECURITY.md`, modelo de amenazas STRIDE, `cargo-deny`, `cargo-audit` programado y comprobaciones offline | 🚧 En desarrollo | `v0.1.0` |
+| Textos de licencia, `SECURITY.md`, modelo de amenazas STRIDE, `cargo-deny`, `cargo-audit` programado y comprobaciones sin red | Consulta los [resultados](docs/t10-task-report.md) | `v0.1.0` |
 | Secretos técnicos, entropía de Shannon y heurísticas Art. 9 RGPD | 📋 Planificado | `v0.2.0` |
 | Saneamiento y seudonimización Pre-RAG (`sanitize --output-dir`) | 📋 Planificado | `v0.2.0` |
 | Manifiestos SHA-256 (linaje *declarado*) y subcomando `verify` | 📋 Planificado | `v0.2.0` |
@@ -184,13 +184,13 @@ El orden de severidad es `low < medium < high < critical`. Los niveles aceptan m
 
 ## Controles de seguridad y cadena de suministro
 
-*Estado: los controles siguientes están implementados en la pre-release `v0.1.0` salvo que se indiquen como planificados o en curso. Los controles de endurecimiento `T10` aún se están añadiendo; no se afirma aquí un resultado de CI alojada.*
+*Los controles de esta sección se aplican a la pre-release `v0.1.0` salvo aquellos marcados como planificados.*
 
 - **Seguridad de memoria y límites:** Implementado con `#![forbid(unsafe_code)]` (para nuestros crates; las dependencias transitivas se revisan aparte) y `#![deny(clippy::unwrap_used, clippy::expect_used)]`, además de lints del workspace que deniegan `panic`, `todo`, `unimplemented` y `dbg_macro`.
 - **Análisis acotado y límites de recursos:** Implementado sin motor de expresiones regulares mediante análisis acotados explícitos y límites de bytes, candidatos, resultados, anidamiento/segmentos/escapes/bytes decodificados/metadatos/asignación JSON y recorrido; el trabajo agotado se informa como incompleto en lugar de omitirse en silencio.
 - **Higiene de RAM, logs y metadatos:** Implementado el borrado con `zeroize` de los buffers extraídos y temporales controlados por la aplicación al liberarse (la paginación del SO, los movimientos del compilador y las copias realizadas por llamadores o código de terceros siguen siendo riesgos residuales); la salida del escáner solo contiene recuentos y nunca imprime identificadores en bruto, texto coincidente ni rutas escaneadas. Las opciones de redacción de rutas siguen planificadas para `v0.2.0`.
 - **Defensa ante documentos maliciosos (`v0.3.0`–`v0.4.0`):** Planificadas la validación por *magic bytes*, la descompresión acotada (`.take()`, límites de ratio/tamaño acumulado, bloqueo de *Zip Slip*) y los procesos *worker* aislados para extractores.
-- **Cadena de suministro:** Están implementados `Cargo.lock` commiteado, `rust-toolchain.toml` fijado, compilaciones y pruebas con `--locked` y un registro de dependencias directas (`DEPENDENCIES.md`). El endurecimiento `T10` en curso está añadiendo `deny.toml`/`cargo-deny` en pull requests, un flujo programado de `cargo-audit` y comprobaciones del árbol de dependencias y de ejecución offline; las releases con `cargo-auditable`, los SBOM CycloneDX y las *GitHub Artifact Attestations* siguen planificados para `v1.0.0`.
+- **Cadena de suministro.** CI usa la versión fijada de Rust y el `Cargo.lock` del repositorio, ejecuta `cargo-deny` en los pull requests y configura ejecuciones diarias y manuales de `cargo-audit`. La ejecución programada usa la rama por defecto. Las publicaciones con `cargo-auditable`, los SBOM CycloneDX y las certificaciones de artefactos de GitHub siguen planificadas para `v1.0.0`.
 
 ### Política de dependencias
 
@@ -199,7 +199,7 @@ Toda dependencia directa requiere:
 - Revisión de licencia y estado de mantenimiento.
 - Revisión de dependencias transitivas y código ejecutado en compilación (`build.rs` / macros procedurales).
 - Features innecesarias desactivadas (`default-features = false`).
-- Monitorización continua de avisos de seguridad (`cargo-deny` / `cargo-audit`; los flujos de `T10` están en curso).
+- Comprobación de avisos de seguridad con `cargo-deny` y `cargo-audit`.
 
 ---
 
@@ -240,6 +240,6 @@ Las comprobaciones locales del corpus sintético se ejecutan con `cargo test -p 
 
 ## Contribuciones y licencia
 
-- Las guías de contribución (`CONTRIBUTING.md`) siguen planificadas. El endurecimiento de `v0.1.0` (`T10`) está añadiendo `SECURITY.md` con divulgación privada de vulnerabilidades mediante GitHub Private Vulnerability Reporting; no incluyas datos personales reales, credenciales activas ni secretos en los informes.
-- **Núcleo Open-Source (`veilrag-core`, `veilrag-extract`, `veilrag-cli`; `veilrag-web` planificado):** Doble licencia **MIT OR Apache-2.0**, coherente con los metadatos de Cargo; los textos `LICENSE-MIT` y `LICENSE-APACHE` se están añadiendo en el endurecimiento `T10`.
+- Sigue la [política de seguridad](SECURITY.md) para informar de vulnerabilidades en privado. Usa datos sintéticos en los informes. Las guías de contribución siguen planificadas.
+- Las crates de código abierto usan la licencia dual **MIT OR Apache-2.0**, tal como figura en los metadatos de Cargo. Consulta [MIT](LICENSE-MIT) y [Apache-2.0](LICENSE-APACHE).
 - **Plataforma Comercial:** Licencia comercial propietaria en repositorio privado independiente.

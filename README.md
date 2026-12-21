@@ -6,7 +6,7 @@
 
 Detect sensitive information locally today; sanitization, SHA-256 manifest verification and AI data-lineage tracking are planned for later releases—all designed to run locally without external APIs or telemetry.
 
-> 🚧 **Pre-`v0.1.0`** — The local `veilrag scan` CLI implements the `v0.1.0` text/structured scan scope for UTF-8 text/Markdown (`.txt`, `.md`), CSV, JSON and dotenv files and directories, with nine validated Spanish/EU PII detectors and the `--fail-on` / `--allow-incomplete` exit contract. Release hardening and `T10` security/release controls are still being added (hosted CI results are not claimed here); `v0.2.0+` capabilities remain planned.
+> 🚧 **Pre-`v0.1.0`** — The local `veilrag scan` CLI scans UTF-8 text, Markdown, CSV, JSON and dotenv files and directories. It includes nine Spanish/EU PII detectors and the `--fail-on` / `--allow-incomplete` exit contract.
 
 ---
 
@@ -85,7 +85,7 @@ Invocation: `veilrag scan ./documents --target-ai "support-rag-v1" --output ./ma
 To ship a small, audited, well-tested foundation first, **`v0.1.0`** focuses strictly on:
 - Single-binary Rust CLI + plain/structured text formats (`.txt`, `.md`, `.csv`, `.json`, `.env`) — implemented in the pre-release.
 - Validated Spanish & common European PII detectors (`DNI/NIE`, entity `CIF`, personal numeric `K/L/M` NIF, `IBAN`, `NUSS`, `Luhn` cards, ES phones, emails) — implemented in the pre-release.
-- Documented exit codes and reproducible synthetic corpus (`tests/corpus/`) — implemented. The in-progress `T10` release hardening is adding the dual license texts, `SECURITY.md`, `THREAT_MODEL.md`, `deny.toml`/`cargo-deny` on pull requests, scheduled `cargo-audit`, and dependency-tree/offline-run checks. CI configuration covers formatting, Clippy, locked builds/tests and corpus quality; hosted CI results are not claimed here.
+- Documented exit codes and a reproducible synthetic corpus (`tests/corpus/`). Release check results are tracked in the [T10 task record](docs/t10-task-report.md).
 
 ---
 
@@ -150,7 +150,7 @@ Detector severities, ordered lowest to highest (`low < medium < high < critical`
 | :--- | :---: | :---: |
 | CLI + plain/structured text (`.txt`, `.md`, `.csv`, `.json`, `.env`) | ✅ Implemented (pre-release) | `v0.1.0` |
 | Validated Spanish/EU PII detectors (`common/` + `spain/`) | ✅ Implemented (pre-release) | `v0.1.0` |
-| License texts, `SECURITY.md`, STRIDE threat model, `cargo-deny`, scheduled `cargo-audit` and offline checks | 🚧 In progress | `v0.1.0` |
+| License texts, `SECURITY.md`, STRIDE threat model, `cargo-deny`, scheduled `cargo-audit` and offline checks | See the [release check results](docs/t10-task-report.md) | `v0.1.0` |
 | Technical secrets, Shannon entropy & GDPR Art. 9 heuristics | 📋 Planned | `v0.2.0` |
 | Pre-RAG sanitization & pseudonymization (`sanitize --output-dir`) | 📋 Planned | `v0.2.0` |
 | SHA-256 manifests (*declared* lineage) & `verify` subcommand | 📋 Planned | `v0.2.0` |
@@ -184,13 +184,13 @@ Detector severities, ordered lowest to highest (`low < medium < high < critical`
 
 ## Security & Supply Chain Controls
 
-*Status: controls below are implemented in the `v0.1.0` pre-release unless marked planned or in progress. The `T10` release-hardening controls are still being added; hosted CI results are not claimed here.*
+*Controls in this section apply to the `v0.1.0` pre-release unless marked planned.*
 
 - **Memory safety & bounds:** Implemented with `#![forbid(unsafe_code)]` (for our crates; transitive crates are reviewed separately) and `#![deny(clippy::unwrap_used, clippy::expect_used)]`, plus workspace lints denying `panic`, `todo`, `unimplemented` and `dbg_macro`.
 - **Bounded parsing & resource limits:** Implemented without a regex engine through explicit bounded scans and byte, candidate, result, JSON nesting/segment/escape/decoded-byte/metadata/allocation and traversal limits; exhausted work is reported as incomplete rather than silently skipped.
 - **RAM, logs & metadata hygiene:** Implemented `zeroize` wiping of application-controlled extracted and scratch buffers on drop (OS paging, compiler moves and copies made by callers or third-party code remain residual risks); scanner output is count-only and never prints raw identifiers, matched text or scanned paths. Path-redaction options remain planned for `v0.2.0`.
 - **Hostile document defenses (`v0.3.0`–`v0.4.0`):** Planned magic-byte validation, bounded decompression (`.take()`, ratio/total-size caps, Zip Slip rejection), and isolated extractor worker processes.
-- **Supply chain controls:** Committed `Cargo.lock`, pinned `rust-toolchain.toml`, `--locked` builds and tests, and a direct-dependency record (`DEPENDENCIES.md`) are implemented. The in-progress `T10` hardening is adding `deny.toml`/`cargo-deny` on pull requests, a scheduled `cargo-audit` workflow, and release dependency-tree and offline-run checks; `cargo-auditable` releases, CycloneDX SBOMs and GitHub Artifact Attestations remain planned for `v1.0.0`.
+- **Supply chain controls.** CI uses the pinned Rust toolchain and committed `Cargo.lock`, runs `cargo-deny` on pull requests, and configures daily and manual `cargo-audit` runs. The scheduled job runs from the default branch. `cargo-auditable` releases, CycloneDX SBOMs and GitHub Artifact Attestations remain planned for `v1.0.0`.
 
 ### Dependency Policy
 
@@ -199,7 +199,7 @@ Every direct dependency requires:
 - A license and maintenance review.
 - A review of transitive dependencies and build-time code (`build.rs` / proc-macros).
 - Unnecessary features disabled (`default-features = false`).
-- Continuous advisory monitoring (`cargo-deny` / `cargo-audit`; the `T10` workflows are in progress).
+- Advisory checks with `cargo-deny` and `cargo-audit`.
 
 ---
 
@@ -240,6 +240,6 @@ Local synthetic-corpus checks are executable with `cargo test -p veilrag-cli --l
 
 ## Contributing & License
 
-- Contribution guidelines (`CONTRIBUTING.md`) remain planned. `v0.1.0` hardening (`T10`) is adding `SECURITY.md` with private vulnerability reporting through GitHub Private Vulnerability Reporting; never include real personal data, live credentials or secrets in reports.
-- **Open-Source Core (`veilrag-core`, `veilrag-extract`, `veilrag-cli`; `veilrag-web` planned):** Dual-licensed under **MIT OR Apache-2.0**, matching the Cargo metadata; `LICENSE-MIT` and `LICENSE-APACHE` texts are being added in the `T10` hardening.
+- Follow the [security policy](SECURITY.md) for private vulnerability reporting. Use synthetic data in reports. Contribution guidelines remain planned.
+- The open-source crates use the dual license **MIT OR Apache-2.0**, matching the Cargo metadata. See [MIT](LICENSE-MIT) and [Apache-2.0](LICENSE-APACHE).
 - **Commercial Platform:** Proprietary license in a separate private repository.
