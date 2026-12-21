@@ -11,8 +11,8 @@ name = "veilrag"
 path = "src/main.rs"
 
 [dependencies]
-veilrag-core = { path = "../veilrag-core" }
-veilrag-extract = { path = "../veilrag-extract" }
+veilrag-core = { path = "../veilrag-core", version = "0.1.0" }
+veilrag-extract = { path = "../veilrag-extract", version = "0.1.0" }
 
 [lints]
 workspace = true

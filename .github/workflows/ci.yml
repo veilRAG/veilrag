@@ -73,7 +73,7 @@ jobs:
 
   deny:
     name: Dependency Policy (cargo-deny)
-    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
