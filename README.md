@@ -4,9 +4,9 @@
 
 > **A privacy-first, offline PII and secrets scanner built in Rust for secure RAG and AI data pipelines.**
 
-Detect sensitive information, sanitize documents, verify integrity with SHA-256 manifests, and track what data reaches your AI systems—locally, without external APIs or telemetry.
+Detect sensitive information locally today; sanitization, SHA-256 manifest verification and AI data-lineage tracking are planned for later releases—all designed to run locally without external APIs or telemetry.
 
-> 🚧 **Pre-`v0.1.0`** — The local `veilrag scan` CLI is executable for UTF-8 text/Markdown (`.txt`, `.md`), CSV, JSON and dotenv files and directories, including the `--fail-on` and `--allow-incomplete` exit contract; independent review, release hardening and remaining checklist items are still in progress.
+> 🚧 **Pre-`v0.1.0`** — The local `veilrag scan` CLI implements the `v0.1.0` text/structured scan scope for UTF-8 text/Markdown (`.txt`, `.md`), CSV, JSON and dotenv files and directories, with nine validated Spanish/EU PII detectors and the `--fail-on` / `--allow-incomplete` exit contract. Release hardening and `T10` security/release controls are still being added (hosted CI results are not claimed here); `v0.2.0+` capabilities remain planned.
 
 ---
 
@@ -37,6 +37,8 @@ veilrag sanitize ./documents --output-dir ./sanitized --manifest ./manifest.json
 veilrag verify ./manifest.json --source ./documents
 ```
 
+Build the pre-release binary with `cargo build --workspace --locked`; the `veilrag` examples assume the resulting binary is on your `PATH` (for example `target/debug/veilrag`, `.exe` on Windows). The `v0.2.0` examples below are planned interfaces and are not available in `v0.1.0`.
+
 `scan` accepts exactly one non-empty path and supports `--fail-on LEVEL`, `--fail-on=LEVEL`, `--allow-incomplete`, and `-h`/`--help`. Levels are ASCII case-insensitive (`low`, `medium`, `high` or `critical`); an unknown or missing level exits `2` without scanning. Options may appear before or after the single path, and `--` ends option parsing before a path that starts with `-`.
 
 ### Supported Inputs, Coverage and Output
@@ -50,7 +52,7 @@ Structured files are processed field by field. If a syntax error or structured r
 
 Output is privacy-safe: stdout contains only summary counts and `Status` (`COMPLETE` or `INCOMPLETE`), while stderr contains only fixed warnings and diagnostics. Neither stream prints raw identifiers, matched text or scanned paths. `CIF`, `NIF` and `NUSS` summary rows appear only when their count is nonzero; the other finding rows remain present, including zero counts.
 
-### Example Output *(Illustrative — `v0.3.0`+ rich-document scope)*
+### Example Output *(Illustrative only — planned `v0.2.0`+ flags and `v0.3.0`+ rich-document scope; not produced by the current `v0.1.0` CLI)*
 
 Invocation: `veilrag scan ./documents --target-ai "support-rag-v1" --output ./manifest.json --fail-on high`
 
@@ -81,9 +83,9 @@ Invocation: `veilrag scan ./documents --target-ai "support-rag-v1" --output ./ma
 ### First Release Scope (`v0.1.0`)
 
 To ship a small, audited, well-tested foundation first, **`v0.1.0`** focuses strictly on:
-- Single-binary Rust CLI + plain/structured text formats (`.txt`, `.md`, `.csv`, `.json`, `.env`).
-- Validated Spanish & common European PII detectors (`DNI/NIE`, entity `CIF`, personal numeric `K/L/M` NIF, `IBAN`, `NUSS`, `Luhn` cards, ES phones, emails).
-- Documented exit codes, reproducible synthetic corpus (`tests/corpus/`), `THREAT_MODEL.md`, `SECURITY.md`, and CI (`cargo test`, `clippy`, `cargo-deny`, `cargo-audit`).
+- Single-binary Rust CLI + plain/structured text formats (`.txt`, `.md`, `.csv`, `.json`, `.env`) — implemented in the pre-release.
+- Validated Spanish & common European PII detectors (`DNI/NIE`, entity `CIF`, personal numeric `K/L/M` NIF, `IBAN`, `NUSS`, `Luhn` cards, ES phones, emails) — implemented in the pre-release.
+- Documented exit codes and reproducible synthetic corpus (`tests/corpus/`) — implemented. The in-progress `T10` release hardening is adding the dual license texts, `SECURITY.md`, `THREAT_MODEL.md`, `deny.toml`/`cargo-deny` on pull requests, scheduled `cargo-audit`, and dependency-tree/offline-run checks. CI configuration covers formatting, Clippy, locked builds/tests and corpus quality; hosted CI results are not claimed here.
 
 ---
 
@@ -138,16 +140,17 @@ Detector severities, ordered lowest to highest (`low < medium < high < critical`
 
 ---
 
-## Planned Capabilities
+## Capabilities & Status
 
 *Status: ✅ Implemented · 🚧 In progress · 📋 Planned · 🔬 Experimental*
 
-### Open-Source Core *(Planned — `Apache-2.0` / `MIT`)*
+### Open-Source Core *(`MIT OR Apache-2.0`)*
 
 | Capability | Status | Target Version |
 | :--- | :---: | :---: |
-| CLI + plain/structured text (`.txt`, `.md`, `.csv`, `.json`, `.env`) | 🚧 In progress | `v0.1.0` |
-| Validated Spanish/EU PII detectors (`common/` + `spain/`) | 🚧 In progress | `v0.1.0` |
+| CLI + plain/structured text (`.txt`, `.md`, `.csv`, `.json`, `.env`) | ✅ Implemented (pre-release) | `v0.1.0` |
+| Validated Spanish/EU PII detectors (`common/` + `spain/`) | ✅ Implemented (pre-release) | `v0.1.0` |
+| License texts, `SECURITY.md`, STRIDE threat model, `cargo-deny`, scheduled `cargo-audit` and offline checks | 🚧 In progress | `v0.1.0` |
 | Technical secrets, Shannon entropy & GDPR Art. 9 heuristics | 📋 Planned | `v0.2.0` |
 | Pre-RAG sanitization & pseudonymization (`sanitize --output-dir`) | 📋 Planned | `v0.2.0` |
 | SHA-256 manifests (*declared* lineage) & `verify` subcommand | 📋 Planned | `v0.2.0` |
@@ -170,33 +173,33 @@ Detector severities, ordered lowest to highest (`low < medium < high < critical`
 
 ## Detection Categories
 
-1. **Personal Data:** Spanish DNI/NIE (mod-23), entity NIF/CIF (mod-10), personal numeric K/L/M NIF (mod-23), Spanish phone numbers, email addresses.
-2. **Financial & Employment Data:** Spanish/EU IBAN (ISO 7064 mod-97), NUSS (mod-97), payment cards (Luhn), payroll/salary contextual indicators.
-3. **GDPR Special Categories (Art. 9 contextual heuristics):** Health/medical indicators, union membership, genetic/biometric references.
-4. **Technical Secrets:** API keys & tokens (OpenAI, Anthropic, AWS, Stripe, GitHub, JWT, PEM private keys, connection strings) + Shannon entropy scoring.
+1. **Personal Data (`v0.1.0`, implemented):** Spanish DNI/NIE (mod-23), entity NIF/CIF (mod-10), personal numeric K/L/M NIF (mod-23), Spanish phone numbers, email addresses.
+2. **Financial & Employment Data (`v0.1.0`, implemented subset):** Spanish/EU IBAN (ISO 7064 mod-97), NUSS (mod-97), payment cards (Luhn). Payroll/salary contextual indicators are planned for `v0.2.0`.
+3. **GDPR Special Categories (Art. 9 contextual heuristics — planned for `v0.2.0`):** Health/medical indicators, union membership, genetic/biometric references.
+4. **Technical Secrets (planned for `v0.2.0`):** API keys & tokens (OpenAI, Anthropic, AWS, Stripe, GitHub, JWT, PEM private keys, connection strings) + Shannon entropy scoring.
 
 > **Terminology note (AEPD / GDPR):** Replacing detected identifiers such as `[DNI_1]` performs **sanitization and pseudonymization**, not legally guaranteed anonymization, because indirect identifiers may remain in surrounding text. See [docs/compliance-mapping.md](docs/compliance-mapping.md).
 
 ---
 
-## Planned Security & Supply Chain Controls
+## Security & Supply Chain Controls
 
-*All controls below are architectural requirements planned to be implemented and enforced progressively from `v0.1.0` onward:*
+*Status: controls below are implemented in the `v0.1.0` pre-release unless marked planned or in progress. The `T10` release-hardening controls are still being added; hosted CI results are not claimed here.*
 
-- **Memory safety & bounds:** `veilrag-core` planned with `#![forbid(unsafe_code)]` (covering our own crate; transitive crates audited separately) and `#![deny(clippy::unwrap_used, clippy::expect_used)]`.
-- **Bounded regex execution:** Planned on Rust's `regex` engine without exponential backtracking (`O(m × n)` for single matches, `O(m × n²)` for certain iterative operations), paired with explicit input-size and iteration limits to mitigate DoS.
-- **RAM, logs & metadata hygiene:** Planned `zeroize` wiping of application-controlled buffers (acknowledging OS swap, stack moves, and third-party parser copies as residual risks); no plaintext PII in logs; explicit separation between content findings and file paths/metadata (with planned path-redaction options).
-- **Hostile document defenses (`v0.3.0`–`v0.4.0`):** Magic-byte validation, bounded decompression (`.take()`, ratio/total-size caps, Zip Slip rejection), and isolated extractor worker processes.
-- **Supply chain controls:** Committed `Cargo.lock`, `--locked` builds, `rust-toolchain.toml`, `cargo-deny`, scheduled `cargo-audit`, `cargo-auditable` releases, CycloneDX SBOMs, and GitHub Artifact Attestations.
+- **Memory safety & bounds:** Implemented with `#![forbid(unsafe_code)]` (for our crates; transitive crates are reviewed separately) and `#![deny(clippy::unwrap_used, clippy::expect_used)]`, plus workspace lints denying `panic`, `todo`, `unimplemented` and `dbg_macro`.
+- **Bounded parsing & resource limits:** Implemented without a regex engine through explicit bounded scans and byte, candidate, result, JSON nesting/segment/escape/decoded-byte/metadata/allocation and traversal limits; exhausted work is reported as incomplete rather than silently skipped.
+- **RAM, logs & metadata hygiene:** Implemented `zeroize` wiping of application-controlled extracted and scratch buffers on drop (OS paging, compiler moves and copies made by callers or third-party code remain residual risks); scanner output is count-only and never prints raw identifiers, matched text or scanned paths. Path-redaction options remain planned for `v0.2.0`.
+- **Hostile document defenses (`v0.3.0`–`v0.4.0`):** Planned magic-byte validation, bounded decompression (`.take()`, ratio/total-size caps, Zip Slip rejection), and isolated extractor worker processes.
+- **Supply chain controls:** Committed `Cargo.lock`, pinned `rust-toolchain.toml`, `--locked` builds and tests, and a direct-dependency record (`DEPENDENCIES.md`) are implemented. The in-progress `T10` hardening is adding `deny.toml`/`cargo-deny` on pull requests, a scheduled `cargo-audit` workflow, and release dependency-tree and offline-run checks; `cargo-auditable` releases, CycloneDX SBOMs and GitHub Artifact Attestations remain planned for `v1.0.0`.
 
 ### Dependency Policy
 
-Every direct dependency will require:
+Every direct dependency requires:
 - A documented purpose and justification against standard library alternatives.
 - A license and maintenance review.
 - A review of transitive dependencies and build-time code (`build.rs` / proc-macros).
 - Unnecessary features disabled (`default-features = false`).
-- Continuous advisory monitoring (`cargo-deny` / `cargo-audit`).
+- Continuous advisory monitoring (`cargo-deny` / `cargo-audit`; the `T10` workflows are in progress).
 
 ---
 
@@ -204,21 +207,21 @@ Every direct dependency will require:
 
 ```text
 crates/
-├── veilrag-core/        # Detectors, sanitizer, policy, manifest (sync-only, no Axum/SQLite)
+├── veilrag-core/        # Detectors and scanning primitives (sanitizer, policy, manifest planned; sync-only, no Axum/SQLite)
 │   └── src/detectors/
-│       ├── common/      # EU IBAN, Luhn cards, emails, technical secrets, entropy
+│       ├── common/      # EU IBAN, Luhn cards, emails (technical secrets and entropy planned)
 │       ├── spain/       # Initial specialization: DNI, NIE, CIF, NIF (K/L/M), NUSS, ES phones
 │       ├── portugal/    # Planned / community-extensible
 │       ├── france/      # Planned / community-extensible
 │       ├── germany/     # Planned / community-extensible
 │       └── italy/       # Planned / community-extensible
-├── veilrag-extract/     # Trait-based file extractors + anti-bomb/Zip-Slip guards
-├── veilrag-cli/         # Single-binary CLI (scan, sanitize, verify) — no Axum/Tokio
+├── veilrag-extract/     # Bounded UTF-8 text/structured extractors and safe traversal (archive guards planned v0.3.0)
+├── veilrag-cli/         # Single-binary CLI (scan implemented; sanitize and verify planned) — no Axum/Tokio
 └── veilrag-web/         # (v0.5.0) Optional local dashboard (isolated Axum crate)
 ```
 
 - [Architecture & Open-Core Workspace](docs/architecture.md)
-- [Planned Security & Supply Chain Controls](docs/supply-chain-security.md)
+- [Security & Supply Chain Design (including planned controls)](docs/supply-chain-security.md)
 - [Compliance Mapping, Lineage Levels & Manifest Schema](docs/compliance-mapping.md)
 - [Spanish Identifier Coverage](docs/identifier-coverage.md)
 - [Incremental Release Roadmap](docs/roadmap.md)
@@ -227,16 +230,16 @@ crates/
 
 ## Testing, Benchmarks & Known Limitations
 
-`[Pending benchmarks and precision/recall metrics on reproducible synthetic corpus]`
+Local synthetic-corpus checks are executable with `cargo test -p veilrag-cli --locked --test corpus_quality -- --nocapture`. In the current synthetic development and frozen evaluation sets, all labeled findings matched with zero false positives or false negatives; these small sets do not establish real-world accuracy. Throughput, peak-memory and benchmark measurements remain pending.
 
-- **Synthetic corpus (`tests/corpus/`):** `valid-identifiers/`, `invalid-identifiers/`, `false-positives/`, `synthetic-invoices/`, `synthetic-payrolls/`, `mixed-documents/`, and `expected-results/` (strictly synthetic, never real personal data).
+- **Synthetic corpus (`tests/corpus/`):** Per-detector fixtures (`card/`, `dni/`, `email/`, `iban/`, `nif/`, `phone/`), identifier and structured acceptance cases (`t08-identifiers/`, `t08-acceptance/`), the frozen `evaluation-v1/` set, and expected labels in `expected-results/` (strictly synthetic, never real personal data).
 - **Metrics planned per release:** throughput (MB/s), peak RAM, binary size, startup time, direct/transitive dependency count, precision/recall per detector, extraction coverage, partially analyzed ratio, and residual findings after sanitization.
-- **Known limitations:** Image-only scanned PDFs are flagged as coverage gaps (no embedded OCR); entity CIF follows the documented T08 compatibility control policy and personal `K/L/M` NIF covers the seven-ASCII-digit numeric subset only; early releases use deterministic validation/heuristics rather than ML-based NER (planned as optional local ONNX in `v3.0.0`); references to GDPR / EU AI Act are technical support indicators, not legal advice.
+- **Known limitations:** Rich document extraction (`.pdf`, `.docx`, `.xlsx`, `.zip`) is planned for `v0.3.0`; image-only scanned PDFs are planned to be flagged as coverage gaps (no embedded OCR). Entity CIF follows the documented T08 compatibility control policy and personal `K/L/M` NIF covers the seven-ASCII-digit numeric subset only; early releases use deterministic validation/heuristics rather than ML-based NER (planned as optional local ONNX in `v3.0.0`); references to GDPR / EU AI Act are technical support indicators, not legal advice.
 
 ---
 
 ## Contributing & License
 
-- Contribution guidelines (`CONTRIBUTING.md`) and vulnerability disclosure (`SECURITY.md`) are planned for `v0.1.0`.
-- **Open-Source Core (`veilrag-core`, `veilrag-extract`, `veilrag-cli`, `veilrag-web`):** Planned dual license under **Apache-2.0** or **MIT** (`LICENSE-APACHE` and `LICENSE-MIT` to be committed before release).
+- Contribution guidelines (`CONTRIBUTING.md`) remain planned. `v0.1.0` hardening (`T10`) is adding `SECURITY.md` with private vulnerability reporting through GitHub Private Vulnerability Reporting; never include real personal data, live credentials or secrets in reports.
+- **Open-Source Core (`veilrag-core`, `veilrag-extract`, `veilrag-cli`; `veilrag-web` planned):** Dual-licensed under **MIT OR Apache-2.0**, matching the Cargo metadata; `LICENSE-MIT` and `LICENSE-APACHE` texts are being added in the `T10` hardening.
 - **Commercial Platform:** Proprietary license in a separate private repository.
