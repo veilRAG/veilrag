@@ -37,7 +37,7 @@ veilrag sanitize ./documents --output-dir ./sanitized --manifest ./manifest.json
 veilrag verify ./manifest.json --source ./documents
 ```
 
-Build the pre-release binary with `cargo build --workspace --locked`; the `veilrag` examples assume the resulting binary is on your `PATH` (for example `target/debug/veilrag`, `.exe` on Windows). The `v0.2.0` examples below are planned interfaces and are not available in `v0.1.0`.
+Build the pre-release binary with `cargo build --workspace --locked`. The `veilrag` examples assume the resulting binary is on your `PATH` (for example `target/debug/veilrag`, `.exe` on Windows). The planned interfaces shown for `v0.2.0` require a future release.
 
 `scan` accepts exactly one non-empty path and supports `--fail-on LEVEL`, `--fail-on=LEVEL`, `--allow-incomplete`, and `-h`/`--help`. Levels are ASCII case-insensitive (`low`, `medium`, `high` or `critical`); an unknown or missing level exits `2` without scanning. Options may appear before or after the single path, and `--` ends option parsing before a path that starts with `-`.
 

@@ -140,7 +140,7 @@ The following are deliberately excluded from this model's implemented-control cl
 
 ## 7. Zeroization limitations
 
-The self-wiping layer covers application-controlled allocations that v0.1.0 creates:
+The extraction layer wipes these buffers:
 
 - Owned `SensitiveBuffer`/`SensitiveText` allocations wipe initialized bytes and spare capacity on drop, and wipe the previous allocation and spare capacity before releasing it on growth ([buffer.rs](crates/veilrag-extract/src/buffer.rs)).
 - The fixed 8 KiB `ScratchBuffer` wipes on every drop path; recovered invalid-UTF-8 buffers and truncated structured prefixes are wrapped and wiped; the temporary encoded `char` buffer in `try_push_char` is wiped ([read.rs](crates/veilrag-extract/src/read.rs), [buffer.rs](crates/veilrag-extract/src/buffer.rs)).
@@ -154,7 +154,7 @@ The self-wiping layer covers application-controlled allocations that v0.1.0 crea
 3. `SensitiveText::as_str` and segment views expose borrowed text to the scanner and to library consumers; the production CLI avoids echoing it, but any caller that copies it creates a copy outside the wiping wrapper.
 4. Per-file outcomes are dropped before opening the next file in the CLI traversal, limiting concurrent plaintext lifetime, but this does not erase process-level metadata or command-line arguments (which include the scan root).
 
-5. The detector's stack-backed `IbanCandidate` normalization buffer and the traversal's owned path metadata have no explicit wipe ([iban.rs](crates/veilrag-core/src/detectors/common/iban.rs), [traverse.rs](crates/veilrag-extract/src/traverse.rs)).
+5. Detector scratch arrays, including IBAN normalization data, phone digits and NUSS digits, have no explicit wipe. Public IBAN and phone normalization helpers also return ordinary `String` values outside the wiping layer. Traversal's owned path metadata has no explicit wipe. [IBAN](crates/veilrag-core/src/detectors/common/iban.rs), [phone](crates/veilrag-core/src/detectors/spain/phone.rs), [NUSS](crates/veilrag-core/src/detectors/spain/nuss.rs), [traversal](crates/veilrag-extract/src/traverse.rs).
 
 ## 8. TOCTOU and concurrency residuals
 
