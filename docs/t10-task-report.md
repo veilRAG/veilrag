@@ -91,8 +91,8 @@ passed a fresh DeepSeek Flash max recheck and a local check of 306 links.
 | T10.1 | Canonical MIT and Apache-2.0 texts match the three Cargo license declarations. | PASS |
 | T10.2 | GitHub private reporting enabled and independently confirmed before publication. | PASS |
 | T10.3 | All six STRIDE categories mapped to controls, tests or residual risks and independently reviewed. | PASS |
-| T10.4 | cargo-deny passes the locked tree locally. The hosted pull-request job is pending. | BLOCKED |
-| T10.5 | Daily and manual audit are configured. The hosted manual run is pending. | BLOCKED |
+| T10.4 | Local and [hosted pull-request cargo-deny checks](https://github.com/veilRAG/veilrag/actions/runs/50854442422/job/156959592531) passed advisories, bans, licenses and sources. | PASS |
+| T10.5 | Daily audit is configured. The [manual GitHub audit](https://github.com/veilRAG/veilrag/actions/runs/50854453248/job/156959641364) passed on `8547e45` and reported the exact four locked packages and the unchanged lockfile. | PASS |
 | T10.6 | Locked all-targets dependency tree contains no web, async or database runtimes. | PASS |
 | T10.7 | Independent Linux binary checks verified complete scans and zero network syscalls in the isolated synthetic cases. | PASS |
 | T10.8 | Independent clean locked build and both quick starts passed. Both READMEs describe the prerelease status. | PASS |
@@ -102,3 +102,10 @@ deferred because the existing configuration meets the requested trigger
 scope and reports the verified current lockfile. Scheduled auditing begins
 after the workflow reaches the default branch. Token usage, quota deltas
 and equivalent cost data are unavailable.
+
+The hosted jobs ran against `8547e45b8a44473b4be6aa05652cf5062a8c4452`.
+The audited lockfile SHA-256 was
+`a23f4a27a09696f9ab2e3fae0412cf3de6a3bade931305de183cb8167e07a7b5`.
+It contained the three VeilRAG crates at 0.1.0 and `zeroize 1.9.2`.
+The workspace checks also passed on both GitHub runs. This closure update
+changes only the task record and checklist.
