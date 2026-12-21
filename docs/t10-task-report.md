@@ -70,7 +70,14 @@ remains open while implementation and independent checks run.
 
 ## Review and closure
 
-Final snapshot checks, independent comparison, independent review and hosted
-workflow evidence are pending. Scheduled auditing begins after the workflow
-reaches the default branch. Token usage, quota deltas and equivalent cost
-data are unavailable.
+An independent Gemini 4 Neon medium comparison scored the DeepSeek model
+(`600f9dad`) at 8.93/10 and the Gemini Helium model (`2ced0345`) at
+8.44/10. Both shared the same baseline. The winning model used stable test
+references and mapped risks to T00. Integration corrected the buffer symbol
+and added filesystem identity and unwiped metadata residuals identified by
+the other candidate. Performance and test quality were unmeasured and
+excluded equally from the comparison weights.
+
+Final snapshot checks, independent review and hosted workflow evidence are
+pending. Scheduled auditing begins after the workflow reaches the default
+branch. Token usage, quota deltas and equivalent cost data are unavailable.
