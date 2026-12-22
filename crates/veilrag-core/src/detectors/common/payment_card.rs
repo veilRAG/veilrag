@@ -319,6 +319,7 @@ fn left_separator_guard(input: &str, start: usize) -> Option<u8> {
         ' ' | '\u{00A0}' | '\u{202F}' => b' ',
         '-' => b'-',
         '.' => b'.',
+        ',' => b',',
         _ => return None,
     };
     let mut cursor = separator_index.checked_sub(1)?;
@@ -352,6 +353,7 @@ fn right_separator_guard(input: &str, end: usize) -> Option<u8> {
         ' ' | '\u{00A0}' | '\u{202F}' => b' ',
         '-' => b'-',
         '.' => b'.',
+        ',' => b',',
         _ => return None,
     };
     chars
@@ -362,12 +364,12 @@ fn right_separator_guard(input: &str, end: usize) -> Option<u8> {
 
 fn separator_continues_chain(separator: u8, candidate_separator: Option<u8>) -> bool {
     // Whitespace after a compact or hyphen-grouped card starts a new token;
-    // only the same grouping separator, a hyphen or a dot continues/embeds it.
+    // only the same grouping separator, a hyphen, a dot or a comma continues/embeds it.
     match candidate_separator {
         Some(chain_separator) => {
-            separator == chain_separator || separator == b'-' || separator == b'.'
+            separator == chain_separator || matches!(separator, b'-' | b'.' | b',')
         }
-        None => separator == b'-' || separator == b'.',
+        None => matches!(separator, b'-' | b'.' | b','),
     }
 }
 
@@ -819,6 +821,88 @@ mod tests {
             assert!(!text.contains(marker));
             assert!(!text.contains("4532"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn payment_card_rejects_decimal_comma_chains_and_preserves_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(PaymentCardDetector).build()?;
+
+        for rejected in [
+            "0,4532015112830366",
+            "0.4532015112830366",
+            "4532015112830366,00",
+            "4532015112830366.00",
+            "4532015112830366,50",
+            "123,4532015112830366",
+            "0,4532 0151 1283 0366",
+            "0.4532 0151 1283 0366",
+            "4532 0151 1283 0366,00",
+            "4532 0151 1283 0366.00",
+            "0,4532-0151-1283-0366",
+            "4532-0151-1283-0366,00",
+            "€0,4532015112830366",
+            "4532015112830366,378282246310005",
+            "0,4532015112830367",
+            "4532015112830367,00",
+        ] {
+            assert_eq!(
+                find_payment_card_candidates(rejected).count(),
+                0,
+                "candidate: {rejected:?}"
+            );
+            let report = scanner.scan(rejected)?;
+            assert!(report.is_complete(), "{rejected:?}");
+            assert_eq!(report.candidates_evaluated(), 0, "{rejected:?}");
+            assert!(report.findings().is_empty(), "{rejected:?}");
+        }
+
+        let preserved: &[(&str, &[(usize, usize)])] = &[
+            ("4532015112830366", &[(0, 16)]),
+            ("ID0,4532015112830366", &[(4, 20)]),
+            ("ID0.4532015112830366", &[(4, 20)]),
+            ("ID0,4532-0151-1283-0366", &[(4, 23)]),
+            ("ID0.4532-0151-1283-0366", &[(4, 23)]),
+            ("label,4532015112830366", &[(6, 22)]),
+            ("4532015112830366,", &[(0, 16)]),
+            ("4532015112830366,.", &[(0, 16)]),
+            ("4532015112830366, 378282246310005", &[(0, 16), (18, 33)]),
+            (
+                "4532 0151 1283 0366, 3782 822463 10005",
+                &[(0, 19), (21, 38)],
+            ),
+        ];
+        for &(input, expected) in preserved {
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "{input:?}");
+            assert_eq!(report.candidates_evaluated(), expected.len(), "{input:?}");
+            let actual: Vec<(usize, usize)> = report
+                .findings()
+                .iter()
+                .map(|finding| (finding.span().start(), finding.span().end()))
+                .collect();
+            assert_eq!(actual, expected.to_vec(), "{input:?}");
+        }
+
+        let budget_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(1, 10))
+            .register(PaymentCardDetector)
+            .build()?;
+        let skipped =
+            budget_scanner.scan("0,4532015112830366 4532015112830366,00 378282246310005")?;
+        assert_eq!(skipped.status(), ScanStatus::Complete);
+        assert_eq!(skipped.candidates_evaluated(), 1);
+        assert_eq!(skipped.findings().len(), 1);
+        assert_eq!(skipped.findings()[0].span().as_range(), 39..54);
+
+        let invalid_budget = budget_scanner.scan("4532015112830367, 378282246310005")?;
+        assert_eq!(
+            invalid_budget.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(invalid_budget.candidates_evaluated(), 1);
+        assert!(invalid_budget.findings().is_empty());
         Ok(())
     }
 }
