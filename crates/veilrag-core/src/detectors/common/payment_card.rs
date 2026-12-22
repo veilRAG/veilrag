@@ -564,42 +564,26 @@ fn scan_space_chain_with_luhn(
 }
 
 fn is_independent_token_after_space(input: &str, start: usize) -> bool {
-    let bytes = input.as_bytes();
-    has_compact_digits_starting_at(bytes, start) || hyphen_card_end_at(input, start).is_some()
+    let end = digit_run_end(input.as_bytes(), start);
+    compact_run_is_independent(input, start, end) || hyphen_card_end_at(input, start).is_some()
 }
 
 fn is_independent_token_ending_at(input: &str, end: usize) -> bool {
-    let bytes = input.as_bytes();
-    has_compact_digits_ending_at(bytes, end) || hyphen_card_start_before(input, end).is_some()
+    let digits = input.as_bytes()[..end]
+        .iter()
+        .rev()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    compact_run_is_independent(input, end - digits, end)
+        || hyphen_card_start_before(input, end).is_some()
 }
 
-fn has_compact_digits_starting_at(bytes: &[u8], start: usize) -> bool {
-    let mut cursor = start;
-    let mut count = 0usize;
-    while count < PAYMENT_CARD_MIN_LEN {
-        if !bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
-            return false;
-        }
-        cursor += 1;
-        count += 1;
-    }
-    true
-}
-
-fn has_compact_digits_ending_at(bytes: &[u8], end: usize) -> bool {
-    let mut cursor = end;
-    let mut count = 0usize;
-    while count < PAYMENT_CARD_MIN_LEN {
-        let Some(prev) = cursor.checked_sub(1) else {
-            return false;
-        };
-        if !bytes.get(prev).is_some_and(u8::is_ascii_digit) {
-            return false;
-        }
-        cursor = prev;
-        count += 1;
-    }
-    true
+fn compact_run_is_independent(input: &str, start: usize, end: usize) -> bool {
+    end - start >= PAYMENT_CARD_MIN_LEN
+        && !left_separator_guard(input, start)
+            .is_some_and(|guard| separator_continues_chain(guard, None))
+        && !right_separator_guard(input, end)
+            .is_some_and(|guard| separator_continues_chain(guard, None))
 }
 
 fn hyphen_card_end_at(input: &str, start: usize) -> Option<usize> {
@@ -1888,33 +1872,39 @@ mod tests {
         // 20..=25 grouped digits, invalid leading/trailing groups, mixed separators,
         // overlong hyphen chains, decimals, NBSP/NNBSP, and Unicode boundaries.
         for rejected in [
-            "4532 0151 1283 0366 1234",                        // 20 digits
-            "4532 0151 1283 0366 12345",                       // 21 digits
-            "4000 0000 0000 6 4000 0000 000",                  // 24 digits
-            "4000 0000 0000 6 4000 0000 0000",                 // 25 digits
-            "4532 0151 1283 0366 123456789012",                // 28 digits unpartitionable
-            "4532 0151 1283 0366 4532 0151 1283 0366 1234",    // 36 digits trailing short
-            "0000 0000 0000 0000 4532 0151 1283 0366",         // 32 digits leading zero group
-            "123 4532 0151 1283 0366 3782 822463 10005",       // leading short group (<4)
-            "4532 0151 1283 0366 0000 0000 0000 0000",         // trailing zero-prefixed card
-            "0,4532 0151 1283 0366 3782 822463 10005",         // decimal comma left
-            "4532 0151 1283 0366 3782 822463 10005,00",        // decimal comma right
-            "4532 0151 1283 0366 3782 822463 10005.50",        // decimal dot right
-            "123-4532 0151 1283 0366 3782 822463 10005",       // hyphen left
-            "4532 0151 1283 0366 3782 822463 10005-12",        // hyphen right
-            "4532 0151 1283 0366 3782 822463 10005é",          // Unicode letter right
-            "٤4532 0151 1283 0366",                            // Unicode digit left
-            "4532 0151 1283 0366٤",                            // Unicode digit right
-            "4532 0151 1283 0366\u{202F}1234",                 // NNBSP tail
-            "4532-0151 1283 0366 4532 0151",                   // mixed separator left
-            "4532 0151 1283 0366 4532-0151",                   // mixed separator right
-            "4532 0151-1283 0366",                             // mixed separator middle
-            "4532 0151 1283 0366-12",                          // mixed separator tail
-            "4532-0151-1283-0366-1234",                        // overlong hyphen chain
-            "4532-0151-1283-0366-4532-0151-1283-0366",         // 32-digit hyphen chain
-            "4532-0151-1283-0366-1234 4532 0151 1283 0366",    // overlong hyphen before space card
-            "4532 0151 1283 0366 4532-0151-1283-0366-1234",    // space card before overlong hyphen
-            "4532 0151 1283 0366 4532-0151-1283-0366,00",      // decimal on hyphen neighbor
+            "4532 0151 1283 0366 1234",                     // 20 digits
+            "4532 0151 1283 0366 12345",                    // 21 digits
+            "4000 0000 0000 6 4000 0000 000",               // 24 digits
+            "4000 0000 0000 6 4000 0000 0000",              // 25 digits
+            "4532 0151 1283 0366 123456789012",             // 28 digits unpartitionable
+            "4532 0151 1283 0366 4532 0151 1283 0366 1234", // 36 digits trailing short
+            "0000 0000 0000 0000 4532 0151 1283 0366",      // 32 digits leading zero group
+            "123 4532 0151 1283 0366 3782 822463 10005",    // leading short group (<4)
+            "4532 0151 1283 0366 0000 0000 0000 0000",      // trailing zero-prefixed card
+            "0,4532 0151 1283 0366 3782 822463 10005",      // decimal comma left
+            "4532 0151 1283 0366 3782 822463 10005,00",     // decimal comma right
+            "4532 0151 1283 0366 3782 822463 10005.50",     // decimal dot right
+            "123-4532 0151 1283 0366 3782 822463 10005",    // hyphen left
+            "4532 0151 1283 0366 3782 822463 10005-12",     // hyphen right
+            "4532 0151 1283 0366 3782 822463 10005é",       // Unicode letter right
+            "٤4532 0151 1283 0366",                         // Unicode digit left
+            "4532 0151 1283 0366٤",                         // Unicode digit right
+            "4532 0151 1283 0366\u{202F}1234",              // NNBSP tail
+            "4532-0151 1283 0366 4532 0151",                // mixed separator left
+            "4532 0151 1283 0366 4532-0151",                // mixed separator right
+            "4532 0151-1283 0366",                          // mixed separator middle
+            "4532 0151 1283 0366-12",                       // mixed separator tail
+            "4532-0151-1283-0366-1234",                     // overlong hyphen chain
+            "4532-0151-1283-0366-4532-0151-1283-0366",      // 32-digit hyphen chain
+            "4532-0151-1283-0366-1234 4532 0151 1283 0366", // overlong hyphen before space card
+            "4532 0151 1283 0366 4532-0151-1283-0366-1234", // space card before overlong hyphen
+            "0000-1234567890123 3782 822463 10005",
+            "4532-0151-1283-0366-4532015112830366 3782 822463 10005",
+            "123-4532015112830366 3782 822463 10005",
+            "0,4532015112830366 3782 822463 10005",
+            "3782 822463 10005 4532015112830366-123",
+            "3782 822463 10005 4532015112830366,00",
+            "4532 0151 1283 0366 4532-0151-1283-0366,00", // decimal on hyphen neighbor
             "RO92 AAAA 4532 0151 1283 0366 12345 12345 12345", // IBAN overlap on first chain card
         ] {
             assert_eq!(
