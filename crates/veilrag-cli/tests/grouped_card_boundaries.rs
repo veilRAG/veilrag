@@ -201,7 +201,10 @@ fn overlong_card_chains_report_no_cards_and_exit_zero() -> Result<(), Box<dyn Er
             String::from("45320151128303661234"),
         ),
         ("grouped_card_with_short_tail", format!("{CARD_A} 1234")),
-        ("grouped_card_with_invalid_tail", format!("{CARD_A} 0367")),
+        (
+            "grouped_card_with_invalid_tail",
+            format!("{CARD_A} 3782 822463 10006"),
+        ),
     ] {
         exercise_input(case_id, &input, 0, 0)?;
     }
