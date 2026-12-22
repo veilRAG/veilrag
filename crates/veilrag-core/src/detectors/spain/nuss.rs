@@ -174,7 +174,7 @@ fn extends_digit_chain(mut chars: impl Iterator<Item = char>, grouped: bool) -> 
         return false;
     }
     match separator {
-        '-' | '/' | '.' => true,
+        '-' | '/' | '.' | ',' => true,
         '\u{00A0}' | '\u{202F}' => grouped,
         // A regular space can separate complete identifiers or numbers in prose.
         // Keep rejecting an ambiguous single digit appended to a grouped token.
@@ -183,18 +183,7 @@ fn extends_digit_chain(mut chars: impl Iterator<Item = char>, grouped: bool) -> 
     }
 }
 
-fn has_comma_before_digit(input: &str, end: usize) -> bool {
-    let Some(suffix) = input.get(end..) else {
-        return false;
-    };
-    let mut chars = suffix.chars();
-    chars.next() == Some(',') && chars.next().is_some_and(|ch| ch.is_ascii_digit())
-}
-
 fn passes_longer_digit_guard(input: &str, start: usize, end: usize, grouped: bool) -> bool {
-    if has_comma_before_digit(input, end) {
-        return false;
-    }
     !input
         .get(..start)
         .is_some_and(|prefix| extends_digit_chain(prefix.chars().rev(), grouped))
@@ -764,5 +753,75 @@ mod tests {
 
         let repeated_separators = "01--".repeat(5_000);
         assert_eq!(find_nuss_candidates(&repeated_separators).count(), 0);
+    }
+
+    #[test]
+    fn nuss_rejects_decimal_comma_chains_and_preserves_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(NussDetector).build()?;
+
+        for rejected in [
+            "0,011234567884",
+            "0.011234567884",
+            "011234567884,00",
+            "011234567884.00",
+            "123,011234567884",
+            "011234567884,123",
+            "ID0,011234567884",
+            "ID0.011234567884",
+            "0,01 12345678 84",
+            "0.01 12345678 84",
+            "01 12345678 84,00",
+            "01 12345678 84.00",
+            "011234567884,281234567840",
+            "0,021234567884",
+            "021234567884,00",
+        ] {
+            assert_no_spans(rejected);
+            let report = scanner.scan(rejected)?;
+            assert!(report.is_complete(), "{rejected:?}");
+            assert_eq!(report.candidates_evaluated(), 0, "{rejected:?}");
+            assert!(report.findings().is_empty(), "{rejected:?}");
+        }
+
+        let preserved: &[(&str, &[(usize, usize)])] = &[
+            ("011234567884", &[(0, 12)]),
+            ("label,011234567884", &[(6, 18)]),
+            ("011234567884,", &[(0, 12)]),
+            ("011234567884,.", &[(0, 12)]),
+            ("011234567884, 281234567840", &[(0, 12), (14, 26)]),
+            ("01 12345678 84, 28 12345678 40", &[(0, 14), (16, 30)]),
+            ("011234567884,é", &[(0, 12)]),
+        ];
+        for &(input, expected) in preserved {
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "{input:?}");
+            assert_eq!(report.candidates_evaluated(), expected.len(), "{input:?}");
+            let actual: Vec<(usize, usize)> = report
+                .findings()
+                .iter()
+                .map(|finding| (finding.span().start(), finding.span().end()))
+                .collect();
+            assert_eq!(actual, expected.to_vec(), "{input:?}");
+        }
+
+        let budget_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(1, 10))
+            .register(NussDetector)
+            .build()?;
+        let skipped = budget_scanner.scan("0,011234567884 011234567884,00 281234567840")?;
+        assert_eq!(skipped.status(), ScanStatus::Complete);
+        assert_eq!(skipped.candidates_evaluated(), 1);
+        assert_eq!(skipped.findings().len(), 1);
+        assert_eq!(skipped.findings()[0].span().as_range(), 31..43);
+
+        let invalid_budget = budget_scanner.scan("021234567884, 281234567840")?;
+        assert_eq!(
+            invalid_budget.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(invalid_budget.candidates_evaluated(), 1);
+        assert!(invalid_budget.findings().is_empty());
+        Ok(())
     }
 }

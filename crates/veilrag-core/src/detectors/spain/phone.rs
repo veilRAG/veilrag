@@ -426,6 +426,15 @@ fn passes_longer_number_guard(input: &str, start: usize, end: usize, nsn_sep: Op
     let Some(following) = end.checked_add(1) else {
         return false;
     };
+    if start >= 2
+        && bytes.get(start).is_some_and(|byte| byte.is_ascii_digit())
+        && bytes.get(start - 1) == Some(&b',')
+        && bytes
+            .get(start - 2)
+            .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
     if bytes.get(end) == Some(&b',')
         && bytes
             .get(following)
@@ -1748,5 +1757,95 @@ mod tests {
             &[(9, 24, "+34 612 345 678")],
         );
         assert_spans("x 612 345 678", &[(2, 13, "612 345 678")]);
+    }
+
+    #[test]
+    fn spain_phone_rejects_digit_comma_adjacency_and_preserves_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(SpainPhoneDetector).build()?;
+
+        for rejected in [
+            "0,612345678",
+            "0.612345678",
+            "612345678,00",
+            "612345678.00",
+            "123,612345678",
+            "612345678,123",
+            "ID0,612345678",
+            "ID0.612345678",
+            "0,612 345 678",
+            "612 345 678,00",
+            "0,0034612345678",
+            "0.0034612345678",
+            "0,0034 612 345 678",
+            "0034612345678,00",
+            "0034 612 345 678,00",
+            "+34612345678,00",
+            "+34 612 345 678,00",
+            "612345678,712345678",
+            "0,512345678",
+            "512345678,00",
+            ".612345678",
+            "€.612345678",
+        ] {
+            assert_no_spans(rejected);
+            assert_eq!(normalize_spain_phone(rejected), None, "{rejected:?}");
+            let report = scanner.scan(rejected)?;
+            assert!(report.is_complete(), "{rejected:?}");
+            assert_eq!(report.candidates_evaluated(), 0, "{rejected:?}");
+            assert!(report.findings().is_empty(), "{rejected:?}");
+        }
+
+        let preserved: &[(&str, &[(usize, usize)])] = &[
+            ("612345678", &[(0, 9)]),
+            (",612345678", &[(1, 10)]),
+            ("label,612345678", &[(6, 15)]),
+            ("label,0034612345678", &[(6, 19)]),
+            ("612345678,", &[(0, 9)]),
+            ("612345678,.", &[(0, 9)]),
+            ("612345678, 712345678", &[(0, 9), (11, 20)]),
+            ("612 345 678, 91 234 56 78", &[(0, 11), (13, 25)]),
+            ("0034 612 345 678, 612 345 678", &[(0, 16), (18, 29)]),
+            ("0,+34612345678", &[(2, 14)]),
+            ("0,+34 612 345 678", &[(2, 17)]),
+            ("0,+34-612-345-678", &[(2, 17)]),
+            ("0,+34.612.345.678", &[(2, 17)]),
+            ("612345678,+34712345678", &[(0, 9), (10, 22)]),
+            ("612345678,+34 712 345 678", &[(0, 9), (10, 25)]),
+            ("0,(+34)612345678", &[(2, 16)]),
+            ("0,(+34) 612 345 678", &[(2, 19)]),
+            ("café,612345678", &[(6, 15)]),
+            ("612.345.678.", &[(0, 11)]),
+        ];
+        for &(input, expected) in preserved {
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "{input:?}");
+            assert_eq!(report.candidates_evaluated(), expected.len(), "{input:?}");
+            let actual: Vec<(usize, usize)> = report
+                .findings()
+                .iter()
+                .map(|finding| (finding.span().start(), finding.span().end()))
+                .collect();
+            assert_eq!(actual, expected.to_vec(), "{input:?}");
+        }
+
+        let budget_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(1, 10))
+            .register(SpainPhoneDetector)
+            .build()?;
+        let skipped = budget_scanner.scan("0,612345678\n612345678,00\n712345678")?;
+        assert_eq!(skipped.status(), ScanStatus::Complete);
+        assert_eq!(skipped.candidates_evaluated(), 1);
+        assert_eq!(skipped.findings().len(), 1);
+        assert_eq!(skipped.findings()[0].span().as_range(), 25..34);
+
+        let invalid_budget = budget_scanner.scan("512345678, 712345678")?;
+        assert_eq!(
+            invalid_budget.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(invalid_budget.candidates_evaluated(), 1);
+        assert!(invalid_budget.findings().is_empty());
+        Ok(())
     }
 }
