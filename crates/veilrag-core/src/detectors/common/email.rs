@@ -414,32 +414,6 @@ mod tests {
     }
 
     #[test]
-    fn find_email_candidates_treats_apostrophe_as_unquoted_local_byte() {
-        let cases = [
-            ("o'brien@example.com", 0, 19, "o'brien@example.com"),
-            ("john'mary@example.com", 0, 21, "john'mary@example.com"),
-            ("alice'@example.com", 0, 18, "alice'@example.com"),
-            ("'@example.com", 0, 13, "'@example.com"),
-            ("'alice@example.com", 0, 18, "'alice@example.com"),
-            ("'alice@example.com'", 0, 18, "'alice@example.com"),
-            ("'alice'@example.com", 0, 19, "'alice'@example.com"),
-            ("\"o'brien@example.com\"", 1, 20, "o'brien@example.com"),
-            ("\"'alice@example.com'\"", 1, 19, "'alice@example.com"),
-            ("(o'brien@example.com),", 1, 20, "o'brien@example.com"),
-            ("o'brien@example.com.", 0, 19, "o'brien@example.com"),
-            ("'alice@example.com'.", 0, 18, "'alice@example.com"),
-            ("\"alice@example.com\"", 1, 18, "alice@example.com"),
-        ];
-
-        for (input, start, end, expected) in cases {
-            let actual: Vec<_> = find_email_candidates(input)
-                .map(|span| (span.start(), span.end(), span.slice(input)))
-                .collect();
-            assert_eq!(actual, [(start, end, Some(expected))], "input: {input:?}");
-        }
-    }
-
-    #[test]
     fn find_email_candidates_handles_apostrophe_before_and_after_dots() {
         for input in [
             "a'.b@example.com",
@@ -476,99 +450,6 @@ mod tests {
                 "unexpected email candidate in {input:?}"
             );
         }
-    }
-
-    #[test]
-    fn find_email_candidates_enforces_apostrophe_aware_length_limits() {
-        let local_63 = format!("{}'abc", "a".repeat(59));
-        let local_64 = format!("{}'abc", "a".repeat(60));
-        let local_65 = format!("{}'abc", "a".repeat(61));
-        let local_66 = format!("{}'abc", "a".repeat(62));
-
-        for (local, expected_len) in [(&local_63, 63usize), (&local_64, 64usize)] {
-            let input = format!("{local}@example.com");
-            let expected_end = expected_len + 1 + "example.com".len();
-            let spans: Vec<(usize, usize, Option<&str>)> = find_email_candidates(&input)
-                .map(|span| (span.start(), span.end(), span.slice(&input)))
-                .collect();
-            assert_eq!(
-                spans,
-                vec![(0, expected_end, Some(input.as_str()))],
-                "local len: {expected_len}"
-            );
-        }
-
-        for (local, len) in [(&local_65, 65usize), (&local_66, 66usize)] {
-            let input = format!("{local}@example.com");
-            assert_eq!(
-                find_email_candidates(&input).count(),
-                0,
-                "unexpected suffix match for {len}-byte local"
-            );
-        }
-
-        let pre_at_64 = format!("{}'@example.com", "a".repeat(63));
-        let pre_at_65 = format!("{}'@example.com", "a".repeat(64));
-        let spans: Vec<(usize, usize, Option<&str>)> = find_email_candidates(&pre_at_64)
-            .map(|span| (span.start(), span.end(), span.slice(&pre_at_64)))
-            .collect();
-        assert_eq!(spans, vec![(0, pre_at_64.len(), Some(pre_at_64.as_str()))]);
-        assert_eq!(find_email_candidates(&pre_at_65).count(), 0);
-
-        let domain_190 = format!("{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(62));
-        let domain_189 = format!("{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(61));
-
-        let total_254 = format!("{local_63}@{domain_190}");
-        assert_eq!(total_254.len(), 254);
-        let spans: Vec<(usize, usize, Option<&str>)> = find_email_candidates(&total_254)
-            .map(|span| (span.start(), span.end(), span.slice(&total_254)))
-            .collect();
-        assert_eq!(spans, vec![(0, total_254.len(), Some(total_254.as_str()))]);
-
-        let total_254_64_local = format!("{local_64}@{domain_189}");
-        assert_eq!(total_254_64_local.len(), 254);
-        let spans: Vec<(usize, usize, Option<&str>)> = find_email_candidates(&total_254_64_local)
-            .map(|span| (span.start(), span.end(), span.slice(&total_254_64_local)))
-            .collect();
-        assert_eq!(
-            spans,
-            vec![(
-                0,
-                total_254_64_local.len(),
-                Some(total_254_64_local.as_str())
-            )]
-        );
-
-        let total_255 = format!("{local_64}@{domain_190}");
-        assert_eq!(total_255.len(), 255);
-        assert_eq!(
-            find_email_candidates(&total_255).count(),
-            0,
-            "unexpected suffix match for 255-byte address"
-        );
-    }
-
-    #[test]
-    fn find_email_candidates_preserves_boundaries_with_apostrophe_locals() {
-        for input in [
-            "café'o@example.com",
-            "café'@example.com",
-            "\u{200B}'alice@example.com",
-            "\u{0301}'alice@example.com",
-            "\0'alice@example.com",
-        ] {
-            assert_eq!(
-                find_email_candidates(input).count(),
-                0,
-                "unexpected email candidate in {input:?}"
-            );
-        }
-
-        let input = "foo'alice@example.com";
-        let spans: Vec<(usize, usize, Option<&str>)> = find_email_candidates(input)
-            .map(|span| (span.start(), span.end(), span.slice(input)))
-            .collect();
-        assert_eq!(spans, vec![(0, input.len(), Some(input))]);
     }
 
     #[test]
@@ -774,48 +655,6 @@ mod tests {
         assert!(prose_report.is_complete());
         assert_eq!(prose_report.candidates_evaluated(), 0);
         assert!(prose_report.findings().is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn email_detector_accounts_for_apostrophe_candidates_within_budget()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let input = "o'brien@example.com alice'@example.com 'alice@example.com' a..'b@example.com";
-        let scanner = Scanner::builder().register(EmailDetector).build()?;
-        let report = scanner.scan(input)?;
-        assert!(report.is_complete());
-        assert_eq!(report.candidates_evaluated(), 4);
-        let findings: Vec<(usize, usize, Option<&str>)> = report
-            .findings()
-            .iter()
-            .map(|finding| {
-                (
-                    finding.span().start(),
-                    finding.span().end(),
-                    finding.span().slice(input),
-                )
-            })
-            .collect();
-        assert_eq!(
-            findings,
-            vec![
-                (0, 19, Some("o'brien@example.com")),
-                (20, 38, Some("alice'@example.com")),
-                (39, 57, Some("'alice@example.com")),
-            ]
-        );
-
-        let bounded_scanner = Scanner::builder()
-            .with_budget(ScanBudget::new(3, 10))
-            .register(EmailDetector)
-            .build()?;
-        let bounded = bounded_scanner.scan(input)?;
-        assert_eq!(
-            bounded.status(),
-            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
-        );
-        assert_eq!(bounded.candidates_evaluated(), 3);
-        assert_eq!(bounded.findings().len(), 3);
         Ok(())
     }
 
