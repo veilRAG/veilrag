@@ -2,7 +2,8 @@
 
 use crate::detector::{Detector, ScanContext, ScanStop};
 use crate::detectors::boundary::{
-    AlnumRunStarts, has_valid_left_boundary, has_valid_right_boundary,
+    AlnumRunStarts, follows_ordinal_number, has_valid_left_boundary, has_valid_right_boundary,
+    precedes_ordinal_number,
 };
 use crate::detectors::spain::parse_ascii_digits;
 use crate::finding::{DetectorId, Severity};
@@ -184,12 +185,15 @@ fn extends_digit_chain(mut chars: impl Iterator<Item = char>, grouped: bool) -> 
 }
 
 fn passes_longer_digit_guard(input: &str, start: usize, end: usize, grouped: bool) -> bool {
-    !input
+    let preceded = input
         .get(..start)
         .is_some_and(|prefix| extends_digit_chain(prefix.chars().rev(), grouped))
-        && !input
-            .get(end..)
-            .is_some_and(|suffix| extends_digit_chain(suffix.chars(), grouped))
+        && !follows_ordinal_number(input, start);
+    let followed = input
+        .get(end..)
+        .is_some_and(|suffix| extends_digit_chain(suffix.chars(), grouped))
+        && !precedes_ordinal_number(input, end);
+    !preceded && !followed
 }
 
 #[cfg(test)]

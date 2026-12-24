@@ -2,7 +2,8 @@
 
 use crate::detector::{Detector, ScanContext, ScanStop};
 use crate::detectors::boundary::{
-    follows_ordinal_indicator, has_valid_left_boundary, has_valid_right_boundary,
+    follows_ordinal_indicator, follows_ordinal_number, has_valid_left_boundary,
+    has_valid_right_boundary, is_grouping_space, precedes_ordinal_number,
 };
 use crate::finding::{DetectorId, Severity};
 use crate::span::Span;
@@ -449,8 +450,11 @@ fn passes_longer_number_guard(input: &str, start: usize, end: usize, nsn_sep: Op
             let prefixed_start = bytes
                 .get(start)
                 .is_some_and(|byte| matches!(*byte, b'+' | b'('));
-            let preceded = !prefixed_start && has_digit_before_number_separator(input, start);
-            let followed = has_number_separator_before_digit(input, end);
+            let preceded = !prefixed_start
+                && has_digit_before_number_separator(input, start)
+                && !follows_ordinal_number(input, start);
+            let followed = has_number_separator_before_digit(input, end)
+                && !precedes_ordinal_number(input, end);
             !preceded && !followed
         }
         None => {
@@ -470,10 +474,6 @@ fn passes_longer_number_guard(input: &str, start: usize, end: usize, nsn_sep: Op
             !preceded && !followed
         }
     }
-}
-
-fn is_grouping_space(ch: char) -> bool {
-    matches!(ch, ' ' | '\u{00A0}' | '\u{202F}')
 }
 
 fn has_digit_before_number_separator(input: &str, start: usize) -> bool {

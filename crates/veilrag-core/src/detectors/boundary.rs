@@ -47,6 +47,35 @@ pub(crate) fn precedes_ordinal_indicator(input: &str, end: usize) -> bool {
         .is_some_and(is_ordinal_indicator)
 }
 
+/// Returns whether `ch` is a space that can join the groups of a number.
+pub(crate) fn is_grouping_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\u{00A0}' | '\u{202F}')
+}
+
+/// Returns whether an ordinal number such as `nº12` and one space end at `start`.
+/// That number does not extend the identifier after it.
+pub(crate) fn follows_ordinal_number(input: &str, start: usize) -> bool {
+    input
+        .get(..start)
+        .and_then(|head| head.strip_suffix(is_grouping_space))
+        .is_some_and(|head| {
+            let before = head.trim_end_matches(|ch: char| ch.is_ascii_digit());
+            before.len() < head.len() && before.ends_with(is_ordinal_indicator)
+        })
+}
+
+/// Returns whether one space and an ordinal number such as `2ª` start at `end`.
+/// That number does not extend the identifier before it.
+pub(crate) fn precedes_ordinal_number(input: &str, end: usize) -> bool {
+    input
+        .get(end..)
+        .and_then(|tail| tail.strip_prefix(is_grouping_space))
+        .is_some_and(|tail| {
+            let after = tail.trim_start_matches(|ch: char| ch.is_ascii_digit());
+            after.len() < tail.len() && after.starts_with(is_ordinal_indicator)
+        })
+}
+
 pub(crate) struct AlnumRunStarts<'a> {
     chars: CharIndices<'a>,
     in_alnum: bool,
@@ -81,8 +110,8 @@ impl Iterator for AlnumRunStarts<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AlnumRunStarts, follows_ordinal_indicator, has_valid_left_boundary,
-        has_valid_right_boundary, precedes_ordinal_indicator,
+        AlnumRunStarts, follows_ordinal_indicator, follows_ordinal_number, has_valid_left_boundary,
+        has_valid_right_boundary, precedes_ordinal_indicator, precedes_ordinal_number,
     };
 
     #[test]
@@ -104,6 +133,24 @@ mod tests {
         }
         for offset in [3, 4, 9] {
             assert!(!precedes_ordinal_indicator("12º", offset));
+        }
+    }
+
+    #[test]
+    fn ordinal_numbers_need_one_space_digits_and_an_indicator() {
+        for input in ["nº12 ", "Mª2\u{00A0}", "º1\u{202F}"] {
+            assert!(follows_ordinal_number(input, input.len()), "{input:?}");
+        }
+        for input in [
+            "", " ", "nº12", "nº12-", "nº12  ", "nº ", "2ª ", "n12 ", "12 ",
+        ] {
+            assert!(!follows_ordinal_number(input, input.len()), "{input:?}");
+        }
+        for input in [" 2ª", "\u{00A0}12º piso", "\u{202F}1234ª"] {
+            assert!(precedes_ordinal_number(input, 0), "{input:?}");
+        }
+        for input in ["", " ", "2ª", "-2ª", "  2ª", " ª", " nº2", " 2a", " 2"] {
+            assert!(!precedes_ordinal_number(input, 0), "{input:?}");
         }
     }
 }

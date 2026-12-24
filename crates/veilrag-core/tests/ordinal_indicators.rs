@@ -166,6 +166,54 @@ fn ordinal_numbers_after_a_grouped_iban_are_not_extra_groups() -> Result<(), Box
 }
 
 #[test]
+fn ordinal_numbers_beside_a_grouped_identifier_are_not_extra_groups() -> Result<(), Box<dyn Error>>
+{
+    let scanner = full_scanner()?;
+    for (detector, text) in [
+        ("nuss", "28 12345678 40"),
+        ("nuss", "28-12345678-40"),
+        ("es_phone", "612 345 678"),
+        ("es_phone", "612-345-678"),
+        ("es_phone", "+34 612 345 678"),
+        ("es_phone", "0034 612 345 678"),
+        ("payment_card", CARD),
+        ("iban", IBAN),
+    ] {
+        for space in [' ', '\u{00A0}', '\u{202F}'] {
+            for (before, after) in [
+                ("nº1", "2ª"),
+                ("nº12", "12º piso"),
+                ("nº1234", "123ª"),
+                ("nº001", "2ºA"),
+            ] {
+                let input = format!("{before}{space}{text}{space}{after}");
+                assert_findings(&scanner, &input, &[(detector, text)])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn other_numbers_beside_a_grouped_identifier_still_extend_it() -> Result<(), Box<dyn Error>> {
+    let scanner = full_scanner()?;
+    for text in ["612 345 678", "28 12345678 40"] {
+        for (before, after) in [
+            ("1 ", ""),
+            ("", " 2"),
+            // Only the nearest number counts, and only across a space.
+            ("nº1 2 ", ""),
+            ("", " 2 3ª"),
+            ("nº1-", ""),
+            ("", "-2ª"),
+        ] {
+            assert_findings(&scanner, &format!("{before}{text}{after}"), &[])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn numbers_after_an_ordinal_indicator_are_not_phone_prefixes() -> Result<(), Box<dyn Error>> {
     let scanner = full_scanner()?;
     for before in ["nº1 ", "nº001 ", "nº0012 ", "nº00 1 ", "nº001/", "nº001: "] {

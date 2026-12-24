@@ -78,6 +78,8 @@ fn numbers_with_an_ordinal_indicator_do_not_hide_identifiers() -> Result<(), Box
         ("card", "nº1234 4532 0151 1283 0366", "Payment card"),
         ("iban", "ES91 2100 0418 4502 0005 1332 2ª cuota", "IBAN"),
         ("phone", "nº001 612345678", "Spanish phone"),
+        ("grouped phone", "nº12 612 345 678 2ª", "Spanish phone"),
+        ("grouped NUSS", "nº1 28 12345678 40 2ª", "NUSS"),
     ] {
         assert_scan(case_id, text, Some(label))?;
     }

@@ -4,7 +4,7 @@ use super::iban::{IBAN_MAX_LEN, find_iban_candidates, iban_mod97_is_valid};
 use crate::detector::{Detector, ScanContext, ScanStop};
 use crate::detectors::boundary::{
     follows_ordinal_indicator, has_valid_left_boundary, has_valid_right_boundary,
-    precedes_ordinal_indicator,
+    precedes_ordinal_indicator, precedes_ordinal_number,
 };
 use crate::finding::{DetectorId, Severity};
 use crate::span::Span;
@@ -917,6 +917,9 @@ fn left_separator_guard(input: &str, start: usize) -> Option<u8> {
 }
 
 fn right_separator_guard(input: &str, end: usize) -> Option<u8> {
+    if precedes_ordinal_number(input, end) {
+        return None;
+    }
     let mut chars = input.get(end..)?.chars();
     let separator = match chars.next()? {
         ' ' | '\u{00A0}' | '\u{202F}' => b' ',
