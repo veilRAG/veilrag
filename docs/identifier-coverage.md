@@ -58,10 +58,11 @@ An ASCII space can separate a grouped NUSS from another complete identifier or m
 
 ### Token boundaries and Unicode normalization
 
-The detectors are ASCII-only inside a candidate token, but they classify neighboring characters as Unicode scalar values with Rust's `char::is_alphanumeric` behavior and perform no Unicode normalization.
+The detectors are ASCII-only inside a candidate token, but they classify neighboring characters as Unicode scalar values with Rust's `char::is_alphanumeric` behavior, except for the ordinal indicators described below, and perform no Unicode normalization.
 
 - A candidate is only considered at the start of a contiguous Unicode alphanumeric run. Therefore a token adjacent on the left to any Unicode alphanumeric character is not a candidate. On the right, the character immediately after the token must be absent or not Unicode alphanumeric.
 - Precomposed accented letters such as `é` (U+00E9) are Unicode alphanumeric, so they block both a left-attached identifier and a right-attached identifier.
+- The ordinal indicators `ª` (U+00AA) and `º` (U+00BA) are Unicode alphanumeric, but they act as boundaries because Spanish text attaches them to abbreviations and numbers. `Nº12345678Z` reports the DNI at `[3, 12)`. A number that carries an indicator stays separate from its neighbors: `2ª` never extends a grouped card or IBAN, and `nº1234` neither extends the card after it nor acts as an international phone prefix. The email detector still treats both indicators as letters, so `mªjose@example.org` does not report `jose@example.org`.
 - A combining mark such as U+0301 is not Unicode alphanumeric under the current boundary check. It therefore acts as a non-alphanumeric boundary separator: an identifier immediately after a combining mark can start a new run, and an identifier immediately before a combining mark satisfies the right boundary. Consequently the NFD sequence `e` + U+0301 behaves differently from precomposed `é`: attached NFD neighbors can still allow a finding even when the NFC form blocks it. This is a characterization of existing behavior, not a normalization rule.
 - The scanner does not convert NFC to NFD or NFD to NFC. It reports half-open UTF-8 byte offsets into the original fixture bytes, so a precomposed `é` (`C3 A9`, 2 bytes) and an NFD `e` + U+0301 (`65 CC 81`, 3 bytes) can shift the same textual token by one byte.
 

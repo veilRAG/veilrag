@@ -1,7 +1,9 @@
 //! Spanish phone number detection (local and international forms).
 
 use crate::detector::{Detector, ScanContext, ScanStop};
-use crate::detectors::boundary::{has_valid_left_boundary, has_valid_right_boundary};
+use crate::detectors::boundary::{
+    follows_ordinal_indicator, has_valid_left_boundary, has_valid_right_boundary,
+};
 use crate::finding::{DetectorId, Severity};
 use crate::span::Span;
 
@@ -766,7 +768,7 @@ fn country_code_ending_at(input: &str, min: usize, end: usize) -> Option<Country
         && bytes
             .get(cursor..end)
             .is_some_and(|digits| digits.starts_with(b"00"))
-        && has_valid_left_boundary(input, cursor)
+        && can_start_prefix(input, cursor)
     {
         return CountryCode::from_digits(bytes.get(cursor + 2..end)?);
     }
@@ -789,12 +791,18 @@ fn country_code_ending_at(input: &str, min: usize, end: usize) -> Option<Country
             && let Some(zero_start) = join_start.checked_sub(2)
             && zero_start >= min
             && bytes.get(zero_start..join_start) == Some(b"00".as_slice())
-            && has_valid_left_boundary(input, zero_start)
+            && can_start_prefix(input, zero_start)
         {
             return CountryCode::from_digits(bytes.get(join_end..end)?);
         }
     }
     None
+}
+
+/// Returns whether digits at `start` can be an international prefix. The number
+/// in `nº001` counts something else, so it never disqualifies the phone after it.
+fn can_start_prefix(input: &str, start: usize) -> bool {
+    has_valid_left_boundary(input, start) && !follows_ordinal_indicator(input, start)
 }
 
 fn is_prefix_gap_char(ch: char) -> bool {
@@ -987,7 +995,7 @@ fn has_disqualifying_prefix_within(input: &str, min: usize, start: usize) -> boo
                 if token.len() > 5 {
                     return false;
                 }
-                if !has_valid_left_boundary(input, token_start) {
+                if !can_start_prefix(input, token_start) {
                     return false;
                 }
                 if token.starts_with("00") {
