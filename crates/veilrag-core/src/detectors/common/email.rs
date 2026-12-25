@@ -1,5 +1,7 @@
 //! Syntactic email address detection.
 
+mod unicode_marks;
+
 use crate::detector::{Detector, ScanContext, ScanStop};
 use crate::detectors::boundary::{has_valid_left_boundary, has_valid_right_boundary};
 use crate::finding::{DetectorId, Severity};
@@ -74,7 +76,9 @@ fn is_domain_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')
 }
 
-fn is_invisible_format_or_combining(ch: char) -> bool {
+/// Existing email adjacency exclusions, retained verbatim to preserve legacy
+/// format/control, reserved, and non-Mark exclusions.
+fn is_legacy_invisible_format_or_combining(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
@@ -118,6 +122,11 @@ fn is_invisible_format_or_combining(ch: char) -> bool {
             | '\u{E0020}'..='\u{E007F}'
             | '\u{E0100}'..='\u{E01EF}'
     )
+}
+
+/// Existing exclusions plus exact Unicode 17.0 General Category Mark scalars.
+fn is_invisible_format_or_combining(ch: char) -> bool {
+    is_legacy_invisible_format_or_combining(ch) || unicode_marks::is_mark(ch)
 }
 
 fn has_hidden_left_adjacency(input: &str, start: usize) -> bool {
@@ -480,8 +489,20 @@ mod tests {
 
     #[test]
     fn find_email_candidates_rejects_hidden_unicode_adjacency() {
+        // Legacy exclusions plus Unicode 17.0 General Category Mark samples:
+        // U+3099, U+0E48 and U+1D167 (Mn), U+1B44 (Mc), and U+A670 (Me).
         for hidden in [
-            '\u{00AD}', '\u{0301}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{202E}',
+            '\u{00AD}',
+            '\u{0301}',
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{202E}',
+            '\u{3099}',
+            '\u{0E48}',
+            '\u{1D167}',
+            '\u{1B44}',
+            '\u{A670}',
         ] {
             for input in [
                 format!("alice@example.co{hidden}m"),

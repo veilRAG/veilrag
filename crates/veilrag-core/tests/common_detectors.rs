@@ -8,7 +8,7 @@ use veilrag_core::detectors::common::{
     EmailDetector, IbanDetector, PaymentCardDetector, find_iban_candidates,
 };
 use veilrag_core::detectors::spain::{DniDetector, NieDetector, SpainPhoneDetector};
-use veilrag_core::{ScanBudget, ScanStatus, Scanner};
+use veilrag_core::{IncompleteReason, ScanBudget, ScanStatus, Scanner};
 
 fn scanners() -> Result<(Scanner, Scanner), Box<dyn Error>> {
     let forward = Scanner::builder()
@@ -150,5 +150,116 @@ fn iban_outer_suppresses_nested_suffix_without_double_counting_budget() -> Resul
             assert_eq!(report.findings()[0].span().as_range(), 0..input.len());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn email_hidden_marks_and_format_chars_are_rejected_without_matches() -> Result<(), Box<dyn Error>>
+{
+    let scanner = Scanner::builder().register(EmailDetector).build()?;
+    let tight_scanner = Scanner::builder()
+        .with_budget(ScanBudget::new(1, 0))
+        .register(EmailDetector)
+        .build()?;
+
+    // Existing hidden format controls plus Unicode 17.0 General Category Mark
+    // samples: Mn (U+0301, U+0E48, U+3099, U+1D167), Mc (U+1B44), Me (U+A670).
+    let hidden = [
+        '\u{00AD}',
+        '\u{200B}',
+        '\u{200D}',
+        '\u{2060}',
+        '\u{0301}',
+        '\u{0E48}',
+        '\u{3099}',
+        '\u{1D167}',
+        '\u{1B44}',
+        '\u{A670}',
+    ];
+    for ch in hidden {
+        let cases = [
+            format!("te{ch}st@example.org"),
+            format!("test@example.or{ch}g"),
+            format!("{ch}test@example.org"),
+            format!("test@example.org{ch}"),
+        ];
+        for input in cases {
+            for candidate_scanner in [&scanner, &tight_scanner] {
+                let report = candidate_scanner.scan(&input)?;
+                assert_eq!(report.status(), ScanStatus::Complete, "input={input:?}");
+                assert_eq!(report.candidates_evaluated(), 1, "input={input:?}");
+                assert!(report.findings().is_empty(), "input={input:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn email_scanner_preserves_offsets_for_mixed_valid_and_mark_rejected_input()
+-> Result<(), Box<dyn Error>> {
+    let scanner = Scanner::builder().register(EmailDetector).build()?;
+    let input = "Café bob@example.org; ali\u{3099}ce@example.org; test@example.co\u{0E48}m; eve@example.net";
+    let report = scanner.scan(input)?;
+    assert_eq!(report.status(), ScanStatus::Complete);
+    assert_eq!(report.candidates_evaluated(), 4);
+    let observed: Vec<(usize, usize, Option<&str>)> = report
+        .findings()
+        .iter()
+        .map(|finding| {
+            assert_eq!(finding.detector_id(), EmailDetector::ID);
+            (
+                finding.span().start(),
+                finding.span().end(),
+                finding.span().slice(input),
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        vec![
+            (6, 21, Some("bob@example.org")),
+            (66, 81, Some("eve@example.net")),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn email_mark_rejected_candidates_consume_candidate_budget() -> Result<(), Box<dyn Error>> {
+    let scanner = Scanner::builder()
+        .with_budget(ScanBudget::new(2, 10))
+        .register(EmailDetector)
+        .build()?;
+    let input = "ali\u{3099}ce@example.org bob@example.com carol@example.net";
+    let report = scanner.scan(input)?;
+    assert_eq!(
+        report.status(),
+        ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+    );
+    assert_eq!(report.candidates_evaluated(), 2);
+    assert_eq!(report.findings().len(), 1);
+    let finding = &report.findings()[0];
+    assert_eq!(finding.detector_id(), EmailDetector::ID);
+    assert_eq!(finding.span().as_range(), 21..36);
+    assert_eq!(finding.span().slice(input), Some("bob@example.com"));
+    Ok(())
+}
+
+#[test]
+fn email_mark_regression_leaves_spanish_mark_boundaries_unchanged() -> Result<(), Box<dyn Error>> {
+    let scanner = Scanner::builder()
+        .register(DniDetector)
+        .register(EmailDetector)
+        .build()?;
+    let input = "cafe\u{0301}12345678Z\u{3099} ali\u{3099}ce@example.org";
+    let report = scanner.scan(input)?;
+    assert_eq!(report.status(), ScanStatus::Complete);
+    assert_eq!(report.candidates_evaluated(), 2);
+    assert_eq!(report.findings().len(), 1);
+    let finding = &report.findings()[0];
+    assert_eq!(finding.detector_id(), DniDetector::ID);
+    assert_eq!(finding.span().as_range(), 6..15);
+    assert_eq!(finding.span().slice(input), Some("12345678Z"));
     Ok(())
 }
