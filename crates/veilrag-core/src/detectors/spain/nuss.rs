@@ -85,12 +85,13 @@ pub fn nuss_check_control(code_and_serial: &str) -> Option<u32> {
 /// Lazily locates all boundary-valid syntactic NUSS candidates in `input`.
 ///
 /// Candidates are twelve ASCII digits, either compact (`CCDDDDDDDDKK`) or grouped
-/// at the 2+8+2 boundaries with a single standard separator (`' '`, `'-'`, or `'/'`)
-/// at each boundary. Standard separators may differ across the two boundaries.
-/// Both sides are bounded by non-alphanumeric Unicode characters (or string
-/// edges), and candidates that form part of a longer digit sequence are rejected.
-/// Code-table and control-digit validation are intentionally not performed so
-/// callers can inspect syntactic candidates directly.
+/// at the 2+8+2 boundaries with a single separator (`' '`, `'-'`, `'/'`, U+00A0
+/// no-break space, or U+202F narrow no-break space) at each boundary. Separators
+/// may differ across the two boundaries. Both sides are bounded by
+/// non-alphanumeric Unicode characters (or string edges), and candidates that
+/// form part of a longer digit sequence are rejected. Code-table and
+/// control-digit validation are intentionally not performed so callers can
+/// inspect syntactic candidates directly.
 pub fn find_nuss_candidates(input: &str) -> impl Iterator<Item = Span> + '_ {
     iter_nuss_candidates(input)
         .filter_map(|candidate| Span::new(input, candidate.start, candidate.end).ok())
@@ -119,16 +120,18 @@ fn match_nuss_at(input: &str, start: usize) -> Option<NussCandidate> {
                 return None;
             }
             digits.copy_from_slice(slice);
-            (start + 12, false)
+            (start.checked_add(12)?, false)
         }
-        first_separator if is_group_separator(first_separator) => {
-            let second_separator = *rest.get(11)?;
-            if !is_group_separator(second_separator) {
-                return None;
-            }
+        _ => {
+            let sep1_len = group_separator_len(rest.get(2..)?)?;
+            let serial_start = 2usize.checked_add(sep1_len)?;
+            let second_sep_pos = serial_start.checked_add(8)?;
+            let sep2_len = group_separator_len(rest.get(second_sep_pos..)?)?;
+            let control_start = second_sep_pos.checked_add(sep2_len)?;
+            let end_rel = control_start.checked_add(2)?;
             let code = rest.get(..2)?;
-            let serial = rest.get(3..11)?;
-            let control = rest.get(12..14)?;
+            let serial = rest.get(serial_start..second_sep_pos)?;
+            let control = rest.get(control_start..end_rel)?;
             if !code.iter().all(|byte| byte.is_ascii_digit())
                 || !serial.iter().all(|byte| byte.is_ascii_digit())
                 || !control.iter().all(|byte| byte.is_ascii_digit())
@@ -138,9 +141,8 @@ fn match_nuss_at(input: &str, start: usize) -> Option<NussCandidate> {
             digits.get_mut(..2)?.copy_from_slice(code);
             digits.get_mut(2..10)?.copy_from_slice(serial);
             digits.get_mut(10..12)?.copy_from_slice(control);
-            (start + 14, true)
+            (start.checked_add(end_rel)?, true)
         }
-        _ => return None,
     };
 
     if !has_valid_left_boundary(input, start) || !has_valid_right_boundary(input, end) {
@@ -162,8 +164,15 @@ fn match_nuss_at(input: &str, start: usize) -> Option<NussCandidate> {
     })
 }
 
-fn is_group_separator(byte: u8) -> bool {
-    matches!(byte, b' ' | b'-' | b'/')
+/// Returns the UTF-8 byte length of a supported 2+8+2 group separator at the
+/// start of `rest`, or `None` if no supported separator begins there.
+fn group_separator_len(rest: &[u8]) -> Option<usize> {
+    match rest {
+        [b' ' | b'-' | b'/', ..] => Some(1),
+        [0xC2, 0xA0, ..] => Some(2),       // U+00A0 no-break space
+        [0xE2, 0x80, 0xAF, ..] => Some(3), // U+202F narrow no-break space
+        _ => None,
+    }
 }
 
 fn extends_digit_chain(mut chars: impl Iterator<Item = char>, grouped: bool) -> bool {
@@ -324,6 +333,14 @@ mod tests {
             ("01-12345678-84", &[(0, 14, "01-12345678-84")]),
             ("01/12345678/84", &[(0, 14, "01/12345678/84")]),
             ("28/12345678-40", &[(0, 14, "28/12345678-40")]),
+            (
+                "01\u{00A0}12345678\u{00A0}84",
+                &[(0, 16, "01\u{00A0}12345678\u{00A0}84")],
+            ),
+            (
+                "01\u{202F}12345678\u{202F}84",
+                &[(0, 18, "01\u{202F}12345678\u{202F}84")],
+            ),
             ("28 09999999 69", &[(0, 14, "28 09999999 69")]),
             ("28 10000000 16", &[(0, 14, "28 10000000 16")]),
             ("01 00000000 76", &[(0, 14, "01 00000000 76")]),
@@ -388,6 +405,16 @@ mod tests {
             "01 12345678 84,0",
             "12\u{00A0}01 12345678 84",
             "01 12345678 84\u{202F}0",
+            "9\u{00A0}01 12345678 84",
+            "9\u{202F}01 12345678 84",
+            "12\u{00A0}01\u{00A0}12345678\u{00A0}84",
+            "12\u{202F}01\u{202F}12345678\u{202F}84",
+            "01\u{00A0}12345678\u{00A0}84\u{00A0}0",
+            "01\u{202F}12345678\u{202F}84\u{202F}0",
+            "9 01\u{00A0}12345678\u{00A0}84",
+            "9 01\u{202F}12345678\u{202F}84",
+            "01\u{00A0}12345678\u{202F}84\u{00A0}9",
+            "01\u{202F}12345678\u{00A0}84 9",
             // Malformed, doubled, missing, or non-standard separators.
             "01  12345678 84",
             "01 12345678  84",
@@ -396,8 +423,23 @@ mod tests {
             "01__12345678_84",
             "01.12345678.84",
             "01\t12345678\t84",
-            "01\u{00A0}12345678\u{00A0}84",
-            "01\u{202F}12345678\u{202F}84",
+            "01\u{00A0}\u{00A0}12345678\u{00A0}84",
+            "01\u{202F}\u{202F}12345678\u{202F}84",
+            "01 \u{00A0}12345678 84",
+            "01\u{00A0}12345678\u{00A0}\u{00A0}84",
+            "01\u{00BF}12345678\u{00BF}84",
+            "01\u{200F}12345678\u{200F}84",
+            "01\u{202E}12345678\u{202E}84",
+            "01\u{2009}12345678\u{2009}84",
+            "01\u{00A0}1234567\u{00A0}84",
+            "01\u{202F}123456789\u{202F}84",
+            "01\u{00A0}12345678\u{00A0}8",
+            "01\u{202F}12345678\u{202F}8",
+            "01\u{00A0}12345678\u{00A0}844",
+            "01\u{202F}12345678\u{202F}84A",
+            "A01\u{00A0}12345678\u{00A0}84",
+            "café01\u{202F}12345678\u{202F}84",
+            "01\u{00A0}12345678\u{00A0}84Z",
             "01 1234567 844",
             "01 1234567 884",
             "01 123456789 84",
@@ -416,6 +458,138 @@ mod tests {
         ] {
             assert_no_spans(input);
         }
+    }
+
+    #[test]
+    fn find_nuss_candidates_accepts_mixed_unicode_grouping_and_reports_utf8_spans() {
+        const SEPARATORS: [&str; 5] = [" ", "-", "/", "\u{00A0}", "\u{202F}"];
+        for first in SEPARATORS {
+            for second in SEPARATORS {
+                let input = format!("01{first}12345678{second}84");
+                let end = input.len();
+                assert_spans(&input, &[(0, end, input.as_str())]);
+            }
+        }
+
+        let cases: &[(&str, &[ExpectedSpan<'_>])] = &[
+            (
+                "01\u{00A0}12345678\u{00A0}84",
+                &[(0, 16, "01\u{00A0}12345678\u{00A0}84")],
+            ),
+            (
+                "01\u{202F}12345678\u{202F}84",
+                &[(0, 18, "01\u{202F}12345678\u{202F}84")],
+            ),
+            ("01 12345678\u{00A0}84", &[(0, 15, "01 12345678\u{00A0}84")]),
+            ("01\u{00A0}12345678 84", &[(0, 15, "01\u{00A0}12345678 84")]),
+            (
+                "01\u{00A0}12345678\u{202F}84",
+                &[(0, 17, "01\u{00A0}12345678\u{202F}84")],
+            ),
+            (
+                "01\u{202F}12345678\u{00A0}84",
+                &[(0, 17, "01\u{202F}12345678\u{00A0}84")],
+            ),
+            ("28-12345678\u{00A0}40", &[(0, 15, "28-12345678\u{00A0}40")]),
+            ("28\u{202F}12345678/40", &[(0, 16, "28\u{202F}12345678/40")]),
+            (
+                "Café\u{00A0}01\u{00A0}12345678\u{00A0}84",
+                &[(7, 23, "01\u{00A0}12345678\u{00A0}84")],
+            ),
+            (
+                "Café 01\u{202F}12345678\u{202F}84",
+                &[(6, 24, "01\u{202F}12345678\u{202F}84")],
+            ),
+            (
+                "😀01\u{202F}12345678\u{202F}84😀",
+                &[(4, 22, "01\u{202F}12345678\u{202F}84")],
+            ),
+            (
+                "😀01\u{00A0}12345678\u{00A0}84.",
+                &[(4, 20, "01\u{00A0}12345678\u{00A0}84")],
+            ),
+            (
+                "NUSS=01\u{202F}12345678\u{00A0}84.",
+                &[(5, 22, "01\u{202F}12345678\u{00A0}84")],
+            ),
+            (
+                "(28\u{00A0}09999999\u{202F}69)",
+                &[(1, 18, "28\u{00A0}09999999\u{202F}69")],
+            ),
+        ];
+        for &(input, expected) in cases {
+            assert_spans(input, expected);
+        }
+    }
+
+    #[test]
+    fn nuss_detector_validates_unicode_grouped_forms_and_rejects_bad_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(NussDetector).build()?;
+
+        let accepted: &[(&str, usize, usize)] = &[
+            ("01\u{00A0}12345678\u{00A0}84", 0, 16),
+            ("01\u{202F}12345678\u{202F}84", 0, 18),
+            ("01 12345678\u{00A0}84", 0, 15),
+            ("28\u{00A0}12345678/40", 0, 15),
+            ("28\u{202F}09999999\u{00A0}69", 0, 17),
+            ("Café\u{202F}01\u{00A0}12345678\u{202F}84", 8, 25),
+        ];
+        for &(input, start, end) in accepted {
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "input={input:?}");
+            assert_eq!(report.candidates_evaluated(), 1, "input={input:?}");
+            assert_eq!(report.findings().len(), 1, "input={input:?}");
+            assert_eq!(
+                report.findings()[0].span().as_range(),
+                start..end,
+                "input={input:?}"
+            );
+            assert_eq!(report.findings()[0].detector_id(), NussDetector::ID);
+            assert_eq!(report.findings()[0].severity(), Severity::High);
+        }
+
+        for rejected in [
+            "01\u{00A0}12345678\u{00A0}85",
+            "01\u{202F}12345678\u{202F}85",
+            "01 12345678\u{00A0}85",
+            "01\u{00A0}12345679\u{00A0}84",
+            "28\u{00A0}09999999\u{202F}68",
+            "28\u{202F}10000000\u{202F}40",
+        ] {
+            let report = scanner.scan(rejected)?;
+            assert!(report.is_complete(), "input={rejected:?}");
+            assert_eq!(report.candidates_evaluated(), 1, "input={rejected:?}");
+            assert!(report.findings().is_empty(), "input={rejected:?}");
+        }
+
+        for code in [0u32, 54, 55, 57, 98] {
+            let control = reference_control(code, 12_345_678);
+            let input = format!("{code:02}\u{00A0}12345678\u{00A0}{control:02}");
+            let report = scanner.scan(&input)?;
+            assert!(report.is_complete(), "input={input:?}");
+            assert_eq!(report.candidates_evaluated(), 1, "input={input:?}");
+            assert!(report.findings().is_empty(), "input={input:?}");
+        }
+
+        // Malformed Unicode separators and preserved external continuation guards
+        // must not yield candidates.
+        for rejected in [
+            "01\u{00A0}12345678\u{00A0}8",
+            "01\u{202F}12345678\u{202F}8",
+            "01\u{00A0}\u{00A0}12345678\u{00A0}84",
+            "01 \u{00A0}12345678 84",
+            "01\u{00BF}12345678\u{00BF}84",
+            "01\u{200F}12345678\u{200F}84",
+            "12\u{00A0}01\u{00A0}12345678\u{00A0}84",
+            "01\u{202F}12345678\u{202F}84\u{202F}0",
+        ] {
+            let report = scanner.scan(rejected)?;
+            assert!(report.is_complete(), "input={rejected:?}");
+            assert_eq!(report.candidates_evaluated(), 0, "input={rejected:?}");
+            assert!(report.findings().is_empty(), "input={rejected:?}");
+        }
+        Ok(())
     }
 
     #[test]
