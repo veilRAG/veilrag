@@ -223,7 +223,7 @@ crates/
 - [Architecture & Open-Core Workspace](docs/architecture.md)
 - [Security & Supply Chain Design (including planned controls)](docs/supply-chain-security.md)
 - [Compliance Mapping, Lineage Levels & Manifest Schema](docs/compliance-mapping.md)
-- [Spanish Identifier Coverage](docs/identifier-coverage.md)
+- [Identifier Coverage and Detector Boundaries](docs/identifier-coverage.md)
 - [Incremental Release Roadmap](docs/roadmap.md)
 
 ---
@@ -234,6 +234,7 @@ Local synthetic-corpus checks are executable with `cargo test -p veilrag-cli --l
 
 - **Synthetic corpus (`tests/corpus/`):** Per-detector fixtures (`card/`, `dni/`, `email/`, `iban/`, `nif/`, `phone/`), identifier and structured acceptance cases (`t08-identifiers/`, `t08-acceptance/`), the frozen `evaluation-v1/` set, and expected labels in `expected-results/` (strictly synthetic, never real personal data).
 - **Metrics planned per release:** throughput (MB/s), peak RAM, binary size, startup time, direct/transitive dependency count, precision/recall per detector, extraction coverage, partially analyzed ratio, and residual findings after sanitization.
+- **Identifier boundary conventions:** Grouped IBAN, payment-card, Spanish-phone and NUSS spans accept ASCII space, no-break space (`U+00A0`) and narrow no-break space (`U+202F`) as grouping spaces; grouped-card short-neighbor rules, IBAN trailing amounts, Spanish phone adjacent-token rules and the narrow compact-`1` payment-card eligibility heuristic are documented in [Identifier Coverage and Detector Boundaries](docs/identifier-coverage.md).
 - **Known limitations:** Rich document extraction (`.pdf`, `.docx`, `.xlsx`, `.zip`) is planned for `v0.3.0`; image-only scanned PDFs are planned to be flagged as coverage gaps (no embedded OCR). Entity CIF follows the documented T08 compatibility control policy and personal `K/L/M` NIF covers the seven-ASCII-digit numeric subset only; early releases use deterministic validation/heuristics rather than ML-based NER (planned as optional local ONNX in `v3.0.0`); references to GDPR / EU AI Act are technical support indicators, not legal advice.
 
 ---

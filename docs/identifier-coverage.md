@@ -2,7 +2,7 @@
 
 ## Scope and baseline
 
-This document describes the Spanish tax identifiers and NUSS detected by `veilrag scan`. The DNI and NIE fixtures characterize the behavior at `2b7820b5`. T08 adds source-backed synthetic fixtures for entity NIF/CIF and the numeric forms of personal NIF K/L/M.
+This document describes the Spanish tax identifiers and NUSS detected by `veilrag scan`, together with the common IBAN and payment-card and Spanish phone boundary rules that share grouped-span handling, Unicode grouping spaces, and cross-detector overlap behavior. The DNI and NIE fixtures characterize the behavior at `2b7820b5`. T08 adds source-backed synthetic fixtures for entity NIF/CIF and the numeric forms of personal NIF K/L/M.
 
 The source specifications for the frozen contract are the [Eustat control specification](https://www.eustat.eus/documentos/datos/CT_fusion_cas.pdf#page=25), the [AEAT identifier specification](https://www.caib.es/sites/civitasmanualsisuport/f/41519#page=9), and [RD 1065/2007, arts. 19–20](https://www.boe.es/buscar/act.php?id=BOE-A-2007-15984#a19), as recorded in the [T08 task report](t08-task-report.md).
 
@@ -50,15 +50,58 @@ The check letter uses the personal mod-23 table `TRWAGMYFPDXBNJZSQVHLCKE[number 
 
 ### Social Security number (NUSS)
 
-`nuss` has severity `high`. It accepts twelve ASCII digits in compact form or as groups of two, eight, and two digits. A single space, hyphen, or slash can separate each pair of groups. It uses the TGSS code table and the short- and long-serial mod-97 rules documented in the [T08 task report](t08-task-report.md).
+`nuss` has severity `high`. It accepts twelve ASCII digits in compact form or as groups of two, eight, and two digits. A single grouping space from the Unicode grouping-space class (`U+0020`, `U+00A0`, or `U+202F`), an ASCII hyphen, or an ASCII slash can separate each pair of groups; mixed grouping-space widths within one token are accepted. It uses the TGSS code table and the short- and long-serial mod-97 rules documented in the [T08 task report](t08-task-report.md).
 
-An ASCII space can separate a grouped NUSS from another complete identifier or multi-digit number. A single ASCII digit immediately outside a grouped token, separated by one space, is treated as an ambiguous extension. The detector also protects against nearby digit chains joined by punctuation or nonbreaking grouping spaces.
+An ordinary ASCII space can separate a grouped NUSS from another complete identifier or multi-digit number. A single ASCII digit immediately outside a grouped token, separated by one ASCII space, is treated as an ambiguous extension. External NBSP (`U+00A0`) or NNBSP (`U+202F`) is not a prose separator for continuation purposes: a grouped NUSS joined to a neighboring digit chain through NBSP or NNBSP is rejected as a longer digit chain, even though NBSP/NNBSP are valid internal group separators. The detector also protects against nearby digit chains joined by punctuation or nonbreaking grouping spaces. For example, visual escape notation `12\u{00A0}28\u{00A0}12345678\u{00A0}40` and `28\u{202F}12345678\u{202F}40\u{202F}0` yield no NUSS finding.
+
+### Unicode grouping-space class
+
+The agreed grouping-space class is exactly three characters: ASCII space `U+0020` (1 UTF-8 byte), no-break space `U+00A0` (2 UTF-8 bytes, `C2 A0`), and narrow no-break space `U+202F` (3 UTF-8 bytes, `E2 80 AF`). Grouped IBAN, space-grouped payment-card, space-grouped Spanish-phone, and grouped NUSS tokens accept any member of this class at their group separators, including mixed widths inside a single token. Finding spans are raw half-open UTF-8 byte ranges into the original input and include every separator byte. When a token is placed after a multibyte accented or emoji prefix, offsets count the prefix's UTF-8 byte length.
+
+### Payment cards
+
+`payment_card` has severity `critical`. It accepts compact 13–19 digit candidates and consistently grouped space- or hyphen-separated 13–19 digit forms, validated by Luhn. Space-grouped forms use the grouping-space class above. For the first synthetic card fixture `4532 0151 1283 0366` (`A`), the exact raw span is 19 bytes with ASCII spaces, 22 bytes with uniform NBSP, and 25 bytes with uniform NNBSP; mixed widths and multibyte prefixes preserve the corresponding raw byte range.
+
+The grouped-card short-neighbor and slash-token rules are:
+
+- A complete grouped card keeps its own span when adjacent to short numeric neighbors, amounts, or date-like slash tokens: `A 12/28`, `A 123`, `A 50 EUR`, `A 1`, `A 18`, `12/28 A` (`[6,25)`), `123 A` (`[4,23)`), `50 A` (`[3,22)`), `1 A` (`[2,21)`), `18 A` (`[3,22)`), `50 EUR A` (`[7,26)`), `24/12/2026 A` (`[11,30)`), and `A 24/12/2026` (`[0,19)`). The `A 18` case is double-Luhn (both the 16-digit card and the combined 18 digits pass Luhn), but the detector reports only `A` at `[0,19)`, not the 18-digit span `[0,22)`.
+- `A 2028` and `A 1234` form 20-digit grouped chains and yield zero findings, consistent with ordinary 20–25-digit grouped chains. No arbitrary interior Luhn-valid substring is salvaged from a longer space-grouped, hyphen-grouped, compact, or alphanumeric-attached candidate.
+- A legitimate 19-digit `4-4-4-4-3` card whose 16-digit prefix fails Luhn is still reported as the full 19-digit/full raw span when the complete 19 digits pass Luhn.
+- Exhausting the candidate budget while resolving a grouped chain before any fallback stops cleanly as `Incomplete(CandidateBudgetExhausted)` rather than emitting a fallback finding or returning complete.
+
+Two independent cards separated by NBSP are both detected at their individual raw spans. A card-shaped Luhn-valid suffix inside a mod-97-valid IBAN is suppressed by the IBAN overlap guard, including long NNBSP-grouped IBANs whose raw byte span exceeds 64 bytes.
+
+**Compact `1`-prefix eligibility heuristic.** For compact 13–19 digit payment-card runs that start with `1`, eligibility is intentionally narrower than Luhn alone:
+
+- Luhn-valid 15-digit compact runs are eligible as UATP-shaped candidates.
+- Luhn-valid compact `1946`-prefixed runs are eligible at 15, 16, 18, and 19 digits.
+- Adjacent lengths remain disallowed even when Luhn-valid: `1946` at 13, 14, or 17 digits and `17…`/`18…` at 13, 14, 16, 17, 18, or 19 digits.
+- Timestamp-shaped compact runs are filtered before candidate evaluation. In particular, the Luhn-valid epoch trio `1798070400054` (13 digits), `1798070400054000` (16 digits), and `1798070400054000000` (19 digits), and the non-Luhn issue examples `1798070400000`, `1798070400000000`, and `1798070400000000000`, produce zero payment-card findings in plain text, JSON numeric fields, and JSON strings. Timestamp-only input consumes zero candidates and completes with `max_candidates = 1`; a stream of many timestamps followed by one genuine card succeeds with `max_candidates = 1`.
+
+### IBAN
+
+`iban` has severity `critical`. It preserves the existing ISO 13616 registry lengths, country-code checks, and ISO 7064 mod-97 validation. Grouped IBANs accept the Unicode grouping-space class (including mixed widths inside one IBAN) as well as the existing ASCII hyphen grouping; original raw spans include every separator byte. For the first synthetic IBAN fixture `ES91 2100 0418 4502 0005 1332` (`I`), the exact raw span is 29 bytes with ASCII spaces, 34 bytes with uniform NBSP, and 39 bytes with uniform NNBSP.
+
+- Space-separated trailing amounts, years, and short numeric tokens do not disqualify or extend a complete IBAN: `I 500 EUR`, `I 1.500,00 EUR`, `I 2026`, `I 12`, `I 0000`, and `I 1` each emit one critical `iban` finding over `[0,29)` for `I`.
+- Contiguous excess digits (for example the 25-digit compact form `ES91210004184502000513320`), hyphenated numeric continuations (such as `I-0000` and `ES91-2100-0418-4502-0005-1332-0000`), invalid checksums, and unknown country codes remain rejected. `normalize_iban` still requires the entire input to be exactly one IBAN, so every input with a trailing amount returns `None`.
+- In either detector registration order, `I 500 EUR` and a valid IBAN containing a Luhn-valid card-shaped suffix followed by `500 EUR` emit only `iban` and zero `payment_card` findings, with the amount separated by ASCII space, NBSP, or NNBSP. This overlap suppression also covers long NNBSP-grouped IBANs whose raw span exceeds 64 bytes (for example a synthetic valid 29-character `EG` IBAN grouped with NNBSP at 68 raw bytes whose suffix is the card-shaped `4532 0151 1283 0366`).
+
+### Spanish phone numbers
+
+`es_phone` has severity `medium`. Existing local and international prefix forms and standalone normalization remain supported. Space-grouped phone forms accept the Unicode grouping-space class, including mixed widths, in addition to the existing ASCII hyphen and dot grouped forms. For the first synthetic grouped fixture `612 345 678` (`P`), the exact raw span is 11 bytes with ASCII spaces, 13 bytes with uniform NBSP, and 15 bytes with uniform NNBSP. For `+34 P`, the raw span is 15/18/21 bytes for ASCII/NBSP/NNBSP; for `0034 P`, it is 16/19/22 bytes.
+
+The adjacent-token and letter-period rules are:
+
+- Adjacent complete Spanish phones remain independent: `P P` emits `[0,11)` and `[12,23)`; compact `Pc-Pc` emits `[0,9)` and `[10,19)`.
+- Valid complete date tokens and standalone five-digit postal-code-style tokens can sit next to a phone without suppressing it: `P 28013 Madrid` emits `[0,11)`, `+34 P 28013 Madrid` emits `[0,15)`, `28013 P` emits `[6,17)`, `2026-12-24 P` emits `[11,22)`, and `P 2026-12-24` emits `[0,11)`.
+- Arbitrary short numeric neighbors remain rejected: `123 P`, `P 901`, `P 1234`, and `+34 P 9` yield zero findings. Non-standalone five-digit continuations such as `P 280134` and malformed dates such as `2026-13-45 P` remain rejected. Hyphenated numeric continuations `P-12`, `123-Pc`, and `Pc-12` remain rejected. Existing foreign-prefix rejections remain unchanged.
+- A period immediately before a phone is accepted when it follows a letter: `Tel.Pc` emits `[4,13)` and `Tel.612.345.678` emits `[4,15)`. A leading period (`.Pc`), a digit-preceded period (`0.Pc`), and a currency-preceded period (`€.612345678`) remain rejected.
 
 ## Current boundary, Unicode, and overlap behavior
 
 ### Token boundaries and Unicode normalization
 
-The detectors are ASCII-only inside a candidate token, but they classify neighboring characters as Unicode scalar values with Rust's `char::is_alphanumeric` behavior and perform no Unicode normalization.
+Identifier characters inside detector candidates are ASCII-only; grouped separator spans may also contain the Unicode grouping-space class described above. Detectors classify neighboring characters as Unicode scalar values with Rust's `char::is_alphanumeric` behavior and perform no Unicode normalization.
 
 - A candidate is only considered at the start of a contiguous Unicode alphanumeric run. Therefore a token adjacent on the left to any Unicode alphanumeric character is not a candidate. On the right, the character immediately after the token must be absent or not Unicode alphanumeric.
 - Precomposed accented letters such as `é` (U+00E9) are Unicode alphanumeric, so they block both a left-attached identifier and a right-attached identifier.
