@@ -261,6 +261,14 @@ fn financial_unicode_card_and_iban_plain_text_and_json_exit_one() -> Result<(), 
     let json = json_with_marker(
         r#""card_nbsp":"4532\u00a00151\u00a01283\u00a00366","card_nnbsp":"4532\u202f0151\u202f1283\u202f0366","iban_nbsp":"ES91\u00a02100\u00a00418\u00a04502\u00a00005\u00a01332","iban_nnbsp":"ES91\u202f2100\u202f0418\u202f4502\u202f0005\u202f1332""#,
     );
+    let json_sensitive = [
+        CARD_A,
+        IBAN_ES,
+        card_nbsp.as_str(),
+        card_nnbsp.as_str(),
+        iban_nbsp.as_str(),
+        iban_nnbsp.as_str(),
+    ];
     exercise_case(
         "financial_unicode_json_critical",
         "json",
@@ -268,7 +276,7 @@ fn financial_unicode_card_and_iban_plain_text_and_json_exit_one() -> Result<(), 
         "critical",
         1,
         ExpectedCounts::new(2, 2, 0, 0),
-        &[CARD_A, IBAN_ES],
+        &json_sensitive,
     )?;
     exercise_case(
         "financial_unicode_json_medium",
@@ -277,7 +285,7 @@ fn financial_unicode_card_and_iban_plain_text_and_json_exit_one() -> Result<(), 
         "medium",
         1,
         ExpectedCounts::new(2, 2, 0, 0),
-        &[CARD_A, IBAN_ES],
+        &json_sensitive,
     )?;
     Ok(())
 }
@@ -345,6 +353,7 @@ fn phone_unicode_grouping_spaces_plain_text_and_json_exit_codes() -> Result<(), 
     let phone_nbsp = replace_spaces(&format!("+34 {PHONE_GROUPED}"), NBSP);
     let phone_nnbsp = replace_spaces(&format!("0034 {PHONE_GROUPED}"), NNBSP);
     let phone_mixed = format!("612{NBSP}345{NNBSP}678");
+    let phone_compact_nbsp = replace_spaces(PHONE_COMPACT, NBSP);
     let text = format!("{CONTENT_MARKER}\n{phone_nbsp}\n{phone_nnbsp}\n{phone_mixed}\n");
     let sensitive = [
         phone_nbsp.as_str(),
@@ -373,6 +382,14 @@ fn phone_unicode_grouping_spaces_plain_text_and_json_exit_codes() -> Result<(), 
     let json = json_with_marker(
         r#""phone_nbsp":"+34\u00a0612\u00a0345\u00a0678","phone_nnbsp":"0034\u202f612\u202f345\u202f678","phone_mixed":"612\u00a0345\u202f678","phone_compact_nbsp":"612\u00a0345\u00a0678""#,
     );
+    let json_sensitive = [
+        PHONE_GROUPED,
+        PHONE_COMPACT,
+        phone_nbsp.as_str(),
+        phone_nnbsp.as_str(),
+        phone_mixed.as_str(),
+        phone_compact_nbsp.as_str(),
+    ];
     exercise_case(
         "phone_unicode_json_critical",
         "json",
@@ -380,7 +397,7 @@ fn phone_unicode_grouping_spaces_plain_text_and_json_exit_codes() -> Result<(), 
         "critical",
         0,
         ExpectedCounts::new(0, 0, 4, 0),
-        &[PHONE_GROUPED, PHONE_COMPACT],
+        &json_sensitive,
     )?;
     exercise_case(
         "phone_unicode_json_medium",
@@ -389,7 +406,7 @@ fn phone_unicode_grouping_spaces_plain_text_and_json_exit_codes() -> Result<(), 
         "medium",
         1,
         ExpectedCounts::new(0, 0, 4, 0),
-        &[PHONE_GROUPED, PHONE_COMPACT],
+        &json_sensitive,
     )?;
     Ok(())
 }
@@ -424,6 +441,7 @@ fn nuss_grouped_and_unicode_plain_text_and_json_exit_codes() -> Result<(), Box<d
     let json = json_with_marker(
         r#""nuss_ascii":"28 12345678 40","nuss_nbsp":"28\u00a012345678\u00a040","nuss_nnbsp":"28\u202f12345678\u202f40""#,
     );
+    let json_sensitive = [NUSS_GROUPED, nuss_nbsp.as_str(), nuss_nnbsp.as_str()];
     exercise_case(
         "nuss_json_critical",
         "json",
@@ -431,7 +449,7 @@ fn nuss_grouped_and_unicode_plain_text_and_json_exit_codes() -> Result<(), Box<d
         "critical",
         0,
         ExpectedCounts::new(0, 0, 0, 3),
-        &[NUSS_GROUPED],
+        &json_sensitive,
     )?;
     exercise_case(
         "nuss_json_medium",
@@ -440,7 +458,7 @@ fn nuss_grouped_and_unicode_plain_text_and_json_exit_codes() -> Result<(), Box<d
         "medium",
         1,
         ExpectedCounts::new(0, 0, 0, 3),
-        &[NUSS_GROUPED],
+        &json_sensitive,
     )?;
     Ok(())
 }
@@ -486,6 +504,20 @@ fn combined_four_detectors_plain_text_and_json_complete_and_private() -> Result<
     let json = json_with_marker(
         r#""card":"4532\u00a00151\u00a01283\u00a00366","iban":"ES91\u00a02100\u00a00418\u00a04502\u00a00005\u00a01332","phone":"+34\u202f612\u202f345\u202f678","nuss":"28\u202f12345678\u202f40""#,
     );
+    let card_nbsp = replace_spaces(CARD_A, NBSP);
+    let iban_nbsp = replace_spaces(IBAN_ES, NBSP);
+    let phone_nnbsp = replace_spaces(&format!("+34 {PHONE_GROUPED}"), NNBSP);
+    let nuss_nnbsp = replace_spaces(NUSS_GROUPED, NNBSP);
+    let json_sensitive = [
+        CARD_A,
+        IBAN_ES,
+        PHONE_GROUPED,
+        NUSS_GROUPED,
+        card_nbsp.as_str(),
+        iban_nbsp.as_str(),
+        phone_nnbsp.as_str(),
+        nuss_nnbsp.as_str(),
+    ];
     exercise_case(
         "combined_json_critical",
         "json",
@@ -493,7 +525,7 @@ fn combined_four_detectors_plain_text_and_json_complete_and_private() -> Result<
         "critical",
         1,
         ExpectedCounts::new(1, 1, 1, 1),
-        &[CARD_A, IBAN_ES, PHONE_GROUPED, NUSS_GROUPED],
+        &json_sensitive,
     )?;
     exercise_case(
         "combined_json_medium",
@@ -502,7 +534,7 @@ fn combined_four_detectors_plain_text_and_json_complete_and_private() -> Result<
         "medium",
         1,
         ExpectedCounts::new(1, 1, 1, 1),
-        &[CARD_A, IBAN_ES, PHONE_GROUPED, NUSS_GROUPED],
+        &json_sensitive,
     )?;
     Ok(())
 }

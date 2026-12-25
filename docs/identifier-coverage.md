@@ -1,4 +1,4 @@
-# Spanish identifier coverage
+# Identifier coverage and detector boundaries
 
 ## Scope and baseline
 
@@ -68,6 +68,8 @@ The grouped-card short-neighbor and slash-token rules are:
 - `A 2028` and `A 1234` form 20-digit grouped chains and yield zero findings, consistent with ordinary 20–25-digit grouped chains. No arbitrary interior Luhn-valid substring is salvaged from a longer space-grouped, hyphen-grouped, compact, or alphanumeric-attached candidate.
 - A legitimate 19-digit `4-4-4-4-3` card whose 16-digit prefix fails Luhn is still reported as the full 19-digit/full raw span when the complete 19 digits pass Luhn.
 - Exhausting the candidate budget while resolving a grouped chain before any fallback stops cleanly as `Incomplete(CandidateBudgetExhausted)` rather than emitting a fallback finding or returning complete.
+
+The single exterior 1–3-digit neighbor rule applies only to chains of at most 19 digits; chains of 26 or more digits use complete-only partitioning and never skip an interior short group.
 
 Two independent cards separated by NBSP are both detected at their individual raw spans. A card-shaped Luhn-valid suffix inside a mod-97-valid IBAN is suppressed by the IBAN overlap guard, including long NNBSP-grouped IBANs whose raw byte span exceeds 64 bytes.
 

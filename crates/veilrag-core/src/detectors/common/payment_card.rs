@@ -32,7 +32,7 @@ const IBAN_WINDOW_TRAILING_CONTEXT: usize = 16;
 /// `U+202F`) or hyphens (13..=19 digits, 2..=5 groups, first group length in
 /// 4..=12, non-zero first digit). Compact digit runs of 13 or more digits,
 /// consistently hyphen-grouped syntactic card tokens, and exterior
-/// slash-connected digit tokens (`<digits>/<digits>`) are treated as
+/// slash-connected digit tokens (`<digits>(/<digits>)+`) are treated as
 /// independent tokens across a single grouping space in either order with
 /// space-grouped chains; hyphen chains are never split internally.
 ///
@@ -137,7 +137,7 @@ pub fn luhn_is_valid(digits: &str) -> bool {
 /// consistently grouped digits using single grouping spaces (`U+0020`,
 /// `U+00A0`, `U+202F`) or hyphens. Compact runs of 13 or more digits,
 /// consistently hyphen-grouped syntactic card tokens, and exterior
-/// slash-connected digit tokens (`<digits>/<digits>`) are treated as
+/// slash-connected digit tokens (`<digits>(/<digits>)+`) are treated as
 /// independent tokens across a single grouping space in either order with
 /// space-grouped chains; hyphen chains are never split internally.
 ///
@@ -250,18 +250,168 @@ fn grouping_space_at(input: &str, index: usize) -> Option<usize> {
     is_grouping_space(ch).then_some(ch.len_utf8())
 }
 
-fn has_left_slash_digits(bytes: &[u8], start: usize) -> bool {
-    start >= 2
-        && bytes.get(start - 1) == Some(&b'/')
-        && bytes.get(start - 2).is_some_and(u8::is_ascii_digit)
+fn digits_start_before(bytes: &[u8], end: usize) -> Option<usize> {
+    let mut cursor = end;
+    while let Some(prev) = cursor.checked_sub(1) {
+        if !bytes.get(prev).is_some_and(u8::is_ascii_digit) {
+            break;
+        }
+        cursor = prev;
+    }
+    (cursor < end).then_some(cursor)
 }
 
-fn has_right_slash_digits(bytes: &[u8], end: usize) -> bool {
-    bytes.get(end) == Some(&b'/')
-        && end
+/// Returns the end of a complete slash-delimited digit token starting at
+/// `start` (`<digits>(/<digits>)+`) when its exterior right boundary is valid.
+///
+/// A trailing slash, an attached digit/separator continuation, or an attached
+/// alphanumeric character disqualifies the token. Trailing whitespace,
+/// end-of-input, a comma or period not followed by a digit, and closing
+/// punctuation are allowed.
+fn slash_token_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if !bytes.get(start).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut cursor = digit_run_end(bytes, start);
+    let mut slash_seen = false;
+    while bytes.get(cursor) == Some(&b'/') {
+        let next = cursor.checked_add(1)?;
+        if !bytes.get(next).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        slash_seen = true;
+        cursor = digit_run_end(bytes, next);
+    }
+    if !slash_seen {
+        return None;
+    }
+    if !has_valid_right_boundary(input, cursor) {
+        return None;
+    }
+    if right_separator_guard(input, cursor)
+        .is_some_and(|guard| separator_continues_chain(guard, None))
+    {
+        return None;
+    }
+    Some(cursor)
+}
+
+/// Returns the start of a complete slash-delimited digit token ending at
+/// `end` (`<digits>(/<digits>)+`) when its exterior left boundary is valid.
+///
+/// A leading slash, an attached digit/separator continuation, or an attached
+/// alphanumeric character disqualifies the token.
+fn slash_token_start(input: &str, end: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut cursor = digits_start_before(bytes, end)?;
+    let mut slash_seen = false;
+    while cursor > 0 && bytes.get(cursor - 1) == Some(&b'/') {
+        let slash_index = cursor - 1;
+        cursor = digits_start_before(bytes, slash_index)?;
+        slash_seen = true;
+    }
+    if !slash_seen {
+        return None;
+    }
+    if !has_valid_left_boundary(input, cursor) {
+        return None;
+    }
+    if left_separator_guard(input, cursor)
+        .is_some_and(|guard| separator_continues_chain(guard, None))
+    {
+        return None;
+    }
+    Some(cursor)
+}
+
+fn ascii_slash_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'/'
+}
+
+fn token_has_slash_adjacent_digit(bytes: &[u8], start: usize, end: usize) -> bool {
+    (start..end).any(|index| {
+        bytes.get(index) == Some(&b'/')
+            && (index
+                .checked_sub(1)
+                .and_then(|prev| bytes.get(prev))
+                .is_some_and(u8::is_ascii_digit)
+                || index
+                    .checked_add(1)
+                    .and_then(|next| bytes.get(next))
+                    .is_some_and(u8::is_ascii_digit))
+    })
+}
+
+fn malformed_slash_token_before(input: &str, end: usize) -> bool {
+    let bytes = input.as_bytes();
+    let Some(last_index) = end.checked_sub(1) else {
+        return false;
+    };
+    if !bytes
+        .get(last_index)
+        .is_some_and(|&byte| ascii_slash_token_byte(byte))
+    {
+        return false;
+    }
+    let mut start = last_index;
+    while let Some(prev) = start.checked_sub(1) {
+        if !bytes
+            .get(prev)
+            .is_some_and(|&byte| ascii_slash_token_byte(byte))
+        {
+            break;
+        }
+        start = prev;
+    }
+    token_has_slash_adjacent_digit(bytes, start, end)
+}
+
+fn malformed_slash_before_start(input: &str, start: usize) -> bool {
+    let bytes = input.as_bytes();
+    if start > 0 && bytes.get(start - 1) == Some(&b'/') {
+        return true;
+    }
+    let Some(prefix) = input.get(..start) else {
+        return false;
+    };
+    let Some((separator_index, separator_char)) = prefix.char_indices().next_back() else {
+        return false;
+    };
+    is_grouping_space(separator_char) && malformed_slash_token_before(input, separator_index)
+}
+
+fn right_slash_blocks(input: &str, end: usize) -> bool {
+    let bytes = input.as_bytes();
+    if bytes.get(end) == Some(&b'/') {
+        return true;
+    }
+    let Some(separator_len) = grouping_space_at(input, end) else {
+        return false;
+    };
+    let Some(next_start) = end.checked_add(separator_len) else {
+        return false;
+    };
+    let Some(&first) = bytes.get(next_start) else {
+        return false;
+    };
+    if first == b'/' {
+        return next_start
             .checked_add(1)
-            .and_then(|idx| bytes.get(idx))
-            .is_some_and(u8::is_ascii_digit)
+            .and_then(|next| bytes.get(next))
+            .is_some_and(u8::is_ascii_digit);
+    }
+    if !ascii_slash_token_byte(first) {
+        return false;
+    }
+    let mut token_end = next_start;
+    while bytes
+        .get(token_end)
+        .is_some_and(|&byte| ascii_slash_token_byte(byte))
+    {
+        token_end += 1;
+    }
+    token_has_slash_adjacent_digit(bytes, next_start, token_end)
 }
 
 fn is_four_group_card(groups: &[(usize, usize); 4]) -> bool {
@@ -344,7 +494,7 @@ fn next_token(input: &str, cursor: &mut usize) -> Option<NextItem> {
 
         // Exclude exterior left-slash-connected digit groups (e.g., `12/28 A`,
         // `24/12/2026 A`) before scanning the following space-grouped chain.
-        if has_left_slash_digits(bytes, start) {
+        if slash_token_start(input, run_end).is_some() {
             *cursor = run_end;
             continue;
         }
@@ -469,7 +619,8 @@ fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceC
     let right_ok = stopped_at_independent
         || (has_valid_right_boundary(input, last_end)
             && !right_separator_guard(input, last_end)
-                .is_some_and(|guard| separator_continues_chain(guard, Some(b' '))));
+                .is_some_and(|guard| separator_continues_chain(guard, Some(b' ')))
+            && !right_slash_blocks(input, last_end));
     if !right_ok {
         return SpaceChainOutcome::Skip(last_end);
     }
@@ -695,7 +846,7 @@ fn is_independent_token_after_space(input: &str, start: usize) -> bool {
     let end = digit_run_end(bytes, start);
     compact_run_is_independent(input, start, end)
         || hyphen_card_end_at(input, start).is_some()
-        || has_right_slash_digits(bytes, end)
+        || slash_token_end(input, start).is_some()
 }
 
 fn is_independent_token_ending_at(input: &str, end: usize) -> bool {
@@ -710,7 +861,7 @@ fn is_independent_token_ending_at(input: &str, end: usize) -> bool {
         .count();
     let start = end - digits;
     compact_run_is_independent(input, start, end)
-        || (digits > 0 && has_left_slash_digits(bytes, start))
+        || slash_token_start(input, end).is_some()
         || hyphen_card_start_before(input, end).is_some()
 }
 
@@ -857,7 +1008,7 @@ fn hyphen_card_start_before(input: &str, end: usize) -> Option<usize> {
 
 fn left_space_guard_blocks(input: &str, start: usize) -> bool {
     let Some(guard) = left_separator_guard(input, start) else {
-        return false;
+        return malformed_slash_before_start(input, start);
     };
     if !separator_continues_chain(guard, Some(b' ')) {
         return false;
@@ -2707,6 +2858,120 @@ mod tests {
         assert_eq!(fwd.findings().len(), 1);
         assert_eq!(fwd.findings()[0].detector_id(), IbanDetector::ID);
         assert_eq!(fwd.findings()[0].span().as_range(), 0..long_iban.len());
+        Ok(())
+    }
+
+    #[test]
+    fn slash_token_boundaries_are_complete_and_symmetric() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let scanner = Scanner::builder().register(PaymentCardDetector).build()?;
+        let a = "4532 0151 1283 0366";
+        assert_eq!(a.len(), 19);
+
+        for token in [
+            "12/28",
+            "24/12/2026",
+            "12/28.",
+            "(12/28)",
+            "1234/56",
+            "12/2028",
+        ] {
+            let after = format!("{a} {token}");
+            let candidates: Vec<(usize, usize)> = find_payment_card_candidates(&after)
+                .map(|span| (span.start(), span.end()))
+                .collect();
+            assert_eq!(candidates, vec![(0, a.len())], "candidates: {after:?}");
+            let report = scanner.scan(&after)?;
+            assert!(report.is_complete(), "{after:?}");
+            assert_eq!(report.candidates_evaluated(), 1, "{after:?}");
+            assert_eq!(report.findings().len(), 1, "{after:?}");
+            assert_eq!(report.findings()[0].span().as_range(), 0..a.len());
+
+            let before = format!("{token} {a}");
+            let start = token.len() + 1;
+            let candidates: Vec<(usize, usize)> = find_payment_card_candidates(&before)
+                .map(|span| (span.start(), span.end()))
+                .collect();
+            assert_eq!(
+                candidates,
+                vec![(start, start + a.len())],
+                "candidates: {before:?}"
+            );
+            let report = scanner.scan(&before)?;
+            assert!(report.is_complete(), "{before:?}");
+            assert_eq!(report.candidates_evaluated(), 1, "{before:?}");
+            assert_eq!(report.findings().len(), 1, "{before:?}");
+            assert_eq!(
+                report.findings()[0].span().as_range(),
+                start..start + a.len(),
+                "{before:?}"
+            );
+        }
+
+        for token in [
+            "2028/12.5",
+            "2028/12,5",
+            "2028/12-1",
+            "12/28a",
+            "12/28/",
+            "/12/28",
+            "a12/28",
+            "1.2/28",
+            "1,2/28",
+            "1-2/28",
+            "12/28.5",
+        ] {
+            for input in [format!("{a} {token}"), format!("{token} {a}")] {
+                assert_eq!(
+                    find_payment_card_candidates(&input).count(),
+                    0,
+                    "unexpected candidate: {input:?}"
+                );
+                let report = scanner.scan(&input)?;
+                assert!(report.is_complete(), "{input:?}");
+                assert_eq!(report.candidates_evaluated(), 0, "{input:?}");
+                assert!(report.findings().is_empty(), "{input:?}");
+            }
+        }
+
+        // Preserve the existing split-slash spacing contract in both orders.
+        for (input, expected_start) in [
+            (format!("{a} 12 / 28"), 0usize),
+            (format!("12 / 28 {a}"), 8),
+        ] {
+            let candidates: Vec<(usize, usize)> = find_payment_card_candidates(&input)
+                .map(|span| (span.start(), span.end()))
+                .collect();
+            assert_eq!(
+                candidates,
+                vec![(expected_start, expected_start + a.len())],
+                "candidates: {input:?}"
+            );
+            let report = scanner.scan(&input)?;
+            assert!(report.is_complete(), "{input:?}");
+            assert_eq!(report.candidates_evaluated(), 1, "{input:?}");
+            assert_eq!(report.findings().len(), 1, "{input:?}");
+            assert_eq!(
+                report.findings()[0].span().as_range(),
+                expected_start..expected_start + a.len(),
+                "{input:?}"
+            );
+        }
+
+        // Repeated malformed slash tokens scan in linear time and never salvage a card.
+        let heavy = "12/".repeat(20_000);
+        assert_eq!(find_payment_card_candidates(&heavy).count(), 0);
+        let heavy_report = scanner.scan(&heavy)?;
+        assert!(heavy_report.is_complete());
+        assert_eq!(heavy_report.candidates_evaluated(), 0);
+        assert!(heavy_report.findings().is_empty());
+
+        let heavy_with_card = format!("{heavy} {a}");
+        assert_eq!(find_payment_card_candidates(&heavy_with_card).count(), 0);
+        let heavy_card_report = scanner.scan(&heavy_with_card)?;
+        assert!(heavy_card_report.is_complete());
+        assert_eq!(heavy_card_report.candidates_evaluated(), 0);
+        assert!(heavy_card_report.findings().is_empty());
         Ok(())
     }
 }

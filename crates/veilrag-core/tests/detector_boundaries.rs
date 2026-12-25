@@ -361,6 +361,119 @@ fn financial_grouped_card_candidate_budget_exhaustion_stops_before_fallback()
         assert_eq!(report.candidates_evaluated(), 0, "input={input:?}");
         assert!(report.findings().is_empty(), "input={input:?}");
     }
+
+    let grouped_19 = "4000 0000 0000 0000 006";
+    assert_eq!(grouped_19.len(), 23);
+    assert!(luhn_is_valid("4000000000000000006"));
+    assert!(!luhn_is_valid("4000000000000000"));
+    let one_candidate = budget_card_scanner(1, 10)?;
+    let report = one_candidate.scan(grouped_19)?;
+    assert_eq!(
+        report.status(),
+        ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+    );
+    assert!(!report.is_complete());
+    assert_eq!(
+        report.incomplete_reason(),
+        Some(IncompleteReason::CandidateBudgetExhausted)
+    );
+    assert_eq!(report.candidates_evaluated(), 1);
+    assert!(report.findings().is_empty());
+    Ok(())
+}
+
+#[test]
+fn financial_grouped_card_slash_token_boundaries_are_symmetric_and_complete()
+-> Result<(), Box<dyn Error>> {
+    let scanner = card_scanner()?;
+    let card_len = CARD_A.len();
+    assert_eq!(card_len, 19);
+
+    for token in [
+        "12/28",
+        "24/12/2026",
+        "12/28.",
+        "(12/28)",
+        "1234/56",
+        "12/2028",
+    ] {
+        let after = format!("{CARD_A} {token}");
+        let report = assert_findings(
+            &scanner,
+            &after,
+            &[ExpectedFinding::new(
+                0,
+                card_len,
+                PaymentCardDetector::ID,
+                Severity::Critical,
+            )],
+        )?;
+        assert_eq!(report.candidates_evaluated(), 1, "input={after:?}");
+
+        let before = format!("{token} {CARD_A}");
+        let start = token.len() + 1;
+        let report = assert_findings(
+            &scanner,
+            &before,
+            &[ExpectedFinding::new(
+                start,
+                start + card_len,
+                PaymentCardDetector::ID,
+                Severity::Critical,
+            )],
+        )?;
+        assert_eq!(report.candidates_evaluated(), 1, "input={before:?}");
+    }
+
+    for token in [
+        "2028/12.5",
+        "2028/12,5",
+        "2028/12-1",
+        "12/28a",
+        "12/28/",
+        "/12/28",
+        "a12/28",
+        "1.2/28",
+        "1,2/28",
+        "1-2/28",
+        "12/28.5",
+    ] {
+        for input in [format!("{CARD_A} {token}"), format!("{token} {CARD_A}")] {
+            assert_no_findings(&scanner, &input, Some(0))?;
+        }
+    }
+
+    let split_after = format!("{CARD_A} 12 / 28");
+    let report = assert_findings(
+        &scanner,
+        &split_after,
+        &[ExpectedFinding::new(
+            0,
+            card_len,
+            PaymentCardDetector::ID,
+            Severity::Critical,
+        )],
+    )?;
+    assert_eq!(report.candidates_evaluated(), 1, "input={split_after:?}");
+
+    let split_before = format!("12 / 28 {CARD_A}");
+    let start = "12 / 28 ".len();
+    let report = assert_findings(
+        &scanner,
+        &split_before,
+        &[ExpectedFinding::new(
+            start,
+            start + card_len,
+            PaymentCardDetector::ID,
+            Severity::Critical,
+        )],
+    )?;
+    assert_eq!(report.candidates_evaluated(), 1, "input={split_before:?}");
+
+    let heavy = "12/".repeat(20_000);
+    assert_no_findings(&scanner, &heavy, Some(0))?;
+    let heavy_with_card = format!("{heavy} {CARD_A}");
+    assert_no_findings(&scanner, &heavy_with_card, Some(0))?;
     Ok(())
 }
 
