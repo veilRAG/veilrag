@@ -10,7 +10,7 @@ Use this reference with [AGENTS.md](../AGENTS.md) and the [release checklist](v0
 | Dispatch and progress tracking | Active coordinator, following the approved plan |
 | Architecture, security and specification refinement | OpenCode Go DeepSeek V4.1 Flash for low and medium risk, Antigravity Gemini 4 Neon at medium for high and critical risk |
 | Implementation, tests, synthetic fixtures and corrections | OpenCode Go DeepSeek V4.1 Flash |
-| Additional competing solutions | Antigravity Gemini Helium at xhigh second, OpenCode Go Hy4 third |
+| Additional competing solutions | Antigravity Gemini Helium at xhigh second (temporary exception through 2026-12-28: Antigravity Gemini 4 Neon at high), OpenCode Go Hy4 third |
 | Candidate comparison | Independent Gemini 4 Neon medium judge across compatible components |
 | Independent mechanical verification | Fresh DeepSeek V4.1 Flash agent |
 | Independent black-box validation | Fresh DeepSeek V4.1 Flash agent for low risk, fresh Gemini 4 Neon agent at medium for medium, high and critical risk |
@@ -18,9 +18,9 @@ Use this reference with [AGENTS.md](../AGENTS.md) and the [release checklist](v0
 
 Use the release table for unchanged subtasks. Classify each new or materially changed subtask by risk. Use the highest affected risk once for the shared planning and review assignments. Low covers routine, localized changes with clear expected behavior. Medium covers ordinary feature work. High covers complex cross-component behavior or sensitive data handling. Critical covers potential sensitive data exposure, root escapes, resource limit bypasses or silent misreporting of coverage. Record the rationale separately from candidate counts.
 
-Plan zero Gemini assignments for low risk, one for medium and two Neon assignments for high or critical risk before adding the independent judge and the Gemini Helium competing implementer. Reserve one additional Neon assignment at high effort for a specific unresolved critical risk and record why it is needed. These are baseline counts before quota substitutions. Do not switch DeepSeek roles to Gemini. Keep all independent roles separate even when they use the same model.
+Plan zero Gemini assignments for low risk, one for medium and two Neon assignments for high or critical risk before adding the independent judge and the Gemini competing implementer (Gemini Helium at xhigh by default; temporary exception through 2026-12-28: Gemini 4 Neon at high). Reserve one additional Neon assignment at high effort for a specific unresolved critical risk and record why it is needed. These are baseline counts before quota substitutions. Do not switch DeepSeek roles to Gemini. Keep all independent roles separate even when they use the same model.
 
-For OpenCode Go, use only `opencode-go/deepseek-v4.1-flash` for DeepSeek roles and `opencode-go/hy4` for the third candidate. For Antigravity, use `gemini-helium` with `thought_level: "xhigh"` for the second candidate. Check the exact model and reasoning options in T3 before dispatch. If the requested effort is unavailable, use the provider default and report the limitation. Record the actual model and effort.
+For OpenCode Go, use only `opencode-go/deepseek-v4.1-flash` for DeepSeek roles and `opencode-go/hy4` for the third candidate. For Antigravity, use `gemini-helium` with `thought_level: "xhigh"` for the second candidate — **exceptional temporary override (2026-12-25 through 2026-12-28): use `gemini-4-neon` with `thought_level: "high"` instead of `gemini-helium` for the second candidate, reverting to `gemini-helium` at `xhigh` after 2026-12-28**. Check the exact model and reasoning options in T3 before dispatch. If the requested effort is unavailable, use the provider default and report the limitation. Record the actual model and effort.
 
 Use provider defaults where effort is unspecified. On missing access or rate limits, report the affected role, use only a listed fallback or explicit user override, and leave unsupported steps open. Never silently substitute models or treat self-review as independent validation.
 
@@ -42,7 +42,7 @@ Count delegated assignments across the whole requested scope, excluding the exis
 | Coordinator and dispatch | 0 new agents | Preserve active thread settings |
 | Planning and staffing decisions | 1 | Astra medium, or Neon medium on Astra quota exhaustion |
 | Architecture, security and specification refinement | 1 | DeepSeek high for low risk, max for medium risk, Neon medium for high/critical risk |
-| Implementers, including tests and fixtures | One DeepSeek per independent workstream, plus required competitors | DeepSeek high for low risk, max for medium, high and critical risk, complex tests and corrections. Gemini Helium uses xhigh. Hy4 uses its highest supported effort |
+| Implementers, including tests and fixtures | One DeepSeek per independent workstream, plus required competitors | DeepSeek high for low risk, max for medium, high and critical risk, complex tests and corrections. Gemini Helium uses xhigh (temporary exception through 2026-12-28: Gemini 4 Neon uses high). Hy4 uses its highest supported effort |
 | Independent candidate judge | 0 without competition, otherwise 1 across compatible comparisons | Neon medium, Astra medium on Neon quota exhaustion |
 | Independent mechanical verifier | 1 | DeepSeek low |
 | Independent black-box validator | 1 | DeepSeek high for low risk, Neon medium otherwise |
@@ -67,8 +67,8 @@ Count independent solutions to the same subtask. Exclude planners, reviewers and
 |---|---|---|
 | Low | 1 | DeepSeek V4.1 Flash |
 | Medium | 1 | DeepSeek V4.1 Flash |
-| High | 2 | DeepSeek, then Gemini Helium (xhigh) |
-| Critical | 3 | DeepSeek, then Gemini Helium (xhigh), then Hy4 |
+| High | 2 | DeepSeek, then Gemini Helium (xhigh) — temporary exception through 2026-12-28: Gemini 4 Neon (high) |
+| Critical | 3 | DeepSeek, then Gemini Helium (xhigh) — temporary exception through 2026-12-28: Gemini 4 Neon (high) — then Hy4 |
 
 | Candidates for a single component | Implementer assignments | Judge assignments | Other delegated roles | Total delegated assignments | Including existing coordinator |
 |---|---|---|---|---|---|
