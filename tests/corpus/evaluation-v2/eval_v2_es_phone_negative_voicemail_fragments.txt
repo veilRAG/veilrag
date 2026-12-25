@@ -1,0 +1,5 @@
+Centralita (borrador): prefijo 00 44 | 20 7946 0958; extensión 712 345 67
+Móvil fuera de formato: 71234567890 / 712 345-678 / ref#7123456780
+Fijo con prefijo extranjero: +44 (0) 20 7946 0958 y (+44) 20 7946 0958
+Errores de agrupación: +34 712 345 67; 0034 712 345 678 9; 0034-712 345 678
+Referencia interna: ext.712.345.678; código 712/345/678; anexo 712_345_678
