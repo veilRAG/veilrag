@@ -389,56 +389,117 @@ fn financial_grouped_card_slash_token_boundaries_are_symmetric_and_complete()
     let card_len = CARD_A.len();
     assert_eq!(card_len, 19);
 
-    for token in [
-        "12/28",
-        "24/12/2026",
-        "12/28.",
-        "(12/28)",
-        "1234/56",
-        "12/2028",
-    ] {
-        let after = format!("{CARD_A} {token}");
-        let report = assert_findings(
-            &scanner,
-            &after,
-            &[ExpectedFinding::new(
-                0,
-                card_len,
-                PaymentCardDetector::ID,
-                Severity::Critical,
-            )],
-        )?;
-        assert_eq!(report.candidates_evaluated(), 1, "input={after:?}");
+    for space in [" ", NBSP, NNBSP] {
+        let separator_len = space.len();
 
-        let before = format!("{token} {CARD_A}");
-        let start = token.len() + 1;
-        let report = assert_findings(
-            &scanner,
-            &before,
-            &[ExpectedFinding::new(
-                start,
-                start + card_len,
-                PaymentCardDetector::ID,
-                Severity::Critical,
-            )],
-        )?;
-        assert_eq!(report.candidates_evaluated(), 1, "input={before:?}");
-    }
+        // Complete slash-delimited digit tokens remain independent in either order.
+        for token in ["12/28", "24/12/2026", "1234/56", "12/2028", "12/08"] {
+            for (input, start) in [
+                (format!("{CARD_A}{space}{token}"), 0usize),
+                (
+                    format!("{token}{space}{CARD_A}"),
+                    token.len() + separator_len,
+                ),
+            ] {
+                let report = assert_findings(
+                    &scanner,
+                    &input,
+                    &[ExpectedFinding::new(
+                        start,
+                        start + card_len,
+                        PaymentCardDetector::ID,
+                        Severity::Critical,
+                    )],
+                )?;
+                assert_eq!(report.candidates_evaluated(), 1, "input={input:?}");
+            }
+        }
 
-    for token in [
-        "2028/12.5",
-        "2028/12,5",
-        "2028/12-1",
-        "12/28a",
-        "12/28/",
-        "/12/28",
-        "a12/28",
-        "1.2/28",
-        "1,2/28",
-        "1-2/28",
-        "12/28.5",
-    ] {
-        for input in [format!("{CARD_A} {token}"), format!("{token} {CARD_A}")] {
+        // Trailing punctuation and wrapped slash tokens preserve the card.
+        for (input, start) in [
+            (format!("{CARD_A}{space}12/28."), 0usize),
+            (format!("(12/28){space}{CARD_A}"), 7 + separator_len),
+            (format!("{CARD_A}{space}(12/28)"), 0),
+            (format!("12/28.{space}{CARD_A}"), 6 + separator_len),
+        ] {
+            let report = assert_findings(
+                &scanner,
+                &input,
+                &[ExpectedFinding::new(
+                    start,
+                    start + card_len,
+                    PaymentCardDetector::ID,
+                    Severity::Critical,
+                )],
+            )?;
+            assert_eq!(report.candidates_evaluated(), 1, "input={input:?}");
+        }
+
+        // Non-digit, punctuation, and short/word neighbors detect the card in both orders.
+        for token in [
+            "a/0.", "12/.", "12/28.5.", "12/28é", "é12/28", "12/28a", "a12/28", "12/28/", "/12/28",
+        ] {
+            for (input, start) in [
+                (format!("{CARD_A}{space}{token}"), 0usize),
+                (
+                    format!("{token}{space}{CARD_A}"),
+                    token.len() + separator_len,
+                ),
+            ] {
+                let report = assert_findings(
+                    &scanner,
+                    &input,
+                    &[ExpectedFinding::new(
+                        start,
+                        start + card_len,
+                        PaymentCardDetector::ID,
+                        Severity::Critical,
+                    )],
+                )?;
+                assert_eq!(report.candidates_evaluated(), 1, "input={input:?}");
+            }
+        }
+
+        // A sentence period outside a malformed chain keeps a following or preceding card.
+        for (input, start) in [
+            (format!("{CARD_A}.{space}2028/12.5"), 0usize),
+            (
+                format!("2028/12.5.{space}{CARD_A}"),
+                "2028/12.5.".len() + separator_len,
+            ),
+        ] {
+            let report = assert_findings(
+                &scanner,
+                &input,
+                &[ExpectedFinding::new(
+                    start,
+                    start + card_len,
+                    PaymentCardDetector::ID,
+                    Severity::Critical,
+                )],
+            )?;
+            assert_eq!(report.candidates_evaluated(), 1, "input={input:?}");
+        }
+        assert_no_findings(&scanner, &format!("{CARD_A}{space}2028/12.5."), Some(0))?;
+
+        // True four-digit-adjacent slash continuations reject in both directions.
+        for input in [
+            format!("{CARD_A}{space}2028/12.5"),
+            format!("5.12/2028{space}{CARD_A}"),
+            format!("2028/12.5{space}{CARD_A}"),
+            format!("{CARD_A}{space}2028/12,5"),
+            format!("5,12/2028{space}{CARD_A}"),
+            format!("2028/12,5{space}{CARD_A}"),
+            format!("{CARD_A}{space}2028/12-1"),
+            format!("1-12/2028{space}{CARD_A}"),
+            format!("2028/12-1{space}{CARD_A}"),
+            format!("{CARD_A}{space}2028/12a"),
+            format!("a12/2028{space}{CARD_A}"),
+            format!("{CARD_A}{space}2028/12é"),
+            format!("é12/2028{space}{CARD_A}"),
+            format!("{CARD_A}{space}2028/12/"),
+            format!("/12/2028{space}{CARD_A}"),
+        ] {
             assert_no_findings(&scanner, &input, Some(0))?;
         }
     }
@@ -473,7 +534,30 @@ fn financial_grouped_card_slash_token_boundaries_are_symmetric_and_complete()
     let heavy = "12/".repeat(20_000);
     assert_no_findings(&scanner, &heavy, Some(0))?;
     let heavy_with_card = format!("{heavy} {CARD_A}");
-    assert_no_findings(&scanner, &heavy_with_card, Some(0))?;
+    let card_start = heavy.len() + 1;
+    let report = assert_findings(
+        &scanner,
+        &heavy_with_card,
+        &[ExpectedFinding::new(
+            card_start,
+            card_start + card_len,
+            PaymentCardDetector::ID,
+            Severity::Critical,
+        )],
+    )?;
+    assert_eq!(report.candidates_evaluated(), 1);
+    let card_with_heavy = format!("{CARD_A} {heavy}");
+    let report = assert_findings(
+        &scanner,
+        &card_with_heavy,
+        &[ExpectedFinding::new(
+            0,
+            card_len,
+            PaymentCardDetector::ID,
+            Severity::Critical,
+        )],
+    )?;
+    assert_eq!(report.candidates_evaluated(), 1);
     Ok(())
 }
 

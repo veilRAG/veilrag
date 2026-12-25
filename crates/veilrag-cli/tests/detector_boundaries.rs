@@ -268,6 +268,10 @@ fn financial_unicode_card_and_iban_plain_text_and_json_exit_one() -> Result<(), 
         card_nnbsp.as_str(),
         iban_nbsp.as_str(),
         iban_nnbsp.as_str(),
+        r"4532\u00a00151\u00a01283\u00a00366",
+        r"4532\u202f0151\u202f1283\u202f0366",
+        r"ES91\u00a02100\u00a00418\u00a04502\u00a00005\u00a01332",
+        r"ES91\u202f2100\u202f0418\u202f4502\u202f0005\u202f1332",
     ];
     exercise_case(
         "financial_unicode_json_critical",
@@ -389,6 +393,10 @@ fn phone_unicode_grouping_spaces_plain_text_and_json_exit_codes() -> Result<(), 
         phone_nnbsp.as_str(),
         phone_mixed.as_str(),
         phone_compact_nbsp.as_str(),
+        r"+34\u00a0612\u00a0345\u00a0678",
+        r"0034\u202f612\u202f345\u202f678",
+        r"612\u00a0345\u202f678",
+        r"612\u00a0345\u00a0678",
     ];
     exercise_case(
         "phone_unicode_json_critical",
@@ -441,7 +449,13 @@ fn nuss_grouped_and_unicode_plain_text_and_json_exit_codes() -> Result<(), Box<d
     let json = json_with_marker(
         r#""nuss_ascii":"28 12345678 40","nuss_nbsp":"28\u00a012345678\u00a040","nuss_nnbsp":"28\u202f12345678\u202f40""#,
     );
-    let json_sensitive = [NUSS_GROUPED, nuss_nbsp.as_str(), nuss_nnbsp.as_str()];
+    let json_sensitive = [
+        NUSS_GROUPED,
+        nuss_nbsp.as_str(),
+        nuss_nnbsp.as_str(),
+        r"28\u00a012345678\u00a040",
+        r"28\u202f12345678\u202f40",
+    ];
     exercise_case(
         "nuss_json_critical",
         "json",
@@ -517,6 +531,10 @@ fn combined_four_detectors_plain_text_and_json_complete_and_private() -> Result<
         iban_nbsp.as_str(),
         phone_nnbsp.as_str(),
         nuss_nnbsp.as_str(),
+        r"4532\u00a00151\u00a01283\u00a00366",
+        r"ES91\u00a02100\u00a00418\u00a04502\u00a00005\u00a01332",
+        r"+34\u202f612\u202f345\u202f678",
+        r"28\u202f12345678\u202f40",
     ];
     exercise_case(
         "combined_json_critical",

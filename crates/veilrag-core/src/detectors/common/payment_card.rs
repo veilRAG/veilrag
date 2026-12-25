@@ -325,95 +325,6 @@ fn slash_token_start(input: &str, end: usize) -> Option<usize> {
     Some(cursor)
 }
 
-fn ascii_slash_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'/'
-}
-
-fn token_has_slash_adjacent_digit(bytes: &[u8], start: usize, end: usize) -> bool {
-    (start..end).any(|index| {
-        bytes.get(index) == Some(&b'/')
-            && (index
-                .checked_sub(1)
-                .and_then(|prev| bytes.get(prev))
-                .is_some_and(u8::is_ascii_digit)
-                || index
-                    .checked_add(1)
-                    .and_then(|next| bytes.get(next))
-                    .is_some_and(u8::is_ascii_digit))
-    })
-}
-
-fn malformed_slash_token_before(input: &str, end: usize) -> bool {
-    let bytes = input.as_bytes();
-    let Some(last_index) = end.checked_sub(1) else {
-        return false;
-    };
-    if !bytes
-        .get(last_index)
-        .is_some_and(|&byte| ascii_slash_token_byte(byte))
-    {
-        return false;
-    }
-    let mut start = last_index;
-    while let Some(prev) = start.checked_sub(1) {
-        if !bytes
-            .get(prev)
-            .is_some_and(|&byte| ascii_slash_token_byte(byte))
-        {
-            break;
-        }
-        start = prev;
-    }
-    token_has_slash_adjacent_digit(bytes, start, end)
-}
-
-fn malformed_slash_before_start(input: &str, start: usize) -> bool {
-    let bytes = input.as_bytes();
-    if start > 0 && bytes.get(start - 1) == Some(&b'/') {
-        return true;
-    }
-    let Some(prefix) = input.get(..start) else {
-        return false;
-    };
-    let Some((separator_index, separator_char)) = prefix.char_indices().next_back() else {
-        return false;
-    };
-    is_grouping_space(separator_char) && malformed_slash_token_before(input, separator_index)
-}
-
-fn right_slash_blocks(input: &str, end: usize) -> bool {
-    let bytes = input.as_bytes();
-    if bytes.get(end) == Some(&b'/') {
-        return true;
-    }
-    let Some(separator_len) = grouping_space_at(input, end) else {
-        return false;
-    };
-    let Some(next_start) = end.checked_add(separator_len) else {
-        return false;
-    };
-    let Some(&first) = bytes.get(next_start) else {
-        return false;
-    };
-    if first == b'/' {
-        return next_start
-            .checked_add(1)
-            .and_then(|next| bytes.get(next))
-            .is_some_and(u8::is_ascii_digit);
-    }
-    if !ascii_slash_token_byte(first) {
-        return false;
-    }
-    let mut token_end = next_start;
-    while bytes
-        .get(token_end)
-        .is_some_and(|&byte| ascii_slash_token_byte(byte))
-    {
-        token_end += 1;
-    }
-    token_has_slash_adjacent_digit(bytes, next_start, token_end)
-}
-
 fn is_four_group_card(groups: &[(usize, usize); 4]) -> bool {
     groups.iter().all(|&(start, end)| end - start == 4)
 }
@@ -619,8 +530,7 @@ fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceC
     let right_ok = stopped_at_independent
         || (has_valid_right_boundary(input, last_end)
             && !right_separator_guard(input, last_end)
-                .is_some_and(|guard| separator_continues_chain(guard, Some(b' ')))
-            && !right_slash_blocks(input, last_end));
+                .is_some_and(|guard| separator_continues_chain(guard, Some(b' '))));
     if !right_ok {
         return SpaceChainOutcome::Skip(last_end);
     }
@@ -1008,7 +918,7 @@ fn hyphen_card_start_before(input: &str, end: usize) -> Option<usize> {
 
 fn left_space_guard_blocks(input: &str, start: usize) -> bool {
     let Some(guard) = left_separator_guard(input, start) else {
-        return malformed_slash_before_start(input, start);
+        return false;
     };
     if !separator_continues_chain(guard, Some(b' ')) {
         return false;
@@ -2868,60 +2778,144 @@ mod tests {
         let a = "4532 0151 1283 0366";
         assert_eq!(a.len(), 19);
 
-        for token in [
-            "12/28",
-            "24/12/2026",
-            "12/28.",
-            "(12/28)",
-            "1234/56",
-            "12/2028",
-        ] {
-            let after = format!("{a} {token}");
-            let candidates: Vec<(usize, usize)> = find_payment_card_candidates(&after)
-                .map(|span| (span.start(), span.end()))
-                .collect();
-            assert_eq!(candidates, vec![(0, a.len())], "candidates: {after:?}");
-            let report = scanner.scan(&after)?;
-            assert!(report.is_complete(), "{after:?}");
-            assert_eq!(report.candidates_evaluated(), 1, "{after:?}");
-            assert_eq!(report.findings().len(), 1, "{after:?}");
-            assert_eq!(report.findings()[0].span().as_range(), 0..a.len());
+        for space in [" ", "\u{00A0}", "\u{202F}"] {
+            let separator_len = space.len();
 
-            let before = format!("{token} {a}");
-            let start = token.len() + 1;
-            let candidates: Vec<(usize, usize)> = find_payment_card_candidates(&before)
-                .map(|span| (span.start(), span.end()))
-                .collect();
-            assert_eq!(
-                candidates,
-                vec![(start, start + a.len())],
-                "candidates: {before:?}"
-            );
-            let report = scanner.scan(&before)?;
-            assert!(report.is_complete(), "{before:?}");
-            assert_eq!(report.candidates_evaluated(), 1, "{before:?}");
-            assert_eq!(report.findings().len(), 1, "{before:?}");
-            assert_eq!(
-                report.findings()[0].span().as_range(),
-                start..start + a.len(),
-                "{before:?}"
-            );
-        }
+            // Complete slash-delimited digit tokens remain independent in either order.
+            for token in ["12/28", "24/12/2026", "1234/56", "12/2028", "12/08"] {
+                for (input, expected_start) in [
+                    (format!("{a}{space}{token}"), 0usize),
+                    (format!("{token}{space}{a}"), token.len() + separator_len),
+                ] {
+                    let candidates: Vec<(usize, usize)> = find_payment_card_candidates(&input)
+                        .map(|span| (span.start(), span.end()))
+                        .collect();
+                    assert_eq!(
+                        candidates,
+                        vec![(expected_start, expected_start + a.len())],
+                        "candidates: {input:?}"
+                    );
+                    let report = scanner.scan(&input)?;
+                    assert!(report.is_complete(), "{input:?}");
+                    assert_eq!(report.candidates_evaluated(), 1, "{input:?}");
+                    assert_eq!(report.findings().len(), 1, "{input:?}");
+                    assert_eq!(
+                        report.findings()[0].span().as_range(),
+                        expected_start..expected_start + a.len(),
+                        "{input:?}"
+                    );
+                }
+            }
 
-        for token in [
-            "2028/12.5",
-            "2028/12,5",
-            "2028/12-1",
-            "12/28a",
-            "12/28/",
-            "/12/28",
-            "a12/28",
-            "1.2/28",
-            "1,2/28",
-            "1-2/28",
-            "12/28.5",
-        ] {
-            for input in [format!("{a} {token}"), format!("{token} {a}")] {
+            // Trailing punctuation and wrapped slash tokens preserve the card.
+            for (input, expected_start) in [
+                (format!("{a}{space}12/28."), 0usize),
+                (format!("(12/28){space}{a}"), 7 + separator_len),
+                (format!("{a}{space}(12/28)"), 0),
+                (format!("12/28.{space}{a}"), 6 + separator_len),
+            ] {
+                let candidates: Vec<(usize, usize)> = find_payment_card_candidates(&input)
+                    .map(|span| (span.start(), span.end()))
+                    .collect();
+                assert_eq!(
+                    candidates,
+                    vec![(expected_start, expected_start + a.len())],
+                    "candidates: {input:?}"
+                );
+                let report = scanner.scan(&input)?;
+                assert!(report.is_complete(), "{input:?}");
+                assert_eq!(report.candidates_evaluated(), 1, "{input:?}");
+                assert_eq!(report.findings().len(), 1, "{input:?}");
+                assert_eq!(
+                    report.findings()[0].span().as_range(),
+                    expected_start..expected_start + a.len(),
+                    "{input:?}"
+                );
+            }
+
+            // Non-digit, punctuation, and short/word neighbors detect the card in both orders.
+            for token in [
+                "a/0.", "12/.", "12/28.5.", "12/28é", "é12/28", "12/28a", "a12/28", "12/28/",
+                "/12/28",
+            ] {
+                for (input, expected_start) in [
+                    (format!("{a}{space}{token}"), 0usize),
+                    (format!("{token}{space}{a}"), token.len() + separator_len),
+                ] {
+                    let candidates: Vec<(usize, usize)> = find_payment_card_candidates(&input)
+                        .map(|span| (span.start(), span.end()))
+                        .collect();
+                    assert_eq!(
+                        candidates,
+                        vec![(expected_start, expected_start + a.len())],
+                        "candidates: {input:?}"
+                    );
+                    let report = scanner.scan(&input)?;
+                    assert!(report.is_complete(), "{input:?}");
+                    assert_eq!(report.candidates_evaluated(), 1, "{input:?}");
+                    assert_eq!(report.findings().len(), 1, "{input:?}");
+                    assert_eq!(
+                        report.findings()[0].span().as_range(),
+                        expected_start..expected_start + a.len(),
+                        "{input:?}"
+                    );
+                }
+            }
+
+            // A sentence period outside a malformed chain keeps a following or preceding card.
+            for (input, expected_start) in [
+                (format!("{a}.{space}2028/12.5"), 0usize),
+                (
+                    format!("2028/12.5.{space}{a}"),
+                    "2028/12.5.".len() + separator_len,
+                ),
+            ] {
+                let report = scanner.scan(&input)?;
+                assert!(report.is_complete(), "{input:?}");
+                assert_eq!(report.candidates_evaluated(), 1, "{input:?}");
+                assert_eq!(report.findings().len(), 1, "{input:?}");
+                assert_eq!(
+                    report.findings()[0].span().as_range(),
+                    expected_start..expected_start + a.len(),
+                    "{input:?}"
+                );
+            }
+            let rejected_sentence = format!("{a}{space}2028/12.5.");
+            assert_eq!(
+                find_payment_card_candidates(&rejected_sentence).count(),
+                0,
+                "unexpected candidate: {rejected_sentence:?}"
+            );
+            let rejected_report = scanner.scan(&rejected_sentence)?;
+            assert!(rejected_report.is_complete(), "{rejected_sentence:?}");
+            assert_eq!(
+                rejected_report.candidates_evaluated(),
+                0,
+                "{rejected_sentence:?}"
+            );
+            assert!(
+                rejected_report.findings().is_empty(),
+                "{rejected_sentence:?}"
+            );
+
+            // True four-digit-adjacent slash continuations reject in both directions.
+            for input in [
+                format!("{a}{space}2028/12.5"),
+                format!("5.12/2028{space}{a}"),
+                format!("2028/12.5{space}{a}"),
+                format!("{a}{space}2028/12,5"),
+                format!("5,12/2028{space}{a}"),
+                format!("2028/12,5{space}{a}"),
+                format!("{a}{space}2028/12-1"),
+                format!("1-12/2028{space}{a}"),
+                format!("2028/12-1{space}{a}"),
+                format!("{a}{space}2028/12a"),
+                format!("a12/2028{space}{a}"),
+                format!("{a}{space}2028/12é"),
+                format!("é12/2028{space}{a}"),
+                format!("{a}{space}2028/12/"),
+                format!("/12/2028{space}{a}"),
+            ] {
                 assert_eq!(
                     find_payment_card_candidates(&input).count(),
                     0,
@@ -2958,8 +2952,9 @@ mod tests {
             );
         }
 
-        // Repeated malformed slash tokens scan in linear time and never salvage a card.
-        let heavy = "12/".repeat(20_000);
+        // Repeated malformed slash tokens scan in linear time and do not hide
+        // independent cards before or after the chain.
+        let heavy = "12/".repeat(50_000);
         assert_eq!(find_payment_card_candidates(&heavy).count(), 0);
         let heavy_report = scanner.scan(&heavy)?;
         assert!(heavy_report.is_complete());
@@ -2967,11 +2962,26 @@ mod tests {
         assert!(heavy_report.findings().is_empty());
 
         let heavy_with_card = format!("{heavy} {a}");
-        assert_eq!(find_payment_card_candidates(&heavy_with_card).count(), 0);
+        let card_start = heavy.len() + 1;
+        let candidates: Vec<(usize, usize)> = find_payment_card_candidates(&heavy_with_card)
+            .map(|span| (span.start(), span.end()))
+            .collect();
+        assert_eq!(candidates, vec![(card_start, card_start + a.len())]);
         let heavy_card_report = scanner.scan(&heavy_with_card)?;
         assert!(heavy_card_report.is_complete());
-        assert_eq!(heavy_card_report.candidates_evaluated(), 0);
-        assert!(heavy_card_report.findings().is_empty());
+        assert_eq!(heavy_card_report.candidates_evaluated(), 1);
+        assert_eq!(heavy_card_report.findings().len(), 1);
+        assert_eq!(
+            heavy_card_report.findings()[0].span().as_range(),
+            card_start..card_start + a.len()
+        );
+
+        let card_with_heavy = format!("{a} {heavy}");
+        let report = scanner.scan(&card_with_heavy)?;
+        assert!(report.is_complete());
+        assert_eq!(report.candidates_evaluated(), 1);
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(report.findings()[0].span().as_range(), 0..a.len());
         Ok(())
     }
 }
