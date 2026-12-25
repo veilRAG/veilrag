@@ -1,6 +1,6 @@
 //! Payment card detection and Luhn validation.
 
-use super::iban::{IBAN_MAX_LEN, find_iban_candidates, iban_mod97_is_valid};
+use super::iban::{IBAN_MAX_RAW_LEN, find_iban_candidates, iban_mod97_is_valid, is_grouping_space};
 use crate::detector::{Detector, ScanContext, ScanStop};
 use crate::detectors::boundary::{has_valid_left_boundary, has_valid_right_boundary};
 use crate::finding::{DetectorId, Severity};
@@ -19,41 +19,45 @@ const MIN_OVERLONG_PARTITION_DIGITS: usize = PAYMENT_CARD_MIN_LEN * 2;
 const MAX_EDGE_OFFSET_COUNT: usize = MAX_GROUPED_GROUPS - MIN_GROUPED_GROUPS + 1;
 const MAX_LEFT_CHAIN_SCAN: usize = 32;
 
-/// Maximum original byte span of a valid IBAN: four contiguous prefix bytes
-/// plus at most one ASCII separator before each remaining normalized character.
-const MAX_RAW_IBAN_LEN: usize = IBAN_MAX_LEN + (IBAN_MAX_LEN - 4);
-
 /// Trailing bytes needed to reproduce IBAN right-boundary and overlong-tail
 /// checks at the end of a bounded overlap window.
-const IBAN_WINDOW_TRAILING_CONTEXT: usize = 12;
+const IBAN_WINDOW_TRAILING_CONTEXT: usize = 16;
 
 /// Detector for payment card candidates validated with the Luhn mod-10 check.
 ///
-/// Candidates may be compact (13..=19 ASCII digits) or consistently grouped
-/// with single ASCII spaces or hyphens (13..=19 digits, 2..=5 groups, first
-/// group length in 4..=12, non-zero first digit). Compact digit runs of 13 or
-/// more digits and consistently hyphen-grouped syntactic card tokens are
-/// treated as independent tokens across a single ASCII space in either order
-/// with space-grouped chains; hyphen chains are never split internally.
+/// Candidates may be compact (13..=19 ASCII digits with prefix-dependent
+/// length eligibility: prefix `0` excluded, `1946` eligible at 15/16/18/19,
+/// other `1`-prefixed runs eligible at 15 only, `2`–`9` eligible at 13..=19)
+/// or consistently grouped with single grouping spaces (`U+0020`, `U+00A0`,
+/// `U+202F`) or hyphens (13..=19 digits, 2..=5 groups, first group length in
+/// 4..=12, non-zero first digit). Compact digit runs of 13 or more digits,
+/// consistently hyphen-grouped syntactic card tokens, and exterior
+/// slash-connected digit tokens (`<digits>/<digits>`) are treated as
+/// independent tokens across a single grouping space in either order with
+/// space-grouped chains; hyphen chains are never split internally.
 ///
-/// Maximal chains of short digit runs separated by single ASCII spaces are
+/// Maximal chains of short digit runs separated by single grouping spaces are
 /// treated as a unit:
-/// - 13..=19 digits produce one candidate when syntactic guards pass.
+/// - 13..=19 digits produce one candidate when syntactic guards pass; when a
+///   single exterior 1..=3-digit group sits beside a `4-4-4-4` card, the
+///   `4-4-4-4` span is preferred and an eligible trailing whole-chain
+///   interpretation (e.g., 19-digit `4-4-4-4-3`) is evaluated as a fallback if
+///   the preferred `4-4-4-4` span fails Luhn.
 /// - 20..=25 digits are rejected with zero candidates and zero Luhn checks.
 /// - 26 or more digits require a complete partition into valid Luhn-passing
 ///   card segments (no partial salvage).
 ///
-/// Single ASCII spaces between short digit runs are ambiguous. The detector
+/// Single grouping spaces between short digit runs are ambiguous. The detector
 /// searches the chain's syntactic DAG iteratively (earliest feasible next
 /// boundary recursively) for a complete Luhn-valid partition, so its validated
 /// spans may differ from [`find_payment_card_candidates`] when an earlier
 /// syntactic split fails Luhn and a later split passes. Every distinct Luhn
 /// evaluation charges [`ScanContext::record_candidate`] before checking Luhn,
-/// including rejected alternatives, and each candidate edge is evaluated at
-/// most once. If the candidate budget expires before a complete partition is
-/// confirmed, no findings from the unresolved chain are retained; if the result
-/// budget expires while emitting a confirmed partition, earlier emitted spans
-/// and prior findings are preserved. Existing decimal, Unicode, NBSP/NNBSP,
+/// including rejected alternatives and fallbacks, and each candidate edge is
+/// evaluated at most once. If the candidate budget expires before a complete
+/// partition is confirmed, no findings from the unresolved chain are retained;
+/// if the result budget expires while emitting a confirmed partition, earlier
+/// emitted spans and prior findings are preserved. Existing decimal, Unicode,
 /// alphanumeric-prefix, mixed-separator, and complete mod-97-valid IBAN overlap
 /// guards reject invalid spans before Luhn validation.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +88,17 @@ impl Detector for PaymentCardDetector {
                     ctx.record_candidate()?;
                     if card_span_passes_luhn(input, span) {
                         ctx.emit_span(span)?;
+                    }
+                }
+                NextItem::SingleWithFallback(preferred, fallback) => {
+                    ctx.record_candidate()?;
+                    if card_span_passes_luhn(input, preferred) {
+                        ctx.emit_span(preferred)?;
+                    } else {
+                        ctx.record_candidate()?;
+                        if card_span_passes_luhn(input, fallback) {
+                            ctx.emit_span(fallback)?;
+                        }
                     }
                 }
                 NextItem::SpaceChain(chain) => {
@@ -118,28 +133,32 @@ pub fn luhn_is_valid(digits: &str) -> bool {
 /// Lazily locates syntactic payment card candidates in `input` without running Luhn.
 ///
 /// Candidates are non-overlapping half-open UTF-8 byte spans with 13..=19 ASCII
-/// digits, a non-zero first digit, and either compact or consistently grouped
-/// digits using single ASCII spaces or hyphens. Compact runs of 13 or more
-/// digits and consistently hyphen-grouped syntactic card tokens are treated as
-/// independent tokens across a single ASCII space in either order with
+/// digits, a non-zero first digit, and either eligible compact runs or
+/// consistently grouped digits using single grouping spaces (`U+0020`,
+/// `U+00A0`, `U+202F`) or hyphens. Compact runs of 13 or more digits,
+/// consistently hyphen-grouped syntactic card tokens, and exterior
+/// slash-connected digit tokens (`<digits>/<digits>`) are treated as
+/// independent tokens across a single grouping space in either order with
 /// space-grouped chains; hyphen chains are never split internally.
 ///
 /// For a maximal space-grouped chain of short digit runs:
-/// - 13..=19 digits yield one candidate when syntactic guards pass.
+/// - 13..=19 digits yield one preferred syntactic candidate when guards pass
+///   (preferring the `4-4-4-4` span when accompanied by a single exterior
+///   1..=3-digit group).
 /// - 20..=25 digits yield zero candidates.
 /// - 26 or more digits yield a complete syntactic partition choosing the
 ///   earliest feasible next boundary recursively, or zero candidates if no
 ///   complete partition exists.
 ///
-/// Because single ASCII spaces are syntactically ambiguous and this helper is
-/// checksum-free, its partition can differ from the validated spans emitted by
-/// [`PaymentCardDetector::scan`], which requires every segment in the complete
-/// partition to pass Luhn and may therefore select a later feasible split.
+/// Because single grouping spaces are syntactically ambiguous and this helper
+/// is checksum-free, its spans can differ from the validated spans emitted by
+/// [`PaymentCardDetector::scan`], which requires every emitted span to pass
+/// Luhn and may therefore select a fallback or later feasible split.
 /// Independent tokens and single-card chains stream in `O(1)` auxiliary state;
 /// only the current overlong space-grouped chain allocates `O(m)` linear state
 /// for its `m` groups without recursion or repeated suffix scanning. Boundary,
-/// decimal, NBSP/NNBSP, mixed-separator, and full-IBAN overlap guards reject
-/// embedded, overlong, and longer-number substrings.
+/// decimal, mixed-separator, and full-IBAN overlap guards reject embedded,
+/// overlong, and longer-number substrings.
 pub fn find_payment_card_candidates(input: &str) -> impl Iterator<Item = Span> + '_ {
     PaymentCardCandidates::new(input)
 }
@@ -170,7 +189,9 @@ impl Iterator for PaymentCardCandidates<'_> {
 
         while let Some(item) = next_token(self.input, &mut self.cursor) {
             match item {
-                NextItem::Single(span) => return Some(span),
+                NextItem::Single(span) | NextItem::SingleWithFallback(span, _) => {
+                    return Some(span);
+                }
                 NextItem::SpaceChain(chain) => {
                     let mut spans = syntactic_partition(self.input, &chain);
                     if !spans.is_empty() {
@@ -187,6 +208,7 @@ impl Iterator for PaymentCardCandidates<'_> {
 
 enum NextItem {
     Single(Span),
+    SingleWithFallback(Span, Span),
     SpaceChain(SpaceChain),
 }
 
@@ -203,7 +225,47 @@ struct SpaceChain {
 enum SpaceChainOutcome {
     Skip(usize),
     Single(usize, Span),
+    SingleWithFallback(usize, Span, Span),
     Partitionable(usize, SpaceChain),
+}
+
+fn is_eligible_compact_card(digits: &[u8]) -> bool {
+    let len = digits.len();
+    match digits.first().copied() {
+        Some(b'0') | None => false,
+        Some(b'1') => {
+            if digits.starts_with(b"1946") {
+                matches!(len, 15 | 16 | 18 | 19)
+            } else {
+                len == 15
+            }
+        }
+        Some(b'2'..=b'9') => (PAYMENT_CARD_MIN_LEN..=PAYMENT_CARD_MAX_LEN).contains(&len),
+        _ => false,
+    }
+}
+
+fn grouping_space_at(input: &str, index: usize) -> Option<usize> {
+    let ch = input.get(index..)?.chars().next()?;
+    is_grouping_space(ch).then_some(ch.len_utf8())
+}
+
+fn has_left_slash_digits(bytes: &[u8], start: usize) -> bool {
+    start >= 2
+        && bytes.get(start - 1) == Some(&b'/')
+        && bytes.get(start - 2).is_some_and(u8::is_ascii_digit)
+}
+
+fn has_right_slash_digits(bytes: &[u8], end: usize) -> bool {
+    bytes.get(end) == Some(&b'/')
+        && end
+            .checked_add(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_some_and(u8::is_ascii_digit)
+}
+
+fn is_four_group_card(groups: &[(usize, usize); 4]) -> bool {
+    groups.iter().all(|&(start, end)| end - start == 4)
 }
 
 fn next_token(input: &str, cursor: &mut usize) -> Option<NextItem> {
@@ -227,7 +289,9 @@ fn next_token(input: &str, cursor: &mut usize) -> Option<NextItem> {
         // Compact card-length (or longer) digit run: independent whitespace token.
         if first_len >= PAYMENT_CARD_MIN_LEN {
             *cursor = run_end;
-            if first_len <= PAYMENT_CARD_MAX_LEN
+            if bytes
+                .get(start..run_end)
+                .is_some_and(is_eligible_compact_card)
                 && let Some(span) = validate_candidate(input, start, run_end, None)
             {
                 return Some(NextItem::Single(span));
@@ -242,20 +306,20 @@ fn next_token(input: &str, cursor: &mut usize) -> Option<NextItem> {
             continue;
         }
 
-        let Some(&separator) = bytes.get(run_end) else {
+        let Some(separator_char) = input.get(run_end..).and_then(|tail| tail.chars().next()) else {
             *cursor = run_end;
             return None;
         };
-        let next_is_digit = run_end
-            .checked_add(1)
-            .and_then(|idx| bytes.get(idx))
-            .is_some_and(u8::is_ascii_digit);
-        if !next_is_digit || (separator != b' ' && separator != b'-') {
-            *cursor = run_end;
-            continue;
-        }
 
-        if separator == b'-' {
+        if separator_char == '-' {
+            let next_is_digit = run_end
+                .checked_add(1)
+                .and_then(|idx| bytes.get(idx))
+                .is_some_and(u8::is_ascii_digit);
+            if !next_is_digit {
+                *cursor = run_end;
+                continue;
+            }
             let (chain_end, span) = scan_hyphen_chain(input, start, run_end);
             *cursor = chain_end;
             if let Some(span) = span {
@@ -264,7 +328,28 @@ fn next_token(input: &str, cursor: &mut usize) -> Option<NextItem> {
             continue;
         }
 
-        if is_independent_token_after_space(input, run_end + 1) {
+        if !is_grouping_space(separator_char) {
+            *cursor = run_end;
+            continue;
+        }
+
+        let Some(next_start) = run_end.checked_add(separator_char.len_utf8()) else {
+            *cursor = run_end;
+            return None;
+        };
+        if !bytes.get(next_start).is_some_and(u8::is_ascii_digit) {
+            *cursor = run_end;
+            continue;
+        }
+
+        // Exclude exterior left-slash-connected digit groups (e.g., `12/28 A`,
+        // `24/12/2026 A`) before scanning the following space-grouped chain.
+        if has_left_slash_digits(bytes, start) {
+            *cursor = run_end;
+            continue;
+        }
+
+        if is_independent_token_after_space(input, next_start) {
             *cursor = run_end;
             continue;
         }
@@ -276,6 +361,10 @@ fn next_token(input: &str, cursor: &mut usize) -> Option<NextItem> {
             SpaceChainOutcome::Single(chain_end, span) => {
                 *cursor = chain_end;
                 return Some(NextItem::Single(span));
+            }
+            SpaceChainOutcome::SingleWithFallback(chain_end, preferred, fallback) => {
+                *cursor = chain_end;
+                return Some(NextItem::SingleWithFallback(preferred, fallback));
             }
             SpaceChainOutcome::Partitionable(chain_end, chain) => {
                 *cursor = chain_end;
@@ -329,9 +418,10 @@ fn scan_hyphen_chain(input: &str, start: usize, first_end: usize) -> (usize, Opt
 fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceChainOutcome {
     let bytes = input.as_bytes();
     let first_len = first_end - first_start;
-    let first_eligible = bytes.get(first_start) != Some(&b'0')
-        && first_len >= MIN_FIRST_GROUP_LEN
-        && !left_space_guard_blocks(input, first_start);
+    let left_ok = !left_space_guard_blocks(input, first_start);
+    let first_eligible =
+        left_ok && bytes.get(first_start) != Some(&b'0') && first_len >= MIN_FIRST_GROUP_LEN;
+    let may_have_leading_exterior = left_ok && (1..MIN_FIRST_GROUP_LEN).contains(&first_len);
 
     let mut fixed_groups = [(0usize, 0usize); MAX_GROUPED_GROUPS];
     fixed_groups[0] = (first_start, first_end);
@@ -341,13 +431,13 @@ fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceC
     let mut last_end = first_end;
     let mut stopped_at_independent = false;
 
-    while bytes.get(last_end) == Some(&b' ')
-        && last_end
-            .checked_add(1)
-            .and_then(|idx| bytes.get(idx))
-            .is_some_and(u8::is_ascii_digit)
-    {
-        let group_start = last_end + 1;
+    while let Some(sep_len) = grouping_space_at(input, last_end) {
+        let Some(group_start) = last_end.checked_add(sep_len) else {
+            break;
+        };
+        if !bytes.get(group_start).is_some_and(u8::is_ascii_digit) {
+            break;
+        }
         if is_independent_token_after_space(input, group_start) {
             stopped_at_independent = true;
             break;
@@ -357,12 +447,12 @@ fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceC
         total_digits = total_digits.saturating_add(group_len);
         last_end = group_end;
 
-        if first_eligible {
+        if first_eligible || may_have_leading_exterior {
             if let Some(groups) = heap_groups.as_mut() {
                 groups.push((group_start, group_end));
             } else if let Some(slot) = fixed_groups.get_mut(group_count) {
                 *slot = (group_start, group_end);
-            } else {
+            } else if first_eligible {
                 let mut groups = Vec::with_capacity(MAX_GROUPED_GROUPS + 1);
                 groups.extend_from_slice(&fixed_groups);
                 groups.push((group_start, group_end));
@@ -372,7 +462,7 @@ fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceC
         group_count = group_count.saturating_add(1);
     }
 
-    if !first_eligible || total_digits < PAYMENT_CARD_MIN_LEN {
+    if (!first_eligible && !may_have_leading_exterior) || total_digits < PAYMENT_CARD_MIN_LEN {
         return SpaceChainOutcome::Skip(last_end);
     }
 
@@ -384,10 +474,47 @@ fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceC
         return SpaceChainOutcome::Skip(last_end);
     }
 
+    if !first_eligible {
+        if total_digits <= PAYMENT_CARD_MAX_LEN && group_count == MAX_GROUPED_GROUPS {
+            let [_, g1, g2, g3, g4] = fixed_groups;
+            if is_four_group_card(&[g1, g2, g3, g4])
+                && bytes.get(g1.0) != Some(&b'0')
+                && !overlaps_valid_iban(input, g1.0, g4.1)
+                && let Ok(span) = Span::new(input, g1.0, g4.1)
+            {
+                return SpaceChainOutcome::Single(last_end, span);
+            }
+        }
+        return SpaceChainOutcome::Skip(last_end);
+    }
+
     if total_digits <= PAYMENT_CARD_MAX_LEN {
-        if !(MIN_GROUPED_GROUPS..=MAX_GROUPED_GROUPS).contains(&group_count)
-            || overlaps_valid_iban(input, first_start, last_end)
-        {
+        if !(MIN_GROUPED_GROUPS..=MAX_GROUPED_GROUPS).contains(&group_count) {
+            return SpaceChainOutcome::Skip(last_end);
+        }
+        if group_count == MAX_GROUPED_GROUPS {
+            let [g0, g1, g2, g3, g4] = fixed_groups;
+            if is_four_group_card(&[g0, g1, g2, g3])
+                && (1..MIN_FIRST_GROUP_LEN).contains(&(g4.1 - g4.0))
+            {
+                let preferred = (!overlaps_valid_iban(input, g0.0, g3.1))
+                    .then(|| Span::new(input, g0.0, g3.1).ok())
+                    .flatten();
+                let fallback = (!overlaps_valid_iban(input, first_start, last_end))
+                    .then(|| Span::new(input, first_start, last_end).ok())
+                    .flatten();
+                return match (preferred, fallback) {
+                    (Some(preferred), Some(fallback)) => {
+                        SpaceChainOutcome::SingleWithFallback(last_end, preferred, fallback)
+                    }
+                    (Some(span), None) | (None, Some(span)) => {
+                        SpaceChainOutcome::Single(last_end, span)
+                    }
+                    (None, None) => SpaceChainOutcome::Skip(last_end),
+                };
+            }
+        }
+        if overlaps_valid_iban(input, first_start, last_end) {
             return SpaceChainOutcome::Skip(last_end);
         }
         return match Span::new(input, first_start, last_end) {
@@ -435,9 +562,9 @@ fn build_space_chain(input: &str, groups: Vec<(usize, usize)>) -> Option<SpaceCh
             continue;
         }
         let start_digits = *prefix_digits.get(i)?;
-        // Every character in the chain is an ASCII digit or space, so any valid
-        // IBAN overlapping `groups[i..j]` must begin before `chain_start`.
-        let check_iban = g_start.saturating_sub(chain_start) < MAX_RAW_IBAN_LEN;
+        // Every character in the chain is an ASCII digit or grouping space, so
+        // any valid IBAN overlapping `groups[i..j]` must begin before `chain_start`.
+        let check_iban = g_start.saturating_sub(chain_start) < IBAN_MAX_RAW_LEN;
         let mut mask = 0u8;
 
         for offset in 0usize..MAX_EDGE_OFFSET_COUNT {
@@ -564,17 +691,26 @@ fn scan_space_chain_with_luhn(
 }
 
 fn is_independent_token_after_space(input: &str, start: usize) -> bool {
-    let end = digit_run_end(input.as_bytes(), start);
-    compact_run_is_independent(input, start, end) || hyphen_card_end_at(input, start).is_some()
+    let bytes = input.as_bytes();
+    let end = digit_run_end(bytes, start);
+    compact_run_is_independent(input, start, end)
+        || hyphen_card_end_at(input, start).is_some()
+        || has_right_slash_digits(bytes, end)
 }
 
 fn is_independent_token_ending_at(input: &str, end: usize) -> bool {
-    let digits = input.as_bytes()[..end]
+    let Some(prefix) = input.get(..end) else {
+        return false;
+    };
+    let bytes = prefix.as_bytes();
+    let digits = bytes
         .iter()
         .rev()
         .take_while(|byte| byte.is_ascii_digit())
         .count();
-    compact_run_is_independent(input, end - digits, end)
+    let start = end - digits;
+    compact_run_is_independent(input, start, end)
+        || (digits > 0 && has_left_slash_digits(bytes, start))
         || hyphen_card_start_before(input, end).is_some()
 }
 
@@ -729,10 +865,13 @@ fn left_space_guard_blocks(input: &str, start: usize) -> bool {
     if guard != b' ' {
         return true;
     }
-    let Some(space_index) = start.checked_sub(1) else {
+    let Some((space_index, space_char)) = input
+        .get(..start)
+        .and_then(|head| head.char_indices().next_back())
+    else {
         return true;
     };
-    if input.as_bytes().get(space_index) != Some(&b' ') {
+    if !is_grouping_space(space_char) {
         return true;
     }
     !is_independent_token_ending_at(input, space_index)
@@ -775,7 +914,7 @@ fn overlaps_valid_iban(input: &str, card_start: usize, card_end: usize) -> bool 
         return false;
     };
     let window_end_limit = card_start
-        .saturating_add(MAX_RAW_IBAN_LEN)
+        .saturating_add(IBAN_MAX_RAW_LEN)
         .saturating_add(IBAN_WINDOW_TRAILING_CONTEXT)
         .min(input.len());
     let window_end = ceil_char_boundary(input, window_end_limit);
@@ -805,7 +944,7 @@ fn overlaps_valid_iban(input: &str, card_start: usize, card_end: usize) -> bool 
 }
 
 fn iban_window_start(input: &str, card_start: usize) -> Option<usize> {
-    let lower = floor_char_boundary(input, card_start.saturating_sub(MAX_RAW_IBAN_LEN));
+    let lower = floor_char_boundary(input, card_start.saturating_sub(IBAN_MAX_RAW_LEN));
     let upper = card_start.saturating_add(1).min(input.len());
     let mut index = lower;
     while index < upper {
@@ -920,10 +1059,16 @@ fn card_span_passes_luhn(input: &str, span: Span) -> bool {
     let mut sum = 0u32;
     let mut double_digit = false;
     let mut digit_count = 0usize;
-    for &byte in slice.as_bytes().iter().rev() {
-        if byte == b' ' || byte == b'-' {
+    for ch in slice.chars().rev() {
+        if is_grouping_space(ch) || ch == '-' {
             continue;
         }
+        if !ch.is_ascii_digit() {
+            return false;
+        }
+        let Ok(byte) = u8::try_from(ch) else {
+            return false;
+        };
         if !luhn_accumulate(&mut sum, &mut double_digit, byte) {
             return false;
         }
@@ -934,6 +1079,7 @@ fn card_span_passes_luhn(input: &str, span: Span) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::iban::{IBAN_MAX_RAW_LEN, IbanDetector};
     use super::{
         PAYMENT_CARD_MAX_LEN, PAYMENT_CARD_MIN_LEN, PaymentCardDetector,
         find_payment_card_candidates, luhn_is_valid,
@@ -986,21 +1132,25 @@ mod tests {
         assert_eq!(PAYMENT_CARD_MAX_LEN, 19);
 
         let scanner = Scanner::builder().register(PaymentCardDetector).build()?;
-        for valid in [
-            "4532015112830366",
-            "4532 0151 1283 0366",
-            "4532-0151-1283-0366",
-            "3782 822463 10005",
-            "3782-822463-10005",
-            "5555 5555 5555 4444",
-            "6011 1111 1111 1117",
-            "4000000000006",
-            "4000000000000000006",
-            "4000 0000 0000 0000 006",
+        for (valid, expected_candidates) in [
+            ("4532015112830366", 1),
+            ("4532 0151 1283 0366", 1),
+            ("4532-0151-1283-0366", 1),
+            ("3782 822463 10005", 1),
+            ("3782-822463-10005", 1),
+            ("5555 5555 5555 4444", 1),
+            ("6011 1111 1111 1117", 1),
+            ("4000000000006", 1),
+            ("4000000000000000006", 1),
+            ("4000 0000 0000 0000 006", 2),
         ] {
             let report = scanner.scan(valid)?;
             assert!(report.is_complete(), "scan incomplete for {valid}");
-            assert_eq!(report.candidates_evaluated(), 1, "for {valid}");
+            assert_eq!(
+                report.candidates_evaluated(),
+                expected_candidates,
+                "for {valid}"
+            );
             assert_eq!(report.findings().len(), 1, "for {valid}");
             assert_eq!(
                 report.findings()[0].span().as_range(),
@@ -1034,7 +1184,7 @@ mod tests {
             ("3782-822463-10005", Some((0, 17))),
             ("4000 000 000 006", Some((0, 16))),
             ("4000 0000 0000 6", Some((0, 16))),
-            ("4000 0000 0000 0000 006", Some((0, 23))),
+            ("4000 0000 0000 0000 006", Some((0, 19))),
             ("4532 0151 1283 0367", Some((0, 19))),
             // A card-length compact run is its own whitespace-separated token.
             ("4532015112830366 1234", Some((0, 16))),
@@ -1964,16 +2114,35 @@ mod tests {
             ),
             (
                 "4532 0151 1283 0366\u{00A0}4532015112830366",
-                vec![(21, 37)],
+                vec![(0, 19), (21, 37)],
             ),
-            ("4532015112830366\u{00A0}4532 0151 1283 0366", vec![(0, 16)]),
+            (
+                "4532015112830366\u{00A0}4532 0151 1283 0366",
+                vec![(0, 16), (18, 37)],
+            ),
             (
                 "4532 0151 1283 0366\u{00A0}4532-0151-1283-0366",
-                vec![(21, 40)],
+                vec![(0, 19), (21, 40)],
             ),
             (
                 "4532-0151-1283-0366\u{00A0}4532 0151 1283 0366",
-                vec![(0, 19)],
+                vec![(0, 19), (21, 40)],
+            ),
+            (
+                "4532 0151 1283 0366\u{202F}4532015112830366",
+                vec![(0, 19), (22, 38)],
+            ),
+            (
+                "4532015112830366\u{202F}4532 0151 1283 0366",
+                vec![(0, 16), (19, 38)],
+            ),
+            (
+                "4532 0151 1283 0366\u{202F}4532-0151-1283-0366",
+                vec![(0, 19), (22, 41)],
+            ),
+            (
+                "4532-0151-1283-0366\u{202F}4532 0151 1283 0366",
+                vec![(0, 19), (22, 41)],
             ),
             (
                 "Café 4532 0151 1283 0366 3782 822463 10005.",
@@ -2037,6 +2206,507 @@ mod tests {
         assert!(report_lh.is_complete());
         assert_eq!(report_lh.candidates_evaluated(), 0);
         assert!(report_lh.findings().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn compact_card_eligibility_rejects_unix_timestamps_and_preserves_allowed_prefixes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(PaymentCardDetector).build()?;
+
+        // Issue #38 timestamps and confirmed Luhn-valid trio.
+        let issue_timestamps = ["1798070400000", "1798070400000000", "1798070400000000000"];
+        let luhn_valid_trio = ["1798070400054", "1798070400054000", "1798070400054000000"];
+        for valid_luhn in luhn_valid_trio {
+            assert!(
+                luhn_is_valid(valid_luhn),
+                "expected Luhn-valid timestamp control: {valid_luhn}"
+            );
+        }
+
+        // Disallowed compact lengths for 1946 (13/14/17) and 17../18.. (13/14/16/17/18/19),
+        // plus 0-prefixed compact runs across 13..=19.
+        let mut rejected_compact: Vec<String> = issue_timestamps
+            .into_iter()
+            .chain(luhn_valid_trio)
+            .map(str::to_owned)
+            .collect();
+        for len in [13usize, 14, 17] {
+            let prefix = format!("1946{}", "0".repeat(len - 5));
+            let card = make_valid_with_check(&prefix);
+            assert_eq!(card.len(), len);
+            assert!(luhn_is_valid(&card));
+            rejected_compact.push(card);
+        }
+        for lead in ["17", "18"] {
+            for len in [13usize, 14, 16, 17, 18, 19] {
+                let prefix = format!("{lead}{}", "0".repeat(len - 3));
+                let card = make_valid_with_check(&prefix);
+                assert_eq!(card.len(), len);
+                assert!(luhn_is_valid(&card));
+                rejected_compact.push(card);
+            }
+        }
+        for len in 13usize..=19 {
+            let prefix = "0".repeat(len - 1);
+            let zero_card = make_valid_with_check(&prefix);
+            assert_eq!(zero_card.len(), len);
+            assert!(luhn_is_valid(&zero_card));
+            rejected_compact.push(zero_card);
+        }
+
+        for rejected in &rejected_compact {
+            assert_eq!(
+                find_payment_card_candidates(rejected).count(),
+                0,
+                "unexpected candidate: {rejected}"
+            );
+            let report = scanner.scan(rejected)?;
+            assert!(report.is_complete(), "{rejected}");
+            assert_eq!(report.candidates_evaluated(), 0, "{rejected}");
+            assert!(report.findings().is_empty(), "{rejected}");
+        }
+
+        // Zero candidate consumption on timestamp-only input even with zero budget.
+        let zero_budget = Scanner::builder()
+            .with_budget(ScanBudget::new(0, 10))
+            .register(PaymentCardDetector)
+            .build()?;
+        let ts_only = format!(
+            "{} {} {} {} {} {}",
+            issue_timestamps[0],
+            issue_timestamps[1],
+            issue_timestamps[2],
+            luhn_valid_trio[0],
+            luhn_valid_trio[1],
+            luhn_valid_trio[2]
+        );
+        let ts_report = zero_budget.scan(&ts_only)?;
+        assert_eq!(ts_report.status(), ScanStatus::Complete);
+        assert_eq!(ts_report.candidates_evaluated(), 0);
+        assert!(ts_report.findings().is_empty());
+
+        // Timestamp-heavy input preceding one genuine card succeeds with a 1-candidate budget.
+        let one_cand = Scanner::builder()
+            .with_budget(ScanBudget::new(1, 10))
+            .register(PaymentCardDetector)
+            .build()?;
+        let genuine = "4532 0151 1283 0366";
+        let ts_prefix =
+            std::iter::repeat_n("1798070400054000 1798070400054 1798070400054000000", 50)
+                .collect::<Vec<_>>()
+                .join(" ");
+        let heavy_input = format!("{ts_prefix} {genuine}");
+        let heavy_report = one_cand.scan(&heavy_input)?;
+        assert_eq!(heavy_report.status(), ScanStatus::Complete);
+        assert_eq!(heavy_report.candidates_evaluated(), 1);
+        assert_eq!(heavy_report.findings().len(), 1);
+        assert_eq!(
+            heavy_report.findings()[0].span().slice(&heavy_input),
+            Some(genuine)
+        );
+        assert_eq!(heavy_report.findings()[0].severity(), Severity::Critical);
+
+        // Excluded timestamps remain independent tokens across all grouping spaces in both orders.
+        for space in [" ", "\u{00A0}", "\u{202F}"] {
+            for ts in luhn_valid_trio {
+                let before = format!("{ts}{space}{genuine}");
+                let before_start = ts.len() + space.len();
+                let rb = one_cand.scan(&before)?;
+                assert_eq!(rb.status(), ScanStatus::Complete, "{before:?}");
+                assert_eq!(rb.candidates_evaluated(), 1, "{before:?}");
+                assert_eq!(rb.findings().len(), 1, "{before:?}");
+                assert_eq!(
+                    rb.findings()[0].span().as_range(),
+                    before_start..before.len(),
+                    "{before:?}"
+                );
+
+                let after = format!("{genuine}{space}{ts}");
+                let ra = one_cand.scan(&after)?;
+                assert_eq!(ra.status(), ScanStatus::Complete, "{after:?}");
+                assert_eq!(ra.candidates_evaluated(), 1, "{after:?}");
+                assert_eq!(ra.findings().len(), 1, "{after:?}");
+                assert_eq!(
+                    ra.findings()[0].span().as_range(),
+                    0..genuine.len(),
+                    "{after:?}"
+                );
+            }
+        }
+
+        // Allowed 1-prefix/length pairs: 15-digit UATP and 1946 at 15/16/18/19.
+        let mut allowed_compact = vec![
+            make_valid_with_check("12345678901234"),
+            make_valid_with_check("17000000000000"),
+            make_valid_with_check("18000000000000"),
+        ];
+        for len in [15usize, 16, 18, 19] {
+            let prefix = format!("1946{}", "0".repeat(len - 5));
+            allowed_compact.push(make_valid_with_check(&prefix));
+        }
+        // Surviving 2..=9 prefixes across 13..=19.
+        for (idx, lead) in ('2'..='9').enumerate() {
+            let len =
+                PAYMENT_CARD_MIN_LEN + (idx % (PAYMENT_CARD_MAX_LEN - PAYMENT_CARD_MIN_LEN + 1));
+            let prefix = format!("{lead}{}", "0".repeat(len - 2));
+            allowed_compact.push(make_valid_with_check(&prefix));
+        }
+
+        for card in &allowed_compact {
+            assert!(luhn_is_valid(card), "control must pass Luhn: {card}");
+            let candidates: Vec<(usize, usize)> = find_payment_card_candidates(card)
+                .map(|s| (s.start(), s.end()))
+                .collect();
+            assert_eq!(candidates, vec![(0, card.len())], "candidate: {card}");
+
+            let report = scanner.scan(card)?;
+            assert!(report.is_complete(), "{card}");
+            assert_eq!(report.candidates_evaluated(), 1, "{card}");
+            assert_eq!(report.findings().len(), 1, "{card}");
+            assert_eq!(report.findings()[0].span().as_range(), 0..card.len());
+            assert_eq!(report.findings()[0].severity(), Severity::Critical);
+
+            // Checksum-free helper still yields eligible syntactic candidates with invalid Luhn.
+            let bad = flip_last_digit(card);
+            assert!(!luhn_is_valid(&bad));
+            let bad_candidates: Vec<(usize, usize)> = find_payment_card_candidates(&bad)
+                .map(|s| (s.start(), s.end()))
+                .collect();
+            assert_eq!(bad_candidates, vec![(0, bad.len())], "bad candidate: {bad}");
+            let bad_report = scanner.scan(&bad)?;
+            assert!(bad_report.is_complete(), "{bad}");
+            assert_eq!(bad_report.candidates_evaluated(), 1, "{bad}");
+            assert!(bad_report.findings().is_empty(), "{bad}");
+        }
+
+        // Grouped synthetic cards starting with 1 remain eligible.
+        let grouped_one = "1034 4207 68986";
+        assert_eq!(
+            find_payment_card_candidates(grouped_one)
+                .map(|s| (s.start(), s.end()))
+                .collect::<Vec<_>>(),
+            vec![(0, grouped_one.len())]
+        );
+        let grouped_report = scanner.scan(grouped_one)?;
+        assert!(grouped_report.is_complete());
+        assert_eq!(grouped_report.candidates_evaluated(), 1);
+        assert_eq!(grouped_report.findings().len(), 1);
+        assert_eq!(
+            grouped_report.findings()[0].span().as_range(),
+            0..grouped_one.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn space_grouped_exterior_short_groups_and_slash_tokens_preserve_card_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(PaymentCardDetector).build()?;
+        let a = "4532 0151 1283 0366";
+        let a_bad = "4532 0151 1283 0367";
+        assert!(luhn_is_valid("453201511283036618"));
+
+        // Leading and trailing 1..=3-digit exterior groups beside 4-4-4-4 card,
+        // plus symmetric slash-connected tokens.
+        let expected_cases = [
+            (format!("1 {a}"), 2usize, 21usize),
+            (format!("0 {a}"), 2, 21),
+            (format!("18 {a}"), 3, 22),
+            (format!("50 {a}"), 3, 22),
+            (format!("123 {a}"), 4, 23),
+            (format!("{a} 1"), 0, 19),
+            (format!("{a} 18"), 0, 19),
+            (format!("{a} 50 EUR"), 0, 19),
+            (format!("{a} 123"), 0, 19),
+            (format!("{a} 12/28"), 0, 19),
+            (format!("12/28 {a}"), 6, 25),
+            (format!("24/12/2026 {a}"), 11, 30),
+            (format!("{a} 24/12/2026"), 0, 19),
+            (format!("12/28 {a} 12/28"), 6, 25),
+            (format!("12/28 {a} 18"), 6, 25),
+            (format!("1 {a} 12/28"), 2, 21),
+            (format!("{a}\u{00A0}12/28"), 0, 19),
+            (format!("12/28\u{00A0}{a}"), 7, 26),
+            (format!("{a}\u{202F}12/28"), 0, 19),
+            (format!("12/28\u{202F}{a}"), 8, 27),
+            (format!("1\u{202F}{a}"), 4, 23),
+            (format!("{a}\u{202F}18"), 0, 19),
+        ];
+
+        for (input, start, end) in &expected_cases {
+            let candidates: Vec<(usize, usize)> = find_payment_card_candidates(input)
+                .map(|s| (s.start(), s.end()))
+                .collect();
+            assert_eq!(candidates, vec![(*start, *end)], "candidates: {input:?}");
+
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "{input:?}");
+            assert_eq!(report.candidates_evaluated(), 1, "{input:?}");
+            assert_eq!(report.findings().len(), 1, "{input:?}");
+            assert_eq!(
+                report.findings()[0].span().as_range(),
+                *start..*end,
+                "{input:?}"
+            );
+            assert_eq!(
+                report.findings()[0].span().slice(input),
+                Some(a),
+                "{input:?}"
+            );
+        }
+
+        // Fallback to eligible whole chain when preferred 4-4-4-4 fails Luhn (17, 18, 19 digits).
+        let fallback_17 = format!(
+            "4000 0000 0000 0000 {}",
+            luhn_check_digit("4000000000000000")
+        );
+        let fallback_18 = format!(
+            "4000 0000 0000 0000 0{}",
+            luhn_check_digit("40000000000000000")
+        );
+        let fallback_19 = "4000 0000 0000 0000 006".to_owned();
+        for fallback_card in [&fallback_17, &fallback_18, &fallback_19] {
+            assert_eq!(
+                find_payment_card_candidates(fallback_card)
+                    .map(|s| (s.start(), s.end()))
+                    .collect::<Vec<_>>(),
+                vec![(0, 19)],
+                "syntactic preferred span: {fallback_card:?}"
+            );
+            let report = scanner.scan(fallback_card)?;
+            assert!(report.is_complete(), "{fallback_card:?}");
+            assert_eq!(report.candidates_evaluated(), 2, "{fallback_card:?}");
+            assert_eq!(report.findings().len(), 1, "{fallback_card:?}");
+            assert_eq!(
+                report.findings()[0].span().as_range(),
+                0..fallback_card.len(),
+                "{fallback_card:?}"
+            );
+        }
+
+        // Budget exhaustion stops cleanly before evaluating the fallback.
+        let one_cand = Scanner::builder()
+            .with_budget(ScanBudget::new(1, 10))
+            .register(PaymentCardDetector)
+            .build()?;
+        let budget_stop = one_cand.scan(&fallback_19)?;
+        assert_eq!(
+            budget_stop.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(budget_stop.candidates_evaluated(), 1);
+        assert!(budget_stop.findings().is_empty());
+
+        let two_cand = Scanner::builder()
+            .with_budget(ScanBudget::new(2, 10))
+            .register(PaymentCardDetector)
+            .build()?;
+        let budget_ok = two_cand.scan(&fallback_19)?;
+        assert_eq!(budget_ok.status(), ScanStatus::Complete);
+        assert_eq!(budget_ok.candidates_evaluated(), 2);
+        assert_eq!(budget_ok.findings().len(), 1);
+        assert_eq!(budget_ok.findings()[0].span().as_range(), 0..23);
+
+        // Leading 1-digit exterior group has no whole-chain fallback when 4-4-4-4 fails Luhn.
+        let leading_bad = format!("1 {a_bad}");
+        assert_eq!(
+            find_payment_card_candidates(&leading_bad)
+                .map(|s| (s.start(), s.end()))
+                .collect::<Vec<_>>(),
+            vec![(2, 21)]
+        );
+        let leading_bad_report = scanner.scan(&leading_bad)?;
+        assert!(leading_bad_report.is_complete());
+        assert_eq!(leading_bad_report.candidates_evaluated(), 1);
+        assert!(leading_bad_report.findings().is_empty());
+
+        // Trailing exterior group with both preferred and fallback invalid evaluates both.
+        let trailing_bad = format!("{a_bad} 19");
+        assert!(!luhn_is_valid("453201511283036719"));
+        let trailing_bad_report = scanner.scan(&trailing_bad)?;
+        assert!(trailing_bad_report.is_complete());
+        assert_eq!(trailing_bad_report.candidates_evaluated(), 2);
+        assert!(trailing_bad_report.findings().is_empty());
+
+        // Preserved rejections: 20..=25 chains, slash non-equivalents, interior slash,
+        // dual exterior groups, leading zero on card, decimal/comma/hyphen guards.
+        for rejected in [
+            format!("{a} 2028"),
+            format!("{a} 1234"),
+            format!("2028 {a}"),
+            format!("1234 {a}"),
+            format!("{a} 2028/"),
+            format!("{a} 2028 / 12"),
+            format!("{a} 2028/ 12"),
+            format!("{a} 2028:12"),
+            format!("{a} 2028;12"),
+            format!("/2028 {a}"),
+            format!("12 / 2028 {a}"),
+            format!("12/ 2028 {a}"),
+            format!("12:2028 {a}"),
+            "4532 0151 12/28 1283 0366".to_owned(),
+            format!("{a}/12"),
+            format!("12/{a}"),
+            format!("1 {a} 1"),
+            "1 0532 0151 1283 0366".to_owned(),
+            format!("0,1 {a}"),
+            format!("{a} 18,00"),
+            format!("{a} 18.00"),
+            format!("{a} 18-99"),
+            format!("18-99 {a}"),
+            format!("{a} 2028 12/28"),
+            format!("12/28 2028 {a}"),
+        ] {
+            assert_eq!(
+                find_payment_card_candidates(&rejected).count(),
+                0,
+                "unexpected candidate: {rejected:?}"
+            );
+            let report = scanner.scan(&rejected)?;
+            assert!(report.is_complete(), "{rejected:?}");
+            assert_eq!(report.candidates_evaluated(), 0, "{rejected:?}");
+            assert!(report.findings().is_empty(), "{rejected:?}");
+        }
+
+        // Linear-time O(n) adversarial chains complete without quadratic rescanning.
+        let ones = "1 ".repeat(50_000);
+        assert_eq!(find_payment_card_candidates(&ones).count(), 0);
+        let ones_report = scanner.scan(&ones)?;
+        assert!(ones_report.is_complete());
+        assert_eq!(ones_report.candidates_evaluated(), 0);
+        assert!(ones_report.findings().is_empty());
+
+        let fours = "4000 ".repeat(50_000);
+        let fours_report = scanner.scan(&fours)?;
+        assert!(fours_report.is_complete());
+        assert!(fours_report.findings().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn payment_card_utf8_grouping_space_symmetry_and_iban_overlap_suppression()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let forward = Scanner::builder()
+            .register(IbanDetector)
+            .register(PaymentCardDetector)
+            .build()?;
+        let reverse = Scanner::builder()
+            .register(PaymentCardDetector)
+            .register(IbanDetector)
+            .build()?;
+
+        // NBSP, NNBSP, and mixed grouping spaces within a card and across card pairs.
+        let nbsp_card = "4532\u{00A0}0151\u{00A0}1283\u{00A0}0366";
+        let nnbsp_card = "4532\u{202F}0151\u{202F}1283\u{202F}0366";
+        let mixed_card = "4532\u{00A0}0151\u{202F}1283 0366";
+        for card in [nbsp_card, nnbsp_card, mixed_card] {
+            let report = forward.scan(card)?;
+            assert_eq!(report, reverse.scan(card)?, "{card:?}");
+            assert!(report.is_complete(), "{card:?}");
+            assert_eq!(report.findings().len(), 1, "{card:?}");
+            assert_eq!(report.findings()[0].detector_id(), PaymentCardDetector::ID);
+            assert_eq!(
+                report.findings()[0].span().as_range(),
+                0..card.len(),
+                "{card:?}"
+            );
+            assert_eq!(report.findings()[0].span().slice(card), Some(card));
+        }
+
+        // Mixed space + hyphen and repeated spaces remain rejected.
+        for rejected in [
+            "4532\u{00A0}0151-1283\u{00A0}0366",
+            "4532\u{202F}0151-1283\u{202F}0366",
+            "4532\u{00A0} 0151 1283 0366",
+            "4532 \u{202F}0151 1283 0366",
+            "4532\u{00A0}\u{00A0}0151 1283 0366",
+            "4532\u{202F}\u{202F}0151 1283 0366",
+        ] {
+            assert_eq!(
+                find_payment_card_candidates(rejected).count(),
+                0,
+                "{rejected:?}"
+            );
+        }
+
+        // Pair of space-grouped cards separated by NBSP/NNBSP partitions cleanly.
+        for space in ["\u{00A0}", "\u{202F}"] {
+            let pair = format!("{nbsp_card}{space}{nnbsp_card}");
+            let second_start = nbsp_card.len() + space.len();
+            let report = forward.scan(&pair)?;
+            assert_eq!(report, reverse.scan(&pair)?, "{pair:?}");
+            assert_eq!(report.findings().len(), 2, "{pair:?}");
+            assert_eq!(report.findings()[0].span().as_range(), 0..nbsp_card.len());
+            assert_eq!(
+                report.findings()[1].span().as_range(),
+                second_start..pair.len()
+            );
+        }
+
+        // Valid IBAN overlap suppression with multibyte separators, trailing amounts,
+        // and reversed detector registration order.
+        let iban_cases = [
+            "RO92\u{00A0}AAAA\u{00A0}4532\u{00A0}0151\u{00A0}1283\u{00A0}0366",
+            "RO92\u{202F}AAAA\u{202F}4532\u{202F}0151\u{202F}1283\u{202F}0366",
+            "RO92\u{00A0}AAAA\u{202F}4532 0151\u{00A0}1283\u{202F}0366",
+            "RO92 AAAA 4532 0151 1283 0366 500 EUR",
+            "RO92\u{00A0}AAAA\u{202F}4532\u{00A0}0151\u{202F}1283\u{00A0}0366\u{202F}500\u{00A0}EUR",
+            "GB81\u{202F}WEST\u{00A0}4000\u{202F}0000\u{00A0}0000\u{202F}02 500 EUR",
+        ];
+        for input in iban_cases {
+            assert_eq!(
+                find_payment_card_candidates(input).count(),
+                0,
+                "card must be suppressed by valid IBAN: {input:?}"
+            );
+            let fwd = forward.scan(input)?;
+            let rev = reverse.scan(input)?;
+            assert_eq!(fwd, rev, "registration order mismatch: {input:?}");
+            assert!(fwd.is_complete(), "{input:?}");
+            assert_eq!(fwd.findings().len(), 1, "{input:?}");
+            assert_eq!(
+                fwd.findings()[0].detector_id(),
+                IbanDetector::ID,
+                "{input:?}"
+            );
+        }
+
+        // Long raw IBAN layout (> 64 bytes, with > 64 bytes before the embedded card)
+        // still suppresses the embedded payment card across NBSP/NNBSP separators.
+        let bban_prefix = "AAAAAAAAAAAAAAAA"; // 16 chars
+        let card13 = "4000000000006"; // 13 digits, Luhn-valid
+        let rearranged = format!("{bban_prefix}{card13}RU00");
+        let mut remainder = 0u32;
+        for byte in rearranged.bytes() {
+            if byte.is_ascii_digit() {
+                remainder = (remainder * 10 + u32::from(byte - b'0')) % 97;
+            } else {
+                let value = u32::from(byte - b'A' + 10);
+                remainder = (remainder * 100 + value) % 97;
+            }
+        }
+        let check = 98 - remainder;
+        let mut long_iban = format!("RU{check:02}");
+        for ch in bban_prefix.chars() {
+            long_iban.push('\u{202F}');
+            long_iban.push(ch);
+        }
+        long_iban.push('\u{202F}');
+        let card_offset = long_iban.len();
+        long_iban.push_str("4000\u{202F}0000\u{202F}0000\u{202F}6");
+        assert!(card_offset > 64, "prefix bytes before card: {card_offset}");
+        assert!(long_iban.len() > 64 && long_iban.len() <= IBAN_MAX_RAW_LEN);
+
+        let long_with_amount = format!("{long_iban} 500 EUR");
+        assert_eq!(find_payment_card_candidates(&long_with_amount).count(), 0);
+        let fwd = forward.scan(&long_with_amount)?;
+        let rev = reverse.scan(&long_with_amount)?;
+        assert_eq!(fwd, rev);
+        assert!(fwd.is_complete());
+        assert_eq!(fwd.findings().len(), 1);
+        assert_eq!(fwd.findings()[0].detector_id(), IbanDetector::ID);
+        assert_eq!(fwd.findings()[0].span().as_range(), 0..long_iban.len());
         Ok(())
     }
 }

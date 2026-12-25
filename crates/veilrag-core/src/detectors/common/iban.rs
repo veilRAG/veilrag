@@ -21,6 +21,21 @@ pub const IBAN_MIN_LEN: usize = 15;
 /// Maximum IBAN length permitted by ISO 13616.
 pub const IBAN_MAX_LEN: usize = 34;
 
+/// Maximum original byte span of a valid IBAN: four contiguous ASCII prefix
+/// bytes plus at most one supported grouping space (up to 3 UTF-8 bytes for
+/// `U+202F`) before each remaining normalized character.
+pub(super) const IBAN_MAX_RAW_LEN: usize = IBAN_MAX_LEN + 3 * (IBAN_MAX_LEN - 4);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IbanSeparator {
+    Space,
+    Hyphen,
+}
+
+pub(super) const fn is_grouping_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\u{00A0}' | '\u{202F}')
+}
+
 /// Authoritative ISO 13616 / SWIFT IBAN Registry country lengths.
 ///
 /// Sorted by uppercase ISO 3166-1 alpha-2 country code so the table can be
@@ -185,9 +200,9 @@ impl fmt::Debug for IbanCandidate {
 /// Normalizes a standalone raw IBAN string if the entire input is one valid
 /// syntactic IBAN with its country's exact length.
 ///
-/// Accepts compact, single-space-grouped and single-hyphen-grouped forms.
-/// Leading or trailing whitespace, punctuation or any other surrounding text
-/// causes `None` to be returned.
+/// Accepts compact, single-grouping-space (`U+0020`, `U+00A0`, `U+202F`), and
+/// single-hyphen-grouped forms. Leading or trailing whitespace, punctuation or
+/// any other surrounding text causes `None` to be returned.
 pub fn normalize_iban(raw: &str) -> Option<String> {
     let candidate = parse_iban_at(raw, 0)?;
     if candidate.span().end() != raw.len() {
@@ -292,13 +307,14 @@ pub fn iban_mod97_is_valid(iban: &str) -> bool {
 /// Lazily locates boundary-valid syntactic IBAN candidates in `input`.
 ///
 /// Each candidate begins at an alphanumeric run with a contiguous
-/// `[A-Za-z]{2}[0-9]{2}` prefix followed by a consistent optional single ASCII
-/// space or hyphen separator. The normalized i.e. compact uppercase form must
-/// have exactly the country's registered length. Check digits are not verified
-/// with mod-97 here. Candidates are non-overlapping: a run start inside an
-/// earlier syntactic candidate's span is skipped before checksum validation, so
-/// a nested suffix inside a grouped outer IBAN is not yielded even when the
-/// outer checksum is invalid.
+/// `[A-Za-z]{2}[0-9]{2}` prefix followed by a consistent optional single
+/// grouping space (`U+0020`, `U+00A0`, `U+202F`) or hyphen separator. The
+/// normalized i.e. compact uppercase form must have exactly the country's
+/// registered length. Check digits are not verified with mod-97 here.
+/// Candidates are non-overlapping: a run start inside an earlier syntactic
+/// candidate's span is skipped before checksum validation, so a nested suffix
+/// inside a grouped outer IBAN is not yielded even when the outer checksum is
+/// invalid.
 pub fn find_iban_candidates(input: &str) -> impl Iterator<Item = IbanCandidate> + '_ {
     IbanCandidates {
         input,
@@ -363,24 +379,29 @@ fn parse_iban_at(input: &str, start: usize) -> Option<IbanCandidate> {
 
     let mut pos = prefix_end;
     let mut normalized_len = 4usize;
-    let mut separator: Option<u8> = None;
+    let mut separator: Option<IbanSeparator> = None;
 
     while normalized_len < expected_len {
-        let byte = *bytes.get(pos)?;
-        let alphanumeric = if byte == b' ' || byte == b'-' {
+        let ch = input.get(pos..)?.chars().next()?;
+        let alphanumeric = if is_grouping_space(ch) || ch == '-' {
+            let sep_kind = if ch == '-' {
+                IbanSeparator::Hyphen
+            } else {
+                IbanSeparator::Space
+            };
             match separator {
-                Some(existing) if existing != byte => return None,
+                Some(existing) if existing != sep_kind => return None,
                 Some(_) => {}
-                None => separator = Some(byte),
+                None => separator = Some(sep_kind),
             }
-            pos = pos.checked_add(1)?;
+            pos = pos.checked_add(ch.len_utf8())?;
             let next = *bytes.get(pos)?;
             if !next.is_ascii_alphanumeric() {
                 return None;
             }
             next
-        } else if byte.is_ascii_alphanumeric() {
-            byte
+        } else if ch.is_ascii_alphanumeric() {
+            *bytes.get(pos)?
         } else {
             return None;
         };
@@ -408,45 +429,26 @@ fn parse_iban_at(input: &str, start: usize) -> Option<IbanCandidate> {
     })
 }
 
-fn rejects_overlong_tail(input: &str, end: usize, separator: Option<u8>) -> bool {
+fn rejects_overlong_tail(input: &str, end: usize, separator: Option<IbanSeparator>) -> bool {
     let bytes = input.as_bytes();
+    if bytes.get(end) != Some(&b'-') {
+        return false;
+    }
+    let Some(&next) = end.checked_add(1).and_then(|idx| bytes.get(idx)) else {
+        return false;
+    };
     match separator {
-        Some(b'-') => {
-            bytes.get(end) == Some(&b'-')
-                && bytes
-                    .get(end + 1)
-                    .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        }
-        Some(b' ') => {
-            let Some(separator) = input.get(end..).and_then(|tail| tail.chars().next()) else {
-                return false;
-            };
-            if !matches!(separator, ' ' | '\u{00A0}' | '\u{202F}') {
-                return false;
-            }
-            let digit_start = end + separator.len_utf8();
-            let mut digits = 0usize;
-            while digits < 4 {
-                match bytes.get(digit_start + digits) {
-                    Some(byte) if byte.is_ascii_digit() => digits += 1,
-                    _ => break,
-                }
-            }
-            if digits == 0 {
-                return false;
-            }
-            let group_end = digit_start + digits;
-            has_valid_right_boundary(input, group_end)
-        }
-        _ => false,
+        Some(IbanSeparator::Hyphen) => next.is_ascii_alphanumeric(),
+        Some(IbanSeparator::Space) | None => next.is_ascii_digit(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        IBAN_COUNTRY_LENGTHS, IBAN_MAX_LEN, IBAN_MIN_LEN, IbanCandidate, IbanDetector,
-        find_iban_candidates, iban_country_length, iban_mod97_is_valid, normalize_iban,
+        IBAN_COUNTRY_LENGTHS, IBAN_MAX_LEN, IBAN_MAX_RAW_LEN, IBAN_MIN_LEN, IbanCandidate,
+        IbanDetector, find_iban_candidates, iban_country_length, iban_mod97_is_valid,
+        normalize_iban,
     };
     use crate::detector::{Detector, IncompleteReason};
     use crate::finding::Severity;
@@ -668,12 +670,11 @@ mod tests {
             "ES912100041845020005133200",
             "ES91210004184502000513320",
             "ES9121000418450200051332é",
-            "ES91 2100 0418 4502 0005 1332 0000",
-            "ES91 2100 0418 4502 0005 1332 12",
-            "ES91 2100 0418 4502 0005 1332 1234",
             "DE89 3704 0044 0532 0130 0012",
-            "DE89 3704 0044 0532 0130 00 12",
             "ES91-2100-0418-4502-0005-1332-0000",
+            "ES91-2100-0418-4502-0005-1332-ref",
+            "ES91 2100 0418 4502 0005 1332-0000",
+            "ES9121000418450200051332-0000",
         ] {
             assert_eq!(
                 find_iban_candidates(input).count(),
@@ -793,29 +794,138 @@ mod tests {
             "ES9121000418450200051332 100 EUR",
             "es91-2100-0418-4502-0005-1332 2026",
             "ES91 2100 0418 4502 0005 1332-ref",
+            "ES9121000418450200051332-ref",
+            "ES91 2100 0418 4502 0005 1332 1234Z",
+            "ES91 2100 0418 4502 0005 1332 0000",
+            "ES91 2100 0418 4502 0005 1332\u{00A0}9999",
+            "ES91 2100 0418 4502 0005 1332\u{202F}9999",
         ] {
-            assert_eq!(find_iban_candidates(input).count(), 1, "{input}");
+            assert_eq!(find_iban_candidates(input).count(), 1, "{input:?}");
         }
-        assert_eq!(
-            find_iban_candidates("ES91 2100 0418 4502 0005 1332 1234Z").count(),
-            1
-        );
-        assert_eq!(
-            find_iban_candidates("ES91 2100 0418 4502 0005 1332 0000").count(),
-            0
-        );
-        assert_eq!(
-            find_iban_candidates("ES91-2100-0418-4502-0005-1332-0000").count(),
-            0
-        );
-        assert_eq!(
-            find_iban_candidates("ES91 2100 0418 4502 0005 1332\u{00A0}9999").count(),
-            0
-        );
-        assert_eq!(
-            find_iban_candidates("ES91 2100 0418 4502 0005 1332\u{202F}9999").count(),
-            0
-        );
+        for rejected in [
+            "ES91-2100-0418-4502-0005-1332-0000",
+            "ES91-2100-0418-4502-0005-1332-ref",
+            "ES91 2100 0418 4502 0005 1332-0000",
+            "ES91 2100 0418 4502 0005 1332-1",
+            "ES9121000418450200051332-0000",
+        ] {
+            assert_eq!(find_iban_candidates(rejected).count(), 0, "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn space_grouped_iban_accepts_following_numeric_tokens_across_grouping_spaces()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(IbanDetector).build()?;
+        let base = "ES91 2100 0418 4502 0005 1332";
+
+        for space in [" ", "\u{00A0}", "\u{202F}"] {
+            for suffix in ["1", "1.500,00 EUR", "500 EUR", "2026", "12", "0000", "1234"] {
+                let input = format!("{base}{space}{suffix}");
+                let candidates: Vec<IbanCandidate> = find_iban_candidates(&input).collect();
+                assert_eq!(candidates.len(), 1, "candidates: {input:?}");
+                assert_eq!(candidates[0].span().as_range(), 0..base.len(), "{input:?}");
+                assert_eq!(candidates[0].normalized(), ES_NORMALIZED, "{input:?}");
+                assert_eq!(normalize_iban(&input), None, "normalize_iban: {input:?}");
+
+                let report = scanner.scan(&input)?;
+                assert!(report.is_complete(), "{input:?}");
+                assert_eq!(report.candidates_evaluated(), 1, "{input:?}");
+                assert_eq!(report.findings().len(), 1, "{input:?}");
+                assert_eq!(
+                    report.findings()[0].span().as_range(),
+                    0..base.len(),
+                    "{input:?}"
+                );
+            }
+        }
+
+        let de_with_tail = "DE89 3704 0044 0532 0130 00 12";
+        let report = scanner.scan(de_with_tail)?;
+        assert!(report.is_complete());
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(report.findings()[0].span().as_range(), 0..27);
+
+        // Direct numeric hyphen continuations and contiguous excess characters remain rejected.
+        for rejected in [
+            "ES91 2100 0418 4502 0005 1332-0000",
+            "ES91\u{00A0}2100\u{00A0}0418\u{00A0}4502\u{00A0}0005\u{00A0}1332-0000",
+            "ES91\u{202F}2100\u{202F}0418\u{202F}4502\u{202F}0005\u{202F}1332-0000",
+            "ES9121000418450200051332-0000",
+            "ES91-2100-0418-4502-0005-1332-0000",
+            "ES91-2100-0418-4502-0005-1332-ref",
+            "ES91210004184502000513320",
+            "ES91 2100 0418 4502 0005 13320",
+        ] {
+            assert_eq!(find_iban_candidates(rejected).count(), 0, "{rejected:?}");
+            let report = scanner.scan(rejected)?;
+            assert!(report.is_complete(), "{rejected:?}");
+            assert_eq!(report.candidates_evaluated(), 0, "{rejected:?}");
+            assert!(report.findings().is_empty(), "{rejected:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn iban_supports_utf8_grouping_spaces_and_preserves_nested_suppression()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(IBAN_MAX_RAW_LEN, 124);
+        let scanner = Scanner::builder().register(IbanDetector).build()?;
+
+        let nbsp = "ES91\u{00A0}2100\u{00A0}0418\u{00A0}4502\u{00A0}0005\u{00A0}1332";
+        let nnbsp = "ES91\u{202F}2100\u{202F}0418\u{202F}4502\u{202F}0005\u{202F}1332";
+        let mixed = "ES91\u{00A0}2100\u{202F}0418 4502\u{00A0}0005\u{202F}1332";
+        for grouped in [nbsp, nnbsp, mixed] {
+            assert_eq!(
+                normalize_iban(grouped),
+                Some(ES_NORMALIZED.to_owned()),
+                "{grouped:?}"
+            );
+            let report = scanner.scan(grouped)?;
+            assert!(report.is_complete(), "{grouped:?}");
+            assert_eq!(report.candidates_evaluated(), 1, "{grouped:?}");
+            assert_eq!(report.findings().len(), 1, "{grouped:?}");
+            assert_eq!(
+                report.findings()[0].span().as_range(),
+                0..grouped.len(),
+                "{grouped:?}"
+            );
+            assert_eq!(
+                report.findings()[0].span().slice(grouped),
+                Some(grouped),
+                "{grouped:?}"
+            );
+        }
+
+        // Mixed space + hyphen and repeated grouping spaces are rejected.
+        for rejected in [
+            "ES91\u{00A0}2100-0418\u{00A0}4502\u{00A0}0005\u{00A0}1332",
+            "ES91\u{202F}2100-0418\u{202F}4502\u{202F}0005\u{202F}1332",
+            "ES91\u{00A0} 2100 0418 4502 0005 1332",
+            "ES91 \u{202F}2100 0418 4502 0005 1332",
+            "ES91\u{00A0}\u{00A0}2100 0418 4502 0005 1332",
+            "ES91\u{202F}\u{202F}2100 0418 4502 0005 1332",
+            "ES\u{00A0}91 2100 0418 4502 0005 1332",
+            "ES\u{202F}91 2100 0418 4502 0005 1332",
+        ] {
+            assert_eq!(normalize_iban(rejected), None, "{rejected:?}");
+            assert_eq!(find_iban_candidates(rejected).count(), 0, "{rejected:?}");
+        }
+
+        // Nested syntactic suppression holds with NBSP and NNBSP outer separators.
+        let valid_outer = "PL34\u{202F}1090\u{00A0}1014 BE68539007547034";
+        let report = scanner.scan(valid_outer)?;
+        assert!(report.is_complete());
+        assert_eq!(report.candidates_evaluated(), 1);
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(report.findings()[0].span().as_range(), 0..valid_outer.len());
+
+        let corrupted_outer = "PL35\u{202F}1090\u{00A0}1014 BE68539007547034";
+        let report = scanner.scan(corrupted_outer)?;
+        assert!(report.is_complete());
+        assert_eq!(report.candidates_evaluated(), 1);
+        assert!(report.findings().is_empty());
+        Ok(())
     }
 
     #[test]
