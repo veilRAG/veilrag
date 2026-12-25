@@ -1,7 +1,10 @@
 //! Syntactic email address detection.
 
 use crate::detector::{Detector, ScanContext, ScanStop};
-use crate::detectors::boundary::{has_valid_left_boundary, has_valid_right_boundary};
+use crate::detectors::boundary::{
+    follows_ordinal_indicator, has_valid_left_boundary, has_valid_right_boundary,
+    precedes_ordinal_indicator,
+};
 use crate::finding::{DetectorId, Severity};
 use crate::span::Span;
 
@@ -196,7 +199,9 @@ fn match_email_at(input: &str, at: usize) -> Option<Span> {
     if local_len == 0 || local_len > MAX_LOCAL_LEN {
         return None;
     }
-    if !has_valid_left_boundary(input, local_start) {
+    // Ordinal indicators stay letters here: `mªjose@` is not the address `jose@`.
+    if !has_valid_left_boundary(input, local_start) || follows_ordinal_indicator(input, local_start)
+    {
         return None;
     }
     if has_hidden_left_adjacency(input, local_start) {
@@ -232,7 +237,7 @@ fn match_email_at(input: &str, at: usize) -> Option<Span> {
     if domain_end <= domain_start {
         return None;
     }
-    if !has_valid_right_boundary(input, raw_end) {
+    if !has_valid_right_boundary(input, raw_end) || precedes_ordinal_indicator(input, raw_end) {
         return None;
     }
     if has_hidden_right_adjacency(input, raw_end) {

@@ -10,7 +10,7 @@ use std::fmt;
 
 use crate::detector::{Detector, ScanContext, ScanStop};
 use crate::detectors::boundary::{
-    AlnumRunStarts, has_valid_left_boundary, has_valid_right_boundary,
+    AlnumRunStarts, has_valid_left_boundary, has_valid_right_boundary, precedes_ordinal_indicator,
 };
 use crate::finding::{DetectorId, Severity};
 use crate::span::Span;
@@ -436,7 +436,9 @@ fn rejects_overlong_tail(input: &str, end: usize, separator: Option<u8>) -> bool
                 return false;
             }
             let group_end = digit_start + digits;
+            // An ordinal number such as `2ª` is not another group of the account.
             has_valid_right_boundary(input, group_end)
+                && !precedes_ordinal_indicator(input, group_end)
         }
         _ => false,
     }
