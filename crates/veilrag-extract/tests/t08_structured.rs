@@ -5,7 +5,14 @@ mod common;
 
 use std::error::Error;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
+
+use common::TestDir;
+use veilrag_extract::{
+    ExtractionConfig, ExtractionOutcome, StructuredError, StructuredFormat, StructuredLimit,
+    StructuredSegment, extract_file, parse_structured,
+};
 
 const ESCAPED_JSON_SOURCE: &str = r"\u0031\u0032\u0033\u0034\u0035\u0036\u0037\u0038\u005A";
 
@@ -154,5 +161,260 @@ fn t08_dotenv_fixtures_keep_comments_quotes_variants_and_partial_tail_locations(
     assert_eq!(malformed.matches('"').count(), 1);
     assert!(!malformed.ends_with('\n'));
 
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedCell {
+    text: String,
+    source: Range<usize>,
+    mapped: Option<Range<usize>>,
+}
+
+fn expected_cell(text: &str, start: usize, end: usize) -> ObservedCell {
+    ObservedCell {
+        text: text.to_owned(),
+        source: start..end,
+        mapped: Some(start..end),
+    }
+}
+
+fn parse_csv_cells(
+    source: &str,
+    truncated: bool,
+) -> (Result<(), StructuredError>, Vec<ObservedCell>) {
+    let mut cells = Vec::new();
+    let result = parse_structured(
+        StructuredFormat::Csv,
+        source,
+        truncated,
+        &mut |segment: &StructuredSegment| {
+            let text = segment.as_str();
+            cells.push(ObservedCell {
+                text: text.to_owned(),
+                source: segment.source_range(),
+                mapped: segment.map_range(0..text.len()),
+            });
+            Ok(())
+        },
+    );
+    (result, cells)
+}
+
+fn assert_csv_cells(source: &str, observed: &[ObservedCell], expected: &[ObservedCell]) {
+    assert_eq!(
+        observed, expected,
+        "committed CSV cells or original byte maps mismatch"
+    );
+    for cell in observed {
+        assert_eq!(
+            source.get(cell.source.clone()),
+            Some(cell.text.as_str()),
+            "original byte range must slice to the decoded cell"
+        );
+        assert_eq!(
+            cell.mapped.as_ref(),
+            Some(&cell.source),
+            "whole-cell decoded range must map to its original source range"
+        );
+    }
+}
+
+#[test]
+fn t08_csv_unquoted_bare_cr_at_true_eof_is_syntax_and_keeps_prior_cells()
+-> Result<(), Box<dyn Error>> {
+    let cases = [
+        ("ok,tail\r", vec![expected_cell("ok", 0, 2)]),
+        (
+            "Café 😀,ok,tail\r",
+            vec![expected_cell("Café 😀", 0, 10), expected_cell("ok", 11, 13)],
+        ),
+    ];
+    for (source, expected) in cases {
+        let (result, observed) = parse_csv_cells(source, false);
+        assert_eq!(
+            result,
+            Err(StructuredError::Syntax),
+            "unquoted bare CR at true EOF must be a syntax error"
+        );
+        assert_csv_cells(source, &observed, &expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn t08_csv_unquoted_bare_cr_before_non_lf_is_syntax() -> Result<(), Box<dyn Error>> {
+    let source = "ok,tail\rnext";
+    let (result, observed) = parse_csv_cells(source, false);
+    assert_eq!(
+        result,
+        Err(StructuredError::Syntax),
+        "unquoted bare CR before a non-LF byte must be a syntax error"
+    );
+    assert_csv_cells(source, &observed, &[expected_cell("ok", 0, 2)]);
+    Ok(())
+}
+
+#[test]
+fn t08_csv_truncated_unquoted_bare_cr_with_successor_is_syntax() -> Result<(), Box<dyn Error>> {
+    let source = "Café 😀,ok,tail\rnext";
+    let (result, observed) = parse_csv_cells(source, true);
+    assert_eq!(
+        result,
+        Err(StructuredError::Syntax),
+        "established bare CR syntax must take precedence over truncation"
+    );
+    assert_csv_cells(
+        source,
+        &observed,
+        &[expected_cell("Café 😀", 0, 10), expected_cell("ok", 11, 13)],
+    );
+    Ok(())
+}
+
+#[test]
+fn t08_csv_truncated_unquoted_bare_cr_at_cutoff_is_file_bytes_limit() -> Result<(), Box<dyn Error>>
+{
+    let cutoff_cases = [
+        ("ok,tail\r", vec![expected_cell("ok", 0, 2)]),
+        (
+            "Café 😀,ok,tail\r",
+            vec![expected_cell("Café 😀", 0, 10), expected_cell("ok", 11, 13)],
+        ),
+    ];
+    for (source, expected) in cutoff_cases {
+        let (result, observed) = parse_csv_cells(source, true);
+        assert_eq!(
+            result,
+            Err(StructuredError::Limit(StructuredLimit::FileBytes)),
+            "a trailing CR at the truncation cutoff could still be followed by LF"
+        );
+        assert_csv_cells(source, &observed, &expected);
+    }
+
+    let source = "Café 😀,ok,tail\r\n";
+    let (result, observed) = parse_csv_cells(source, true);
+    assert_eq!(
+        result,
+        Err(StructuredError::Limit(StructuredLimit::FileBytes))
+    );
+    assert_csv_cells(
+        source,
+        &observed,
+        &[
+            expected_cell("Café 😀", 0, 10),
+            expected_cell("ok", 11, 13),
+            expected_cell("tail", 14, 18),
+        ],
+    );
+    Ok(())
+}
+
+#[test]
+fn t08_csv_lf_crlf_and_quoted_cr_controls_preserve_unicode_byte_maps() -> Result<(), Box<dyn Error>>
+{
+    let cases = [
+        (
+            "Café 😀,ok\nnext,row",
+            vec![
+                expected_cell("Café 😀", 0, 10),
+                expected_cell("ok", 11, 13),
+                expected_cell("next", 14, 18),
+                expected_cell("row", 19, 22),
+            ],
+        ),
+        (
+            "Café 😀,ok\r\nnext,row",
+            vec![
+                expected_cell("Café 😀", 0, 10),
+                expected_cell("ok", 11, 13),
+                expected_cell("next", 15, 19),
+                expected_cell("row", 20, 23),
+            ],
+        ),
+        (
+            "Café 😀,\"a\rb\nc\r\nd\",tail\r\n",
+            vec![
+                expected_cell("Café 😀", 0, 10),
+                expected_cell("a\rb\nc\r\nd", 12, 20),
+                expected_cell("tail", 22, 26),
+            ],
+        ),
+    ];
+    for (source, expected) in cases {
+        let (result, observed) = parse_csv_cells(source, false);
+        assert_eq!(
+            result,
+            Ok(()),
+            "LF, CRLF and embedded quoted CR controls must remain valid"
+        );
+        assert_csv_cells(source, &observed, &expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn t08_csv_extraction_prefix_cut_immediately_after_bare_cr_reports_file_bytes_limit()
+-> Result<(), Box<dyn Error>> {
+    let dir = TestDir::new()?;
+    let bytes: &[u8] = b"ok,tail\rnext\n";
+    let path = dir.write("bare_cr_cutoff.csv", bytes)?;
+    let outcome = extract_file(&path, ExtractionConfig::new(8));
+    let (text, format, limit, bytes_read) = match &outcome {
+        ExtractionOutcome::StructuredPrefix {
+            text,
+            format,
+            limit,
+            bytes_read,
+        } => (text, format, limit, bytes_read),
+        other => return Err(format!("expected StructuredPrefix, got {other}").into()),
+    };
+    assert_eq!(*format, StructuredFormat::Csv);
+    assert_eq!(*limit, 8);
+    assert_eq!(*bytes_read, 9);
+    assert_eq!(text.as_str(), "ok,tail\r");
+    assert_eq!(text.as_bytes(), b"ok,tail\r");
+    assert!(outcome.is_incomplete());
+    assert_eq!(outcome.text(), None);
+
+    let (result, observed) = parse_csv_cells(text.as_str(), true);
+    assert_eq!(
+        result,
+        Err(StructuredError::Limit(StructuredLimit::FileBytes))
+    );
+    assert_csv_cells(text.as_str(), &observed, &[expected_cell("ok", 0, 2)]);
+    assert_eq!(fs::read(&path)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn t08_csv_extraction_prefix_with_bare_cr_successor_reports_syntax() -> Result<(), Box<dyn Error>> {
+    let dir = TestDir::new()?;
+    let bytes: &[u8] = b"ok,tail\rnext\n";
+    let path = dir.write("bare_cr_successor.csv", bytes)?;
+    let outcome = extract_file(&path, ExtractionConfig::new(9));
+    let text = match &outcome {
+        ExtractionOutcome::StructuredPrefix {
+            text,
+            format,
+            limit,
+            bytes_read,
+        } => {
+            assert_eq!(*format, StructuredFormat::Csv);
+            assert_eq!(*limit, 9);
+            assert_eq!(*bytes_read, 10);
+            text
+        }
+        other => return Err(format!("expected StructuredPrefix, got {other}").into()),
+    };
+    assert_eq!(text.as_str(), "ok,tail\rn");
+    assert_eq!(text.as_bytes(), b"ok,tail\rn");
+    assert!(outcome.is_incomplete());
+    assert_eq!(outcome.text(), None);
+
+    let (result, observed) = parse_csv_cells(text.as_str(), true);
+    assert_eq!(result, Err(StructuredError::Syntax));
+    assert_csv_cells(text.as_str(), &observed, &[expected_cell("ok", 0, 2)]);
+    assert_eq!(fs::read(&path)?, bytes);
     Ok(())
 }

@@ -3,7 +3,9 @@
 //! Cells are streamed to a [`SegmentSink`](super::SegmentSink) using source
 //! ranges into the original UTF-8 input. Quoted syntax, delimiters and record
 //! terminators are excluded from the mapped cell content; doubled quotes map
-//! one decoded quote to the two original quote bytes.
+//! one decoded quote to the two original quote bytes. Outside quoted fields a
+//! carriage return is valid only as the first half of CRLF: a bare CR is a
+//! syntax error, while a truncated input cut just after CR waits for its LF.
 
 use super::{InputEnd, LimitKind, ParseError, ParseLimits, ParseResult, SegmentKind, SegmentSink};
 
@@ -136,20 +138,7 @@ impl<S: SegmentSink + ?Sized> CsvParser<'_, S> {
             let (next_pos, next_record_start) = match next {
                 b',' => (after_quote + 1, false),
                 b'\n' => (after_quote + 1, true),
-                b'\r' => {
-                    if after_quote + 1 < len {
-                        if bytes[after_quote + 1] == b'\n' {
-                            (after_quote + 2, true)
-                        } else {
-                            return Err(ParseError::Syntax);
-                        }
-                    } else {
-                        return match self.input_end {
-                            InputEnd::Truncated => Err(ParseError::Limit(LimitKind::FileBytes)),
-                            InputEnd::Eof => Err(ParseError::Syntax),
-                        };
-                    }
-                }
+                b'\r' => (self.crlf_tail(bytes, after_quote)?, true),
                 _ => return Err(ParseError::Syntax),
             };
 
@@ -210,21 +199,17 @@ impl<S: SegmentSink + ?Sized> CsvParser<'_, S> {
                     });
                 }
                 b'\r' => {
-                    if i + 1 < len && bytes[i + 1] == b'\n' {
-                        if start < i {
-                            self.sink.borrowed(start..i)?;
-                        }
-                        self.sink.end(i)?;
-                        return Ok(CellOutcome::Next {
-                            pos: i + 2,
-                            at_record_start: true,
-                        });
+                    // Validate the CR tail before committing any provisional
+                    // field or charging the decoded budget for it.
+                    let next = self.crlf_tail(bytes, i)?;
+                    if start < i {
+                        self.sink.borrowed(start..i)?;
                     }
-                    if i + 1 >= len && self.input_end == InputEnd::Truncated {
-                        return Err(ParseError::Limit(LimitKind::FileBytes));
-                    }
-                    self.add_decoded(&mut decoded, 1)?;
-                    i += 1;
+                    self.sink.end(i)?;
+                    return Ok(CellOutcome::Next {
+                        pos: next,
+                        at_record_start: true,
+                    });
                 }
                 b'"' => return Err(ParseError::Syntax),
                 _ => {
@@ -232,6 +217,20 @@ impl<S: SegmentSink + ?Sized> CsvParser<'_, S> {
                     i += 1;
                 }
             }
+        }
+    }
+
+    /// Resolves a CR outside a quoted field. Only CRLF is a valid record
+    /// terminator; a bare CR is malformed, while a CR at a truncated endpoint
+    /// cannot yet be classified and is reported as a byte limit.
+    fn crlf_tail(&self, bytes: &[u8], cr: usize) -> Result<usize, ParseError> {
+        match bytes.get(cr + 1) {
+            Some(b'\n') => Ok(cr + 2),
+            Some(_) => Err(ParseError::Syntax),
+            None if self.input_end == InputEnd::Truncated => {
+                Err(ParseError::Limit(LimitKind::FileBytes))
+            }
+            None => Err(ParseError::Syntax),
         }
     }
 
@@ -559,5 +558,286 @@ mod tests {
             assert!(sink.active.is_none() || sink.segments.is_empty());
         }
         Ok(())
+    }
+
+    #[test]
+    fn csv_valid_lf_crlf_and_ordinary_eof_keep_offsets_and_maps() -> ParseResult {
+        let source = "a,b\r\nc,d\nlast";
+        let mut sink = RecordingSink::new(source);
+        parse(source, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(
+            sink.segments,
+            vec![
+                cell(0, 1, "a", &[(0, 1)]),
+                cell(2, 3, "b", &[(2, 3)]),
+                cell(5, 6, "c", &[(5, 6)]),
+                cell(7, 8, "d", &[(7, 8)]),
+                cell(9, 13, "last", &[(9, 13)]),
+            ]
+        );
+
+        let short = "a,b\r\nc,d";
+        let mut sink = RecordingSink::new(short);
+        assert_eq!(
+            parse(short, InputEnd::Truncated, LIMITS, &mut sink),
+            Err(ParseError::Limit(LimitKind::FileBytes))
+        );
+        assert_eq!(
+            sink.segments,
+            vec![
+                cell(0, 1, "a", &[(0, 1)]),
+                cell(2, 3, "b", &[(2, 3)]),
+                cell(5, 6, "c", &[(5, 6)]),
+            ]
+        );
+
+        let mut sink = RecordingSink::new("");
+        parse("", InputEnd::Eof, LIMITS, &mut sink)?;
+        assert!(sink.segments.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn csv_preserves_cr_and_lf_inside_quoted_fields() -> ParseResult {
+        let source = "\"a\rb\",c\r\n\"d\ne\"";
+        let mut sink = RecordingSink::new(source);
+        parse(source, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(
+            sink.segments,
+            vec![
+                cell(1, 4, "a\rb", &[(1, 4)]),
+                cell(6, 7, "c", &[(6, 7)]),
+                cell(10, 13, "d\ne", &[(10, 13)]),
+            ]
+        );
+
+        let mapped = "\"a\r\nb\"\"c\",d";
+        let mut sink = RecordingSink::new(mapped);
+        parse(mapped, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(
+            sink.segments,
+            vec![
+                Segment {
+                    kind: SegmentKind::CsvCell,
+                    start: 1,
+                    end: 8,
+                    text: "a\r\nb\"c".to_owned(),
+                    pieces: vec![
+                        Piece {
+                            decoded: None,
+                            start: 1,
+                            end: 5,
+                        },
+                        Piece {
+                            decoded: Some('"'),
+                            start: 5,
+                            end: 7,
+                        },
+                        Piece {
+                            decoded: None,
+                            start: 7,
+                            end: 8,
+                        },
+                    ],
+                },
+                cell(10, 11, "d", &[(10, 11)]),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn csv_rejects_bare_cr_before_non_lf_or_at_true_eof() {
+        let ok = || vec![cell(0, 2, "ok", &[(0, 2)])];
+        let a = || vec![cell(0, 1, "a", &[(0, 1)])];
+        let a_b = || vec![cell(0, 1, "a", &[(0, 1)]), cell(2, 3, "b", &[(2, 3)])];
+        for (source, committed) in [
+            ("\r", vec![]),
+            ("a\r", vec![]),
+            ("a\rb", vec![]),
+            ("a\r,", vec![]),
+            ("a\rc,d", vec![]),
+            ("a,b\rc", a()),
+            ("a,b\n\rc", a_b()),
+            ("a\r\n\r", a()),
+            ("a\r\n\rb", a()),
+            ("ok,\"tail\"\rX", ok()),
+            ("ok,\"tail\"\r", ok()),
+        ] {
+            let mut sink = RecordingSink::new(source);
+            assert_eq!(
+                parse(source, InputEnd::Eof, LIMITS, &mut sink),
+                Err(ParseError::Syntax)
+            );
+            assert_eq!(sink.segments, committed);
+            assert!(
+                sink.active
+                    .as_ref()
+                    .is_none_or(|segment| segment.text.is_empty())
+            );
+        }
+    }
+
+    #[test]
+    fn csv_rejects_bare_cr_before_non_lf_when_truncated() {
+        let ok = || vec![cell(0, 2, "ok", &[(0, 2)])];
+        let a_b = || vec![cell(0, 1, "a", &[(0, 1)]), cell(2, 3, "b", &[(2, 3)])];
+        for (source, committed) in [
+            ("\rX", vec![]),
+            ("a\rb", vec![]),
+            ("a\r,", vec![]),
+            ("ok,bad\rx", ok()),
+            ("a,b\r\nc\rd", a_b()),
+            ("ok,\"tail\"\rX", ok()),
+        ] {
+            let mut sink = RecordingSink::new(source);
+            assert_eq!(
+                parse(source, InputEnd::Truncated, LIMITS, &mut sink),
+                Err(ParseError::Syntax)
+            );
+            assert_eq!(sink.segments, committed);
+            assert!(
+                sink.active
+                    .as_ref()
+                    .is_none_or(|segment| segment.text.is_empty())
+            );
+        }
+    }
+
+    #[test]
+    fn csv_truncated_just_after_cr_waits_for_lf() -> ParseResult {
+        let ok = || vec![cell(0, 2, "ok", &[(0, 2)])];
+        let a_b = || vec![cell(0, 1, "a", &[(0, 1)]), cell(2, 3, "b", &[(2, 3)])];
+        for (source, committed) in [
+            ("\r", vec![]),
+            ("a\r", vec![]),
+            ("a,b\r\nc\r", a_b()),
+            ("ok,\"tail\"\r", ok()),
+        ] {
+            let mut sink = RecordingSink::new(source);
+            assert_eq!(
+                parse(source, InputEnd::Truncated, LIMITS, &mut sink),
+                Err(ParseError::Limit(LimitKind::FileBytes))
+            );
+            assert_eq!(sink.segments, committed);
+            assert!(
+                sink.active
+                    .as_ref()
+                    .is_none_or(|segment| segment.text.is_empty())
+            );
+        }
+
+        let completed = "\r\n";
+        let mut sink = RecordingSink::new(completed);
+        parse(completed, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(sink.segments, vec![cell(0, 0, "", &[])]);
+
+        let completed = "a,b\r\nc\r\n";
+        let mut sink = RecordingSink::new(completed);
+        parse(completed, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(
+            sink.segments,
+            vec![
+                cell(0, 1, "a", &[(0, 1)]),
+                cell(2, 3, "b", &[(2, 3)]),
+                cell(5, 6, "c", &[(5, 6)]),
+            ]
+        );
+
+        let completed = "ok,\"tail\"\r\n";
+        let mut sink = RecordingSink::new(completed);
+        parse(completed, InputEnd::Eof, LIMITS, &mut sink)?;
+        assert_eq!(
+            sink.segments,
+            vec![cell(0, 2, "ok", &[(0, 2)]), cell(4, 8, "tail", &[(4, 8)])]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn csv_invalid_cr_does_not_charge_decoded_budget() -> ParseResult {
+        let one_byte = ParseLimits {
+            max_decoded_bytes: 1,
+            ..LIMITS
+        };
+        for (source, committed) in [
+            ("a\rX", vec![]),
+            ("a\r", vec![]),
+            ("a\r,", vec![]),
+            ("a,b\rc", vec![cell(0, 1, "a", &[(0, 1)])]),
+        ] {
+            let mut sink = RecordingSink::new(source);
+            assert_eq!(
+                parse(source, InputEnd::Eof, one_byte, &mut sink),
+                Err(ParseError::Syntax)
+            );
+            assert_eq!(sink.segments, committed);
+        }
+
+        let mut sink = RecordingSink::new("a\r");
+        assert_eq!(
+            parse("a\r", InputEnd::Truncated, one_byte, &mut sink),
+            Err(ParseError::Limit(LimitKind::FileBytes))
+        );
+        assert!(sink.segments.is_empty());
+
+        let mut sink = RecordingSink::new("a\r\n");
+        parse("a\r\n", InputEnd::Eof, one_byte, &mut sink)?;
+        assert_eq!(sink.segments, vec![cell(0, 1, "a", &[(0, 1)])]);
+
+        let mut sink = RecordingSink::new("ab\rX");
+        assert_eq!(
+            parse("ab\rX", InputEnd::Eof, one_byte, &mut sink),
+            Err(ParseError::Limit(LimitKind::DecodedBytes))
+        );
+        assert!(sink.segments.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn csv_crlf_paths_preserve_limits_and_consumer_errors() {
+        for fail_at in 1..=3 {
+            let source = "a\r\n";
+            let mut sink = RecordingSink::new(source);
+            sink.fail_at = Some(fail_at);
+            assert_eq!(
+                parse(source, InputEnd::Eof, LIMITS, &mut sink),
+                Err(ParseError::ConsumerStopped)
+            );
+            assert_eq!(sink.calls, fail_at);
+            assert!(sink.segments.is_empty());
+        }
+
+        let source = "a,b\r\n";
+        let mut sink = RecordingSink::new(source);
+        assert_eq!(
+            parse(
+                source,
+                InputEnd::Eof,
+                ParseLimits {
+                    max_segments: 1,
+                    ..LIMITS
+                },
+                &mut sink
+            ),
+            Err(ParseError::Limit(LimitKind::Segments))
+        );
+        assert_eq!(sink.segments, vec![cell(0, 1, "a", &[(0, 1)])]);
+
+        let source = "ab\r\n";
+        let mut sink = RecordingSink::new(source);
+        assert_eq!(
+            parse(
+                source,
+                InputEnd::Eof,
+                ParseLimits {
+                    max_decoded_bytes: 1,
+                    ..LIMITS
+                },
+                &mut sink
+            ),
+            Err(ParseError::Limit(LimitKind::DecodedBytes))
+        );
+        assert!(sink.segments.is_empty());
     }
 }
