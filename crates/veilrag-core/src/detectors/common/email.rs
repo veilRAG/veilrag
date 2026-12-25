@@ -66,8 +66,12 @@ pub fn find_email_candidates(input: &str) -> impl Iterator<Item = Span> + '_ {
     })
 }
 
+/// Returns whether `byte` is an unquoted local-part byte.
+///
+/// ASCII apostrophe is treated as an ordinary local-part byte at every
+/// position rather than as a paired quote wrapper.
 fn is_local_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'%' | b'+' | b'-')
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'%' | b'+' | b'-' | b'\'')
 }
 
 fn is_domain_byte(byte: u8) -> bool {
@@ -407,6 +411,45 @@ mod tests {
             assert_eq!(actual, expected_vec, "input: {input:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn find_email_candidates_handles_apostrophe_before_and_after_dots() {
+        for input in [
+            "a'.b@example.com",
+            "a.'b@example.com",
+            "a'.'b@example.com",
+            "'.a@example.com",
+            "a.'@example.com",
+        ] {
+            let spans: Vec<(usize, usize, Option<&str>)> = find_email_candidates(input)
+                .map(|span| (span.start(), span.end(), span.slice(input)))
+                .collect();
+            assert_eq!(
+                spans,
+                vec![(0, input.len(), Some(input))],
+                "input: {input:?}"
+            );
+        }
+
+        for input in [
+            "a..'b@example.com",
+            "a'..b@example.com",
+            "'a..b@example.com",
+            "a'..'b@example.com",
+            ".'a@example.com",
+            ".a'@example.com",
+            "a'.@example.com",
+            "'a.@example.com",
+            "a.'..b@example.com",
+            "a..'.b@example.com",
+        ] {
+            assert_eq!(
+                find_email_candidates(input).count(),
+                0,
+                "unexpected email candidate in {input:?}"
+            );
+        }
     }
 
     #[test]
