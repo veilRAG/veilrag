@@ -35,6 +35,13 @@ const IBAN_WINDOW_TRAILING_CONTEXT: usize = 16;
 /// slash-connected digit tokens (`<digits>(/<digits>)+`) are treated as
 /// independent tokens across a single grouping space in either order with
 /// space-grouped chains; hyphen chains are never split internally.
+/// Space-grouped cards joined directly by `/` to another syntactic card or a
+/// standalone `MM/YY` / `MM/YYYY` expiry token in either direction preserve
+/// their exact raw spans while malformed slash continuations remain rejected.
+/// A standalone ASCII case-insensitive same-field `Tel.` label followed by a
+/// horizontal whitespace gap, a valid 9-digit compact Spanish phone, a single
+/// grouping space, and a standalone 5-digit group is narrowly suppressed as a
+/// phone+postal lookalike without suppressing unlabelled or ambiguous forms.
 ///
 /// Maximal chains of short digit runs separated by single grouping spaces are
 /// treated as a unit:
@@ -325,6 +332,403 @@ fn slash_token_start(input: &str, end: usize) -> Option<usize> {
     Some(cursor)
 }
 
+const MAX_SLASH_CARD_DEPTH: u8 = 1;
+const SPANISH_PHONE_COMPACT_LEN: usize = 9;
+const STANDALONE_POSTAL_LEN: usize = 5;
+
+fn is_valid_expiry_month(bytes: &[u8]) -> bool {
+    matches!(bytes, [b'0', b'1'..=b'9'] | [b'1', b'0'..=b'2'])
+}
+
+/// Returns the end of a standalone `MM/YY` or `MM/YYYY` expiry token starting
+/// at `start` (immediately after `/`).
+fn expiry_token_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let month_end = start.checked_add(2)?;
+    if !bytes
+        .get(start..month_end)
+        .is_some_and(is_valid_expiry_month)
+    {
+        return None;
+    }
+    if bytes.get(month_end) != Some(&b'/') {
+        return None;
+    }
+    let year_start = month_end.checked_add(1)?;
+    let year_end = digit_run_end(bytes, year_start);
+    let year_len = year_end - year_start;
+    if year_len != 2 && year_len != 4 {
+        return None;
+    }
+    if bytes.get(year_end) == Some(&b'/') {
+        return None;
+    }
+    if !has_valid_right_boundary(input, year_end) {
+        return None;
+    }
+    if right_separator_guard(input, year_end)
+        .is_some_and(|guard| separator_continues_chain(guard, None))
+    {
+        return None;
+    }
+    Some(year_end)
+}
+
+/// Returns the start of a standalone `MM/YY` or `MM/YYYY` expiry token ending
+/// at `end` (immediately before `/`).
+fn expiry_token_start(input: &str, end: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let year_start = digits_start_before(bytes, end)?;
+    let year_len = end - year_start;
+    if year_len != 2 && year_len != 4 {
+        return None;
+    }
+    let slash_index = year_start.checked_sub(1)?;
+    if bytes.get(slash_index) != Some(&b'/') {
+        return None;
+    }
+    let month_start = digits_start_before(bytes, slash_index)?;
+    if slash_index - month_start != 2
+        || !bytes
+            .get(month_start..slash_index)
+            .is_some_and(is_valid_expiry_month)
+    {
+        return None;
+    }
+    if month_start > 0 && bytes.get(month_start - 1) == Some(&b'/') {
+        return None;
+    }
+    if !has_valid_left_boundary(input, month_start) {
+        return None;
+    }
+    if left_separator_guard(input, month_start)
+        .is_some_and(|guard| separator_continues_chain(guard, None))
+    {
+        return None;
+    }
+    Some(month_start)
+}
+
+/// Returns the end of a syntactically complete card starting at `start`
+/// immediately after `/`.
+fn slash_adjacent_card_end_at(input: &str, start: usize, slash_depth: u8) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let first_end = digit_run_end(bytes, start);
+    let first_len = first_end - start;
+    if first_len == 0 {
+        return None;
+    }
+
+    if first_len >= PAYMENT_CARD_MIN_LEN {
+        if !bytes
+            .get(start..first_end)
+            .is_some_and(is_eligible_compact_card)
+            || !has_valid_right_boundary(input, first_end)
+            || right_separator_guard(input, first_end)
+                .is_some_and(|guard| separator_continues_chain(guard, None))
+        {
+            return None;
+        }
+        if bytes.get(first_end) == Some(&b'/')
+            && first_end
+                .checked_add(1)
+                .and_then(|idx| bytes.get(idx))
+                .is_some_and(u8::is_ascii_digit)
+            && !is_valid_slash_right_neighbor_with_depth(input, first_end, slash_depth)
+        {
+            return None;
+        }
+        return Some(first_end);
+    }
+
+    if let Some(hyphen_end) = hyphen_card_end_at(input, start) {
+        if bytes.get(hyphen_end) == Some(&b'/')
+            && hyphen_end
+                .checked_add(1)
+                .and_then(|idx| bytes.get(idx))
+                .is_some_and(u8::is_ascii_digit)
+            && !is_valid_slash_right_neighbor_with_depth(input, hyphen_end, slash_depth)
+        {
+            return None;
+        }
+        return Some(hyphen_end);
+    }
+
+    if bytes.get(start) == Some(&b'0') || first_len < MIN_FIRST_GROUP_LEN {
+        return None;
+    }
+
+    let mut groups = 1usize;
+    let mut digits = first_len;
+    let mut last_end = first_end;
+    let mut stopped_at_independent = false;
+
+    while let Some(sep_len) = grouping_space_at(input, last_end) {
+        let Some(group_start) = last_end.checked_add(sep_len) else {
+            break;
+        };
+        if !bytes.get(group_start).is_some_and(u8::is_ascii_digit) {
+            break;
+        }
+        let group_end = digit_run_end(bytes, group_start);
+        let group_len = group_end - group_start;
+        let completes_slash_card = bytes.get(group_end) == Some(&b'/')
+            && digits < PAYMENT_CARD_MIN_LEN
+            && (PAYMENT_CARD_MIN_LEN..=PAYMENT_CARD_MAX_LEN)
+                .contains(&digits.saturating_add(group_len))
+            && (MIN_GROUPED_GROUPS..=MAX_GROUPED_GROUPS).contains(&groups.saturating_add(1))
+            && is_valid_slash_right_neighbor_with_depth(input, group_end, slash_depth);
+        if !completes_slash_card && is_independent_token_after_space(input, group_start) {
+            stopped_at_independent = true;
+            break;
+        }
+        digits = digits.saturating_add(group_len);
+        groups = groups.saturating_add(1);
+        if groups > MAX_GROUPED_GROUPS || digits > PAYMENT_CARD_MAX_LEN {
+            return None;
+        }
+        last_end = group_end;
+    }
+
+    if !(MIN_GROUPED_GROUPS..=MAX_GROUPED_GROUPS).contains(&groups)
+        || !(PAYMENT_CARD_MIN_LEN..=PAYMENT_CARD_MAX_LEN).contains(&digits)
+    {
+        return None;
+    }
+
+    let right_ok = stopped_at_independent
+        || (has_valid_right_boundary(input, last_end)
+            && !right_separator_guard(input, last_end)
+                .is_some_and(|guard| separator_continues_chain(guard, Some(b' ')))
+            && (bytes.get(last_end) != Some(&b'/')
+                || !last_end
+                    .checked_add(1)
+                    .and_then(|idx| bytes.get(idx))
+                    .is_some_and(u8::is_ascii_digit)
+                || is_valid_slash_right_neighbor_with_depth(input, last_end, slash_depth)));
+    right_ok.then_some(last_end)
+}
+
+/// Returns the start of a syntactically complete card ending at `end`
+/// immediately before `/`.
+fn slash_adjacent_card_start_before(input: &str, end: usize, slash_depth: u8) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let tail_start = digits_start_before(bytes, end)?;
+    let tail_len = end - tail_start;
+
+    if tail_len >= PAYMENT_CARD_MIN_LEN {
+        if !bytes
+            .get(tail_start..end)
+            .is_some_and(is_eligible_compact_card)
+            || !has_valid_left_boundary(input, tail_start)
+            || left_separator_guard(input, tail_start)
+                .is_some_and(|guard| separator_continues_chain(guard, None))
+        {
+            return None;
+        }
+        if tail_start >= 2
+            && bytes.get(tail_start - 1) == Some(&b'/')
+            && bytes.get(tail_start - 2).is_some_and(u8::is_ascii_digit)
+            && !is_valid_slash_left_neighbor_with_depth(input, tail_start - 1, slash_depth)
+        {
+            return None;
+        }
+        return Some(tail_start);
+    }
+
+    if let Some(hyphen_start) = hyphen_card_start_before(input, end) {
+        if hyphen_start >= 2
+            && bytes.get(hyphen_start - 1) == Some(&b'/')
+            && bytes.get(hyphen_start - 2).is_some_and(u8::is_ascii_digit)
+            && !is_valid_slash_left_neighbor_with_depth(input, hyphen_start - 1, slash_depth)
+        {
+            return None;
+        }
+        return Some(hyphen_start);
+    }
+
+    let mut cursor = end;
+    let mut digits = 0usize;
+    let mut groups = 0usize;
+    let mut first_len;
+    let mut stopped_at_independent = false;
+
+    loop {
+        let group_start = digits_start_before(bytes, cursor)?;
+        let group_len = cursor - group_start;
+        if group_len >= PAYMENT_CARD_MIN_LEN {
+            return None;
+        }
+        digits = digits.saturating_add(group_len);
+        groups = groups.saturating_add(1);
+        if groups > MAX_GROUPED_GROUPS || digits > PAYMENT_CARD_MAX_LEN {
+            return None;
+        }
+        first_len = group_len;
+        cursor = group_start;
+
+        let Some((space_index, space_char)) = input
+            .get(..cursor)
+            .and_then(|head| head.char_indices().next_back())
+        else {
+            break;
+        };
+        if !is_grouping_space(space_char) {
+            break;
+        }
+        if !space_index
+            .checked_sub(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_some_and(u8::is_ascii_digit)
+        {
+            break;
+        }
+        let completes_left_slash_card =
+            digits_start_before(bytes, space_index).is_some_and(|prev_start| {
+                let prev_len = space_index - prev_start;
+                prev_start >= 2
+                    && bytes.get(prev_start - 1) == Some(&b'/')
+                    && bytes.get(prev_start - 2).is_some_and(u8::is_ascii_digit)
+                    && digits < PAYMENT_CARD_MIN_LEN
+                    && (PAYMENT_CARD_MIN_LEN..=PAYMENT_CARD_MAX_LEN)
+                        .contains(&digits.saturating_add(prev_len))
+                    && (MIN_GROUPED_GROUPS..=MAX_GROUPED_GROUPS).contains(&groups.saturating_add(1))
+                    && is_valid_slash_left_neighbor_with_depth(input, prev_start - 1, slash_depth)
+            });
+        if !completes_left_slash_card && is_independent_token_ending_at(input, space_index) {
+            stopped_at_independent = true;
+            break;
+        }
+        if left_separator_guard(input, cursor).is_none() {
+            break;
+        }
+        cursor = space_index;
+    }
+
+    if bytes.get(cursor) == Some(&b'0')
+        || first_len < MIN_FIRST_GROUP_LEN
+        || !(MIN_GROUPED_GROUPS..=MAX_GROUPED_GROUPS).contains(&groups)
+        || !(PAYMENT_CARD_MIN_LEN..=PAYMENT_CARD_MAX_LEN).contains(&digits)
+    {
+        return None;
+    }
+    if !has_valid_left_boundary(input, cursor) {
+        return None;
+    }
+    if !stopped_at_independent && left_space_guard_blocks(input, cursor) {
+        return None;
+    }
+    if cursor >= 2
+        && bytes.get(cursor - 1) == Some(&b'/')
+        && bytes.get(cursor - 2).is_some_and(u8::is_ascii_digit)
+        && !is_valid_slash_left_neighbor_with_depth(input, cursor - 1, slash_depth)
+    {
+        return None;
+    }
+    Some(cursor)
+}
+
+fn is_valid_slash_right_neighbor_with_depth(
+    input: &str,
+    slash_pos: usize,
+    slash_depth: u8,
+) -> bool {
+    if slash_depth == 0 {
+        return true;
+    }
+    let Some(next) = slash_pos.checked_add(1) else {
+        return false;
+    };
+    expiry_token_end(input, next).is_some()
+        || slash_adjacent_card_end_at(input, next, slash_depth - 1).is_some()
+}
+
+fn is_valid_slash_right_neighbor(input: &str, slash_pos: usize) -> bool {
+    let Some(next) = slash_pos.checked_add(1) else {
+        return false;
+    };
+    expiry_token_end(input, next).is_some()
+        || slash_adjacent_card_end_at(input, next, MAX_SLASH_CARD_DEPTH).is_some()
+}
+
+fn is_valid_slash_left_neighbor_with_depth(input: &str, slash_pos: usize, slash_depth: u8) -> bool {
+    if slash_depth == 0 {
+        return true;
+    }
+    expiry_token_start(input, slash_pos).is_some()
+        || slash_adjacent_card_start_before(input, slash_pos, slash_depth - 1).is_some()
+}
+
+fn is_valid_slash_left_neighbor(input: &str, slash_pos: usize) -> bool {
+    expiry_token_start(input, slash_pos).is_some()
+        || slash_adjacent_card_start_before(input, slash_pos, MAX_SLASH_CARD_DEPTH).is_some()
+}
+
+fn is_horizontal_gap_char(ch: char) -> bool {
+    ch.is_whitespace()
+        && !matches!(
+            ch,
+            '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        )
+}
+
+/// Narrowly suppresses a 2-group space-separated `9 + 5` card lookalike when
+/// immediately preceded in the same line/field by a standalone ASCII
+/// case-insensitive `Tel.` label and a horizontal whitespace gap, where the
+/// first group is a valid compact Spanish phone (`[6-9][0-9]{8}`) and the
+/// second is a standalone 5-digit group.
+fn is_labelled_tel_phone_and_postal_card(
+    input: &str,
+    first_group: (usize, usize),
+    second_group: (usize, usize),
+) -> bool {
+    let bytes = input.as_bytes();
+    if first_group.1 - first_group.0 != SPANISH_PHONE_COMPACT_LEN
+        || second_group.1 - second_group.0 != STANDALONE_POSTAL_LEN
+    {
+        return false;
+    }
+    if !bytes
+        .get(first_group.0)
+        .is_some_and(|byte| matches!(*byte, b'6'..=b'9'))
+    {
+        return false;
+    }
+    if bytes.get(second_group.1) == Some(&b'/') {
+        return false;
+    }
+
+    let Some(before_phone) = input.get(..first_group.0) else {
+        return false;
+    };
+    let mut label_end = first_group.0;
+    for (idx, ch) in before_phone.char_indices().rev() {
+        if is_horizontal_gap_char(ch) {
+            label_end = idx;
+        } else {
+            break;
+        }
+    }
+    if label_end == first_group.0 {
+        return false;
+    }
+
+    let Some(label_start) = label_end.checked_sub(4) else {
+        return false;
+    };
+    if !bytes
+        .get(label_start..label_end)
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(b"tel."))
+    {
+        return false;
+    }
+    input.get(..label_start).is_some_and(|head| {
+        head.chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_')
+    })
+}
+
 fn is_four_group_card(groups: &[(usize, usize); 4]) -> bool {
     groups.iter().all(|&(start, end)| end - start == 4)
 }
@@ -404,8 +808,20 @@ fn next_token(input: &str, cursor: &mut usize) -> Option<NextItem> {
         }
 
         // Exclude exterior left-slash-connected digit groups (e.g., `12/28 A`,
-        // `24/12/2026 A`) before scanning the following space-grouped chain.
-        if slash_token_start(input, run_end).is_some() {
+        // `24/12/2026 A`, `12/CARD`, `12.5/CARD`) unless `/` separates this
+        // space-grouped card from a valid attached expiry or adjacent card.
+        let attached_digit_slash_left = first_len >= MIN_FIRST_GROUP_LEN
+            && start >= 2
+            && bytes.get(start - 1) == Some(&b'/')
+            && bytes.get(start - 2).is_some_and(u8::is_ascii_digit);
+        if attached_digit_slash_left {
+            let valid_slash_boundary = is_valid_slash_left_neighbor(input, start - 1)
+                && slash_adjacent_card_end_at(input, start, MAX_SLASH_CARD_DEPTH).is_some();
+            if !valid_slash_boundary {
+                *cursor = run_end;
+                continue;
+            }
+        } else if slash_token_start(input, run_end).is_some() {
             *cursor = run_end;
             continue;
         }
@@ -499,12 +915,19 @@ fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceC
         if !bytes.get(group_start).is_some_and(u8::is_ascii_digit) {
             break;
         }
-        if is_independent_token_after_space(input, group_start) {
+        let group_end = digit_run_end(bytes, group_start);
+        let group_len = group_end - group_start;
+        let completes_slash_card = bytes.get(group_end) == Some(&b'/')
+            && first_eligible
+            && total_digits < PAYMENT_CARD_MIN_LEN
+            && (PAYMENT_CARD_MIN_LEN..=PAYMENT_CARD_MAX_LEN)
+                .contains(&total_digits.saturating_add(group_len))
+            && (MIN_GROUPED_GROUPS..=MAX_GROUPED_GROUPS).contains(&group_count.saturating_add(1))
+            && is_valid_slash_right_neighbor(input, group_end);
+        if !completes_slash_card && is_independent_token_after_space(input, group_start) {
             stopped_at_independent = true;
             break;
         }
-        let group_end = digit_run_end(bytes, group_start);
-        let group_len = group_end - group_start;
         total_digits = total_digits.saturating_add(group_len);
         last_end = group_end;
 
@@ -527,6 +950,13 @@ fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceC
         return SpaceChainOutcome::Skip(last_end);
     }
 
+    let right_slash_ok = stopped_at_independent
+        || bytes.get(last_end) != Some(&b'/')
+        || !last_end
+            .checked_add(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_some_and(u8::is_ascii_digit)
+        || is_valid_slash_right_neighbor(input, last_end);
     let right_ok = stopped_at_independent
         || (has_valid_right_boundary(input, last_end)
             && !right_separator_guard(input, last_end)
@@ -536,7 +966,10 @@ fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceC
     }
 
     if !first_eligible {
-        if total_digits <= PAYMENT_CARD_MAX_LEN && group_count == MAX_GROUPED_GROUPS {
+        if right_slash_ok
+            && total_digits <= PAYMENT_CARD_MAX_LEN
+            && group_count == MAX_GROUPED_GROUPS
+        {
             let [_, g1, g2, g3, g4] = fixed_groups;
             if is_four_group_card(&[g1, g2, g3, g4])
                 && bytes.get(g1.0) != Some(&b'0')
@@ -561,9 +994,10 @@ fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceC
                 let preferred = (!overlaps_valid_iban(input, g0.0, g3.1))
                     .then(|| Span::new(input, g0.0, g3.1).ok())
                     .flatten();
-                let fallback = (!overlaps_valid_iban(input, first_start, last_end))
-                    .then(|| Span::new(input, first_start, last_end).ok())
-                    .flatten();
+                let fallback = (right_slash_ok
+                    && !overlaps_valid_iban(input, first_start, last_end))
+                .then(|| Span::new(input, first_start, last_end).ok())
+                .flatten();
                 return match (preferred, fallback) {
                     (Some(preferred), Some(fallback)) => {
                         SpaceChainOutcome::SingleWithFallback(last_end, preferred, fallback)
@@ -575,6 +1009,14 @@ fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceC
                 };
             }
         }
+        if !right_slash_ok {
+            return SpaceChainOutcome::Skip(last_end);
+        }
+        if group_count == 2
+            && is_labelled_tel_phone_and_postal_card(input, fixed_groups[0], fixed_groups[1])
+        {
+            return SpaceChainOutcome::Skip(last_end);
+        }
         if overlaps_valid_iban(input, first_start, last_end) {
             return SpaceChainOutcome::Skip(last_end);
         }
@@ -582,6 +1024,10 @@ fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceC
             Ok(span) => SpaceChainOutcome::Single(last_end, span),
             Err(_) => SpaceChainOutcome::Skip(last_end),
         };
+    }
+
+    if !right_slash_ok {
+        return SpaceChainOutcome::Skip(last_end);
     }
 
     // 20..=25 grouped digits can neither form one card (<= 19) nor partition
@@ -974,8 +1420,8 @@ fn overlaps_valid_iban(input: &str, card_start: usize, card_end: usize) -> bool 
     let Some(window_start) = iban_window_start(input, card_start) else {
         return false;
     };
-    let window_end_limit = card_start
-        .saturating_add(IBAN_MAX_RAW_LEN)
+    let window_end_limit = card_end
+        .saturating_add(IBAN_MAX_RAW_LEN.saturating_mul(2))
         .saturating_add(IBAN_WINDOW_TRAILING_CONTEXT)
         .min(input.len());
     let window_end = ceil_char_boundary(input, window_end_limit);
@@ -983,6 +1429,7 @@ fn overlaps_valid_iban(input: &str, card_start: usize, card_end: usize) -> bool 
         return false;
     };
 
+    let mut pending: Option<(usize, usize)> = None;
     for candidate in find_iban_candidates(window) {
         let span = candidate.span();
         let (Some(abs_start), Some(abs_end)) = (
@@ -991,15 +1438,26 @@ fn overlaps_valid_iban(input: &str, card_start: usize, card_end: usize) -> bool 
         ) else {
             continue;
         };
-        if abs_end <= card_start || abs_start >= card_end {
-            continue;
+        if let Some((prev_start, prev_end)) = pending
+            && abs_start >= prev_end
+        {
+            if prev_end > card_start && prev_start < card_end {
+                return true;
+            }
+            pending = None;
         }
         if !has_valid_left_boundary(input, abs_start) || !has_valid_right_boundary(input, abs_end) {
             continue;
         }
         if iban_mod97_is_valid(candidate.normalized()) {
-            return true;
+            pending = Some((abs_start, abs_end));
         }
+    }
+    if let Some((prev_start, prev_end)) = pending
+        && prev_end > card_start
+        && prev_start < card_end
+    {
+        return true;
     }
     false
 }
@@ -2982,6 +3440,200 @@ mod tests {
         assert_eq!(report.candidates_evaluated(), 1);
         assert_eq!(report.findings().len(), 1);
         assert_eq!(report.findings()[0].span().as_range(), 0..a.len());
+        Ok(())
+    }
+
+    #[test]
+    fn slash_joined_cards_and_attached_expiries_recover_exact_spans_and_preserve_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(PaymentCardDetector).build()?;
+        let a = "4532 0151 1283 0366";
+        let b = "4111 1111 1111 1111";
+        let amex = "3782 822463 10005";
+
+        // Two and three slash-joined cards, mixed lengths, and attached expiries in both orders.
+        let positive_cases: Vec<(String, Vec<(usize, usize)>)> = vec![
+            (format!("{a}/{b}"), vec![(0, 19), (20, 39)]),
+            (format!("{b}/{a}"), vec![(0, 19), (20, 39)]),
+            (format!("{a}/{amex}"), vec![(0, 19), (20, 37)]),
+            (format!("{amex}/{a}"), vec![(0, 17), (18, 37)]),
+            (format!("{a}/{b}/{a}"), vec![(0, 19), (20, 39), (40, 59)]),
+            (format!("{a}/12/28"), vec![(0, 19)]),
+            (format!("12/28/{a}"), vec![(6, 25)]),
+            (format!("{a}/06/2028"), vec![(0, 19)]),
+            (format!("06/2028/{a}"), vec![(8, 27)]),
+            (format!("12/28/{a}/12/28"), vec![(6, 25)]),
+            (format!("12/28/{a}/{b}/12/28"), vec![(6, 25), (26, 45)]),
+            (format!("{a}/12/28 {b}"), vec![(0, 19), (26, 45)]),
+            (format!("12/12/2026 {a}"), vec![(11, 30)]),
+            (format!("Café {a}/{b}."), vec![(6, 25), (26, 45)]),
+        ];
+        for (input, expected) in &positive_cases {
+            let candidates: Vec<(usize, usize)> = find_payment_card_candidates(input)
+                .map(|span| (span.start(), span.end()))
+                .collect();
+            assert_eq!(candidates, *expected, "candidates: {input:?}");
+
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "{input:?}");
+            assert_eq!(report.candidates_evaluated(), expected.len(), "{input:?}");
+            let spans: Vec<(usize, usize)> = report
+                .findings()
+                .iter()
+                .map(|f| (f.span().start(), f.span().end()))
+                .collect();
+            assert_eq!(spans, *expected, "findings: {input:?}");
+        }
+
+        // Malformed attached expiries, non-card slash fragments, and overlong chains stay rejected.
+        for rejected in [
+            format!("{a}/12"),
+            format!("12/{a}"),
+            format!("{a}/12/28.5"),
+            format!("{a}/12/28,5"),
+            format!("{a}/12/28-1"),
+            format!("{a}/12/28/"),
+            format!("{a}/12/28a"),
+            format!("{a}/13/28"),
+            format!("{a}/00/28"),
+            format!("{a}/12/285"),
+            format!("12.5/28/{a}"),
+            format!("12,5/28/{a}"),
+            format!("1-12/28/{a}"),
+            format!("/12/28/{a}"),
+            format!("a12/28/{a}"),
+            format!("13/28/{a}"),
+            format!("24/12/28/{a}"),
+            format!("{a}/4111 1111 1111"),
+            format!("4532 0151 1283/{b}"),
+            format!("{b}/{a} 2028"),
+            format!("{a} 2028/12.5"),
+            format!("2028/12.5 {a}"),
+            format!("{a} 2028"),
+            format!("{a} 123456789"),
+        ] {
+            assert_eq!(
+                find_payment_card_candidates(&rejected).count(),
+                0,
+                "unexpected candidate: {rejected:?}"
+            );
+            let report = scanner.scan(&rejected)?;
+            assert!(report.is_complete(), "{rejected:?}");
+            assert_eq!(report.candidates_evaluated(), 0, "{rejected:?}");
+            assert!(report.findings().is_empty(), "{rejected:?}");
+        }
+
+        // Repeated slash-joined cards remain linear.
+        let slash_heavy = format!("{a}/").repeat(2_000);
+        let heavy_report = scanner.scan(&slash_heavy)?;
+        assert!(heavy_report.is_complete());
+        assert!(!heavy_report.findings().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_tel_postal_suppression_preserves_unlabelled_ambiguous_and_ordinary_cards()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let card_scanner = Scanner::builder().register(PaymentCardDetector).build()?;
+        assert!(luhn_is_valid("61234567828018"));
+        assert!(luhn_is_valid("71234567828016"));
+        assert!(luhn_is_valid("51234567828010"));
+
+        // Suppressed: standalone ASCII case-insensitive Tel. + horizontal gap + valid
+        // compact Spanish phone ([6-9][0-9]{8}) + single grouping space + 5-digit group.
+        for suppressed in [
+            "Tel. 612345678 28018 Madrid",
+            "Tel. 612345678\u{00A0}28018 Madrid",
+            "Tel. 612345678\u{202F}28018 Madrid",
+            "tel. 612345678\u{00A0}28018 Madrid",
+            "TEL. 612345678\u{00A0}28018 Madrid",
+            "tEl.\t612345678\u{00A0}28018 Madrid",
+            "Tel.\u{00A0}612345678\u{202F}28018",
+            "Field: Tel.  712345678\u{00A0}28016",
+        ] {
+            assert_eq!(
+                find_payment_card_candidates(suppressed).count(),
+                0,
+                "unexpected candidate: {suppressed:?}"
+            );
+            let report = card_scanner.scan(suppressed)?;
+            assert!(report.is_complete(), "{suppressed:?}");
+            assert_eq!(report.candidates_evaluated(), 0, "{suppressed:?}");
+            assert!(report.findings().is_empty(), "{suppressed:?}");
+        }
+
+        // Preserved: unlabelled 9+5, 9+9, non-Spanish prefix, zero gap, newline,
+        // non-ASCII label, embedded label, underscore-attached, distant label,
+        // hyphen-grouped, and ordinary 4-4-4-4 cards.
+        for (preserved, expected_slice) in [
+            ("612345678\u{00A0}28018 Madrid", "612345678\u{00A0}28018"),
+            (
+                "Tel. 612345678\u{202F}712345676",
+                "612345678\u{202F}712345676",
+            ),
+            (
+                "Tel. 512345678\u{00A0}28010 Madrid",
+                "512345678\u{00A0}28010",
+            ),
+            (
+                "Tel.612345678\u{00A0}28018 Madrid",
+                "612345678\u{00A0}28018",
+            ),
+            (
+                "Tel.\n612345678\u{00A0}28018 Madrid",
+                "612345678\u{00A0}28018",
+            ),
+            (
+                "Tel.\r\n612345678\u{00A0}28018 Madrid",
+                "612345678\u{00A0}28018",
+            ),
+            (
+                "Tél. 612345678\u{00A0}28018 Madrid",
+                "612345678\u{00A0}28018",
+            ),
+            (
+                "Tel: 612345678\u{00A0}28018 Madrid",
+                "612345678\u{00A0}28018",
+            ),
+            (
+                "Hotel. 612345678\u{00A0}28018 Madrid",
+                "612345678\u{00A0}28018",
+            ),
+            (
+                "my_tel. 612345678\u{00A0}28018 Madrid",
+                "612345678\u{00A0}28018",
+            ),
+            (
+                "Tel. info 612345678\u{00A0}28018 Madrid",
+                "612345678\u{00A0}28018",
+            ),
+            ("Tel. 612345678-28018 Madrid", "612345678-28018"),
+            ("Tel. 4532 0151 1283 0366", "4532 0151 1283 0366"),
+        ] {
+            let report = card_scanner.scan(preserved)?;
+            assert!(report.is_complete(), "{preserved:?}");
+            assert_eq!(report.findings().len(), 1, "{preserved:?}");
+            assert_eq!(
+                report.findings()[0].span().slice(preserved),
+                Some(expected_slice),
+                "{preserved:?}"
+            );
+        }
+
+        // Extending valid IBAN after an invoice prefix still suppresses its embedded card.
+        let both = Scanner::builder()
+            .register(IbanDetector)
+            .register(PaymentCardDetector)
+            .build()?;
+        let invoice_card_iban = "Factura DE2026 IBAN RO92 AAAA 4532 0151 1283 0366";
+        let report = both.scan(invoice_card_iban)?;
+        assert!(report.is_complete());
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(report.findings()[0].detector_id(), IbanDetector::ID);
+        assert_eq!(
+            report.findings()[0].span().slice(invoice_card_iban),
+            Some("RO92 AAAA 4532 0151 1283 0366")
+        );
         Ok(())
     }
 }

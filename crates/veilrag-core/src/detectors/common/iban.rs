@@ -213,11 +213,12 @@ pub fn normalize_iban(raw: &str) -> Option<String> {
 
 /// Detector for IBAN candidates validated with the ISO 7064 mod-97 check.
 ///
-/// Candidate discovery yields non-overlapping syntactic IBANs: starts inside
-/// an earlier grouped candidate's span are suppressed before budgeting, even
-/// when that outer candidate later fails mod-97 validation. Remaining
-/// candidates are budgeted and validated with [`iban_mod97_is_valid`] before
-/// their original spans are emitted.
+/// Candidate discovery suppresses syntactic IBANs that are entirely contained
+/// within an earlier syntactic candidate's span before budgeting, even when
+/// that outer candidate later fails mod-97 validation. Remaining candidates
+/// (including strictly extending partial overlaps) are budgeted and validated
+/// with [`iban_mod97_is_valid`]; when two mod-97-valid candidates partially
+/// overlap, only the strictly extending valid IBAN is emitted.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct IbanDetector;
 
@@ -239,11 +240,24 @@ impl Detector for IbanDetector {
     }
 
     fn scan(&self, input: &str, ctx: &mut ScanContext<'_>) -> Result<(), ScanStop> {
+        let mut pending: Option<IbanCandidate> = None;
         for candidate in find_iban_candidates(input) {
+            if let Some(previous) = pending
+                && candidate.span().start() >= previous.span().end()
+            {
+                ctx.emit_span(previous.span())?;
+                pending = None;
+            }
             ctx.record_candidate()?;
             if iban_mod97_is_valid(candidate.normalized()) {
-                ctx.emit_span(candidate.span())?;
+                // Either `pending` was already flushed because `candidate` is
+                // disjoint, or `candidate` partially overlaps and strictly
+                // extends `previous`, so `candidate` supersedes it.
+                pending = Some(candidate);
             }
+        }
+        if let Some(remaining) = pending {
+            ctx.emit_span(remaining.span())?;
         }
         Ok(())
     }
@@ -311,22 +325,23 @@ pub fn iban_mod97_is_valid(iban: &str) -> bool {
 /// grouping space (`U+0020`, `U+00A0`, `U+202F`) or hyphen separator. The
 /// normalized i.e. compact uppercase form must have exactly the country's
 /// registered length. Check digits are not verified with mod-97 here.
-/// Candidates are non-overlapping: a run start inside an earlier syntactic
-/// candidate's span is skipped before checksum validation, so a nested suffix
-/// inside a grouped outer IBAN is not yielded even when the outer checksum is
-/// invalid.
+/// Candidates entirely contained within an earlier syntactic candidate's span
+/// are skipped before checksum validation, so a nested suffix inside a grouped
+/// outer IBAN is not yielded even when the outer checksum is invalid. Later
+/// syntactic candidates that partially overlap and strictly extend past all
+/// earlier candidates are yielded so callers can resolve the overlap.
 pub fn find_iban_candidates(input: &str) -> impl Iterator<Item = IbanCandidate> + '_ {
     IbanCandidates {
         input,
         run_starts: AlnumRunStarts::new(input),
-        blocked_until: 0,
+        max_end: 0,
     }
 }
 
 struct IbanCandidates<'a> {
     input: &'a str,
     run_starts: AlnumRunStarts<'a>,
-    blocked_until: usize,
+    max_end: usize,
 }
 
 impl Iterator for IbanCandidates<'_> {
@@ -335,13 +350,14 @@ impl Iterator for IbanCandidates<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let start = self.run_starts.next()?;
-            if start < self.blocked_until {
-                continue;
-            }
             let Some(candidate) = parse_iban_at(self.input, start) else {
                 continue;
             };
-            self.blocked_until = candidate.span().end();
+            let end = candidate.span().end();
+            if end <= self.max_end {
+                continue;
+            }
+            self.max_end = end;
             return Some(candidate);
         }
     }
@@ -1387,6 +1403,109 @@ mod tests {
         );
         assert_eq!(paired_report.findings()[0].span().as_range(), 0..28);
         assert_eq!(paired_report.findings()[1].span().as_range(), 31..59);
+        Ok(())
+    }
+
+    #[test]
+    fn iban_partial_overlap_prefers_extending_valid_iban_and_preserves_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(IbanDetector).build()?;
+
+        // Both DE2015 IBAN ES91 2100 0418 and ES91 2100 0418 4502 0005 1332 are
+        // mod-97 valid; only the strictly extending valid IBAN must be emitted.
+        assert!(iban_mod97_is_valid("DE2015IBANES9121000418"));
+        assert!(iban_mod97_is_valid(ES_NORMALIZED));
+
+        for year in [2000u32, 2015, 2026, 2099] {
+            let input = format!("Factura DE{year} IBAN ES91 2100 0418 4502 0005 1332");
+            let report = scanner.scan(&input)?;
+            assert_eq!(report.status(), ScanStatus::Complete, "year={year}");
+            assert_eq!(report.candidates_evaluated(), 2, "year={year}");
+            assert_eq!(report.findings().len(), 1, "year={year}");
+            assert_eq!(
+                report.findings()[0].span().as_range(),
+                20..49,
+                "year={year}"
+            );
+            assert_eq!(
+                report.findings()[0].span().slice(&input),
+                Some("ES91 2100 0418 4502 0005 1332"),
+                "year={year}"
+            );
+        }
+
+        // Mixed UTF-8 grouping spaces and trailing amount still emit only the extending IBAN.
+        let unicode_invoice = "Factura DE2015\u{00A0}IBAN\u{202F}ES91\u{00A0}2100\u{202F}0418 4502\u{00A0}0005\u{202F}1332 500 EUR";
+        let expected_iban = "ES91\u{00A0}2100\u{202F}0418 4502\u{00A0}0005\u{202F}1332";
+        let iban_start = unicode_invoice
+            .find("ES91")
+            .ok_or("missing ES91 prefix in unicode invoice")?;
+        let report = scanner.scan(unicode_invoice)?;
+        assert_eq!(report.status(), ScanStatus::Complete);
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(
+            report.findings()[0].span().as_range(),
+            iban_start..iban_start + expected_iban.len()
+        );
+        assert_eq!(
+            report.findings()[0].span().slice(unicode_invoice),
+            Some(expected_iban)
+        );
+
+        // When an earlier valid IBAN is partially overlapped by a mod-97-invalid
+        // extending candidate, the earlier valid IBAN is preserved.
+        let valid_earlier_invalid_extending = "Factura DE2015 IBAN ES91 2100 0418 4502 0005 1333";
+        assert!(!iban_mod97_is_valid("ES9121000418450200051333"));
+        let report = scanner.scan(valid_earlier_invalid_extending)?;
+        assert_eq!(report.status(), ScanStatus::Complete);
+        assert_eq!(report.candidates_evaluated(), 2);
+        assert_eq!(report.findings().len(), 1);
+        assert_eq!(report.findings()[0].span().as_range(), 8..34);
+        assert_eq!(
+            report.findings()[0]
+                .span()
+                .slice(valid_earlier_invalid_extending),
+            Some("DE2015 IBAN ES91 2100 0418")
+        );
+
+        // Budgets on two checksum-valid overlapping candidates:
+        // - 0 candidates stops before evaluation.
+        // - 1 candidate stops without emitting the unresolved superseded prefix.
+        // - 2 candidates + 1 result completes cleanly with only the extending IBAN.
+        let double_valid = "Factura DE2015 IBAN ES91 2100 0418 4502 0005 1332";
+        let zero_cand = Scanner::builder()
+            .with_budget(ScanBudget::new(0, 10))
+            .register(IbanDetector)
+            .build()?;
+        let r0 = zero_cand.scan(double_valid)?;
+        assert_eq!(
+            r0.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(r0.candidates_evaluated(), 0);
+        assert!(r0.findings().is_empty());
+
+        let one_cand = Scanner::builder()
+            .with_budget(ScanBudget::new(1, 10))
+            .register(IbanDetector)
+            .build()?;
+        let r1 = one_cand.scan(double_valid)?;
+        assert_eq!(
+            r1.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(r1.candidates_evaluated(), 1);
+        assert!(r1.findings().is_empty());
+
+        let exact_budget = Scanner::builder()
+            .with_budget(ScanBudget::new(2, 1))
+            .register(IbanDetector)
+            .build()?;
+        let r2 = exact_budget.scan(double_valid)?;
+        assert_eq!(r2.status(), ScanStatus::Complete);
+        assert_eq!(r2.candidates_evaluated(), 2);
+        assert_eq!(r2.findings().len(), 1);
+        assert_eq!(r2.findings()[0].span().as_range(), 20..49);
         Ok(())
     }
 
