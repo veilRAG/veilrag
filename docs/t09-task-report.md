@@ -29,6 +29,10 @@ The workspace passed cargo fmt --all -- --check, cargo clippy --workspace --all-
 
 T09.1 through T09.4 meet the local Definition of Done. The evaluation digest freezes labels only. Full byte pinning, numeric seed normalization, a shared detector registry, extra threshold and combined-warning cases and a directory snapshot for truncated JSON remain optional hardening. The inventory already enforces manifest membership and the truncation test compares file bytes. Total elapsed time, token usage, provider quota deltas and comparable cost data were unavailable. No savings estimate is claimed.
 
+## Detector review follow-up
+
+The attached `ext.` phone rule was informed by `eval_v2_es_phone_negative_voicemail_fragments`. This supersedes any earlier claim that this fixture provides independent false-positive evidence for the updated phone detector. Keep the frozen `evaluation-v1` and `evaluation-v2` files, labels and historical counts intact. Use the voicemail fixture as regression coverage and exclude it from future independent measurements and reports for `es_phone`. A new independent measurement needs a fresh negative fixture.
+
 ## PR 11 Linux correction
 
 Ubuntu CI failed the exit-4 test at b1b313a. The coordinator reproduced the failure on Linux with Rust 1.100.1. Rust stdout can treat EBADF as success, so the read-only handle used on Windows did not force a write failure on Linux. DeepSeek Flash max changed only the test harness to use /dev/full on Linux. Windows retains the read-only handle. The other Unix fallback was reviewed but not executed.
