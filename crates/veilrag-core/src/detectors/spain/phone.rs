@@ -61,9 +61,11 @@ pub fn normalize_spain_phone(raw: &str) -> Option<String> {
 
 /// Lazily locates non-overlapping valid Spanish phone spans in `input`.
 ///
-/// Supports compact and consistently grouped 9-digit NSN forms, optional `+34`,
-/// `(+34)`, `0034`, `00 34` and `00-34` prefixes, UTF-8 byte boundaries, and
-/// guards against substrings of longer numbers and foreign international prefixes.
+/// Supports compact and consistently grouped 9-digit NSN forms, parenthesized
+/// 2- or 3-digit landline area codes starting with `8` or `9`, optional `+34`,
+/// `(+34)`, `0034`, `00 34`, `00-34` and bare `34` prefixes, UTF-8 byte
+/// boundaries, and guards against substrings of longer numbers and foreign
+/// international prefixes.
 pub fn find_spain_phone_candidates(input: &str) -> impl Iterator<Item = Span> + '_ {
     iter_phone_candidates(input)
         .filter(|candidate| candidate.valid_leading)
@@ -86,6 +88,7 @@ struct RawPhone {
     nsn_sep: Option<u8>,
     prefixed: bool,
     is_plus: bool,
+    is_bare34: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -133,11 +136,19 @@ fn parse_phone_at(input: &str, start: usize) -> Option<PhoneMatch> {
     let byte = *input.as_bytes().get(start)?;
     let raw = match byte {
         b'+' => parse_plus34(input, start)?,
-        b'(' => parse_parenthesized34(input, start)?,
+        b'(' => parse_parenthesized_led(input, start)?,
         b'0'..=b'9' => parse_digit_led(input, start)?,
         _ => return None,
     };
     validate_raw(input, raw)
+}
+
+fn parse_nsn_or_parenthesized_landline(input: &str, start: usize) -> Option<NsnParse> {
+    if input.as_bytes().get(start) == Some(&b'(') {
+        parse_parenthesized_area_code(input, start)
+    } else {
+        parse_nsn(input, start)
+    }
 }
 
 fn parse_plus34(input: &str, start: usize) -> Option<RawPhone> {
@@ -153,7 +164,7 @@ fn parse_plus34(input: &str, start: usize) -> Option<RawPhone> {
         prefix_sep = Some(byte);
         cursor += 1;
     }
-    let nsn = parse_nsn(input, start + cursor)?;
+    let nsn = parse_nsn_or_parenthesized_landline(input, start + cursor)?;
     // A dot joining "+34" to the NSN is only accepted when the NSN itself uses dots.
     if prefix_sep == Some(b'.') && nsn.sep != Some(b'.') {
         return None;
@@ -165,6 +176,23 @@ fn parse_plus34(input: &str, start: usize) -> Option<RawPhone> {
         nsn_sep: nsn.sep,
         prefixed: true,
         is_plus: true,
+        is_bare34: false,
+    })
+}
+
+fn parse_parenthesized_led(input: &str, start: usize) -> Option<RawPhone> {
+    if let Some(raw) = parse_parenthesized34(input, start) {
+        return Some(raw);
+    }
+    let nsn = parse_parenthesized_area_code(input, start)?;
+    Some(RawPhone {
+        start,
+        end: nsn.end,
+        digits: nsn.digits,
+        nsn_sep: nsn.sep,
+        prefixed: false,
+        is_plus: false,
+        is_bare34: false,
     })
 }
 
@@ -179,7 +207,7 @@ fn parse_parenthesized34(input: &str, start: usize) -> Option<RawPhone> {
     {
         cursor += 1;
     }
-    let nsn = parse_nsn(input, start + cursor)?;
+    let nsn = parse_nsn_or_parenthesized_landline(input, start + cursor)?;
     Some(RawPhone {
         start,
         end: nsn.end,
@@ -187,6 +215,7 @@ fn parse_parenthesized34(input: &str, start: usize) -> Option<RawPhone> {
         nsn_sep: nsn.sep,
         prefixed: true,
         is_plus: false,
+        is_bare34: false,
     })
 }
 
@@ -196,6 +225,9 @@ fn parse_digit_led(input: &str, start: usize) -> Option<RawPhone> {
             return Some(raw);
         }
     }
+    if let Some(raw) = parse_bare34(input, start) {
+        return Some(raw);
+    }
     let nsn = parse_nsn(input, start)?;
     Some(RawPhone {
         start,
@@ -204,6 +236,47 @@ fn parse_digit_led(input: &str, start: usize) -> Option<RawPhone> {
         nsn_sep: nsn.sep,
         prefixed: false,
         is_plus: false,
+        is_bare34: false,
+    })
+}
+
+fn parse_bare34(input: &str, start: usize) -> Option<RawPhone> {
+    let rest = input.as_bytes().get(start..)?;
+    if !rest.starts_with(b"34") {
+        return None;
+    }
+    let mut cursor = 2usize;
+    let mut prefix_sep = None;
+    if let Some(&byte) = rest.get(cursor)
+        && matches!(byte, b' ' | b'-')
+    {
+        prefix_sep = Some(byte);
+        cursor += 1;
+    }
+    let nsn = match prefix_sep {
+        None => {
+            let nsn = parse_nsn(input, start + cursor)?;
+            if nsn.sep.is_some() {
+                return None;
+            }
+            nsn
+        }
+        Some(sep) => {
+            let nsn = parse_nsn_or_parenthesized_landline(input, start + cursor)?;
+            if nsn.sep.is_some_and(|byte| byte != sep) {
+                return None;
+            }
+            nsn
+        }
+    };
+    Some(RawPhone {
+        start,
+        end: nsn.end,
+        digits: nsn.digits,
+        nsn_sep: nsn.sep,
+        prefixed: false,
+        is_plus: false,
+        is_bare34: true,
     })
 }
 
@@ -220,7 +293,7 @@ fn parse_00_prefix(input: &str, start: usize, prefix: &[u8]) -> Option<RawPhone>
         prefix_sep = Some(byte);
         cursor += 1;
     }
-    let nsn = parse_nsn(input, start + cursor)?;
+    let nsn = parse_nsn_or_parenthesized_landline(input, start + cursor)?;
     match nsn.sep {
         Some(sep) => {
             if prefix_sep.is_some_and(|byte| byte != sep) {
@@ -240,6 +313,7 @@ fn parse_00_prefix(input: &str, start: usize, prefix: &[u8]) -> Option<RawPhone>
         nsn_sep: nsn.sep,
         prefixed: true,
         is_plus: false,
+        is_bare34: false,
     })
 }
 
@@ -257,19 +331,33 @@ fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
     if has_plus_prefix_within(input, min, raw.start) {
         return None;
     }
-    if !raw.prefixed && raw.start > 0 && bytes.get(raw.start - 1) == Some(&b'.') {
+    if !raw.prefixed
+        && raw.start > 0
+        && bytes.get(raw.start).is_some_and(u8::is_ascii_digit)
+        && bytes.get(raw.start - 1) == Some(&b'.')
+    {
         return None;
     }
     if !has_valid_right_boundary(input, raw.end) {
         return None;
     }
-    if !passes_longer_number_guard(input, raw.start, raw.end, raw.nsn_sep) {
+    let explicit_prefix_symbol = raw.prefixed
+        && bytes
+            .get(raw.start)
+            .is_some_and(|byte| matches!(*byte, b'+' | b'('));
+    if !passes_longer_number_guard(
+        input,
+        raw.start,
+        raw.end,
+        raw.nsn_sep,
+        explicit_prefix_symbol,
+    ) {
         return None;
     }
     if !raw.prefixed
         && (has_international_prefix_within(input, min, raw.start)
             || has_disqualifying_prefix_within(input, min, raw.start)
-            || has_foreign_round_wrapper_within(input, min, raw.start))
+            || has_round_wrapper_prefix_within(input, min, raw.start, raw.is_bare34))
     {
         return None;
     }
@@ -283,6 +371,150 @@ fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
         digits: raw.digits,
         valid_leading,
     })
+}
+
+fn parse_parenthesized_area_code(input: &str, start: usize) -> Option<NsnParse> {
+    let bytes = input.as_bytes();
+    let rest = bytes.get(start..)?;
+    if rest.first() != Some(&b'(') {
+        return None;
+    }
+    let area_len = digit_run_len(rest, 1, 4);
+    if area_len != 2 && area_len != 3 {
+        return None;
+    }
+    if !matches!(rest.get(1), Some(b'8' | b'9')) {
+        return None;
+    }
+    let close_idx = 1 + area_len;
+    if rest.get(close_idx) != Some(&b')') {
+        return None;
+    }
+    let mut pos = close_idx + 1;
+    let mut after_paren_sep = None;
+    if let Some(&byte) = rest.get(pos)
+        && matches!(byte, b' ' | b'-')
+    {
+        after_paren_sep = Some(byte);
+        pos += 1;
+    }
+
+    let tail_sep = if area_len == 2 {
+        match digit_run_len(rest, pos, 8) {
+            7 => {
+                pos += 7;
+                None
+            }
+            3 => {
+                let sep = *rest.get(pos + 3)?;
+                if !matches!(sep, b' ' | b'-') {
+                    return None;
+                }
+                if after_paren_sep == Some(b'-') && sep != b'-' {
+                    return None;
+                }
+                pos += 4;
+                match digit_run_len(rest, pos, 5) {
+                    4 => {
+                        pos += 4;
+                    }
+                    2 => {
+                        pos += 2;
+                        if *rest.get(pos)? != sep {
+                            return None;
+                        }
+                        pos += 1;
+                        if digit_run_len(rest, pos, 3) != 2 {
+                            return None;
+                        }
+                        pos += 2;
+                    }
+                    _ => return None,
+                }
+                Some(sep)
+            }
+            _ => return None,
+        }
+    } else {
+        match digit_run_len(rest, pos, 7) {
+            6 => {
+                pos += 6;
+                None
+            }
+            3 => {
+                let sep = *rest.get(pos + 3)?;
+                if !matches!(sep, b' ' | b'-') {
+                    return None;
+                }
+                if after_paren_sep == Some(b'-') && sep != b'-' {
+                    return None;
+                }
+                pos += 4;
+                if digit_run_len(rest, pos, 4) != 3 {
+                    return None;
+                }
+                pos += 3;
+                Some(sep)
+            }
+            2 => {
+                let sep = *rest.get(pos + 2)?;
+                if !matches!(sep, b' ' | b'-') {
+                    return None;
+                }
+                if after_paren_sep == Some(b'-') && sep != b'-' {
+                    return None;
+                }
+                pos += 3;
+                if digit_run_len(rest, pos, 3) != 2 {
+                    return None;
+                }
+                pos += 2;
+                if *rest.get(pos)? != sep {
+                    return None;
+                }
+                pos += 1;
+                if digit_run_len(rest, pos, 3) != 2 {
+                    return None;
+                }
+                pos += 2;
+                Some(sep)
+            }
+            _ => return None,
+        }
+    };
+
+    let end = start + pos;
+    let digits = extract_parenthesized_digits(bytes, start, end)?;
+    Some(NsnParse {
+        end,
+        sep: tail_sep.or(after_paren_sep),
+        digits,
+    })
+}
+
+fn extract_parenthesized_digits(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<[u8; NSN_DIGITS]> {
+    let slice = bytes.get(start..end)?;
+    let mut digits = [0u8; NSN_DIGITS];
+    let mut index = 0usize;
+    for &byte in slice {
+        if byte.is_ascii_digit() {
+            if index >= NSN_DIGITS {
+                return None;
+            }
+            digits[index] = byte;
+            index += 1;
+        } else if !matches!(byte, b'(' | b')' | b' ' | b'-') {
+            return None;
+        }
+    }
+    if index != NSN_DIGITS {
+        return None;
+    }
+    Some(digits)
 }
 
 fn parse_nsn(input: &str, start: usize) -> Option<NsnParse> {
@@ -424,7 +656,13 @@ fn is_separator(byte: u8) -> bool {
     matches!(byte, b' ' | b'-' | b'.')
 }
 
-fn passes_longer_number_guard(input: &str, start: usize, end: usize, nsn_sep: Option<u8>) -> bool {
+fn passes_longer_number_guard(
+    input: &str,
+    start: usize,
+    end: usize,
+    nsn_sep: Option<u8>,
+    explicit_prefix_symbol: bool,
+) -> bool {
     let bytes = input.as_bytes();
     let Some(following) = end.checked_add(1) else {
         return false;
@@ -447,10 +685,7 @@ fn passes_longer_number_guard(input: &str, start: usize, end: usize, nsn_sep: Op
     }
     match nsn_sep {
         Some(_) => {
-            let prefixed_start = bytes
-                .get(start)
-                .is_some_and(|byte| matches!(*byte, b'+' | b'('));
-            let preceded = !prefixed_start
+            let preceded = !explicit_prefix_symbol
                 && has_digit_before_number_separator(input, start)
                 && !follows_ordinal_number(input, start);
             let followed = has_number_separator_before_digit(input, end)
@@ -458,22 +693,46 @@ fn passes_longer_number_guard(input: &str, start: usize, end: usize, nsn_sep: Op
             !preceded && !followed
         }
         None => {
-            let preceded = start >= 2
+            let preceded = (start >= 2
                 && bytes
                     .get(start - 2)
                     .is_some_and(|byte| byte.is_ascii_digit())
                 && bytes
                     .get(start - 1)
-                    .is_some_and(|byte| matches!(*byte, b'-' | b'.'));
-            let followed = bytes
+                    .is_some_and(|byte| matches!(*byte, b'-' | b'.')))
+                || (has_digit_before_non_breaking_space(input, start)
+                    && !follows_ordinal_number(input, start));
+            let followed = (bytes
                 .get(end)
                 .is_some_and(|byte| matches!(*byte, b'-' | b'.'))
                 && bytes
                     .get(following)
-                    .is_some_and(|byte| byte.is_ascii_digit());
+                    .is_some_and(|byte| byte.is_ascii_digit()))
+                || (has_non_breaking_space_before_digit(input, end)
+                    && !precedes_ordinal_number(input, end));
             !preceded && !followed
         }
     }
+}
+
+fn is_non_breaking_grouping_space(ch: char) -> bool {
+    matches!(ch, '\u{00A0}' | '\u{202F}')
+}
+
+fn has_digit_before_non_breaking_space(input: &str, start: usize) -> bool {
+    input
+        .get(..start)
+        .and_then(|prefix| prefix.strip_suffix(is_non_breaking_grouping_space))
+        .and_then(|head| head.chars().next_back())
+        .is_some_and(|ch| ch.is_ascii_digit())
+}
+
+fn has_non_breaking_space_before_digit(input: &str, end: usize) -> bool {
+    input
+        .get(end..)
+        .and_then(|suffix| suffix.strip_prefix(is_non_breaking_grouping_space))
+        .and_then(|tail| tail.chars().next())
+        .is_some_and(|ch| ch.is_ascii_digit())
 }
 
 fn has_digit_before_number_separator(input: &str, start: usize) -> bool {
@@ -1012,14 +1271,20 @@ fn has_disqualifying_prefix_within(input: &str, min: usize, start: usize) -> boo
     }
 }
 
-/// Suppresses the local fallback for an NSN inside round parentheses when the
-/// wrapper follows a recognized foreign international prefix.
+/// Suppresses the local fallback for a phone inside round parentheses when the
+/// wrapper follows a recognized international prefix (any prefix when
+/// `reject_spanish_prefix` is set, or a foreign prefix otherwise).
 ///
-/// `min` is the one fixed window start computed from the first national digit.
+/// `min` is the one fixed window start computed from the candidate start.
 /// Opening wrappers are skipped backwards strictly inside that window, and the
 /// shared prefix checks reuse `min`; no lookback is restarted at a wrapper.
 /// Square and curly NSN wrappers are deliberately left alone.
-fn has_foreign_round_wrapper_within(input: &str, min: usize, start: usize) -> bool {
+fn has_round_wrapper_prefix_within(
+    input: &str,
+    min: usize,
+    start: usize,
+    reject_spanish_prefix: bool,
+) -> bool {
     let mut cursor = start;
     let mut wrappers = 0usize;
     loop {
@@ -1033,7 +1298,16 @@ fn has_foreign_round_wrapper_within(input: &str, min: usize, start: usize) -> bo
         wrappers += 1;
         cursor = index;
     }
-    wrappers > 0 && has_foreign_prefix_ending_at(input, min, cursor)
+    if wrappers == 0 {
+        return false;
+    }
+    if reject_spanish_prefix {
+        let end = skip_prefix_gaps_back_chars(input, min, cursor);
+        has_international_prefix_within(input, min, end)
+            || has_disqualifying_prefix_within(input, min, end)
+    } else {
+        has_foreign_prefix_ending_at(input, min, cursor)
+    }
 }
 
 /// A Spanish country prefix directly before a wrapper keeps the inner NSN as a
@@ -1854,6 +2128,358 @@ mod tests {
         );
         assert_eq!(invalid_budget.candidates_evaluated(), 1);
         assert!(invalid_budget.findings().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn bare_34_prefix_matches_compact_grouped_uri_and_normalizes() {
+        let cases: &[(&str, &[ExpectedSpan<'_>])] = &[
+            ("34612345678", &[(0, 11, "34612345678")]),
+            ("34712345678", &[(0, 11, "34712345678")]),
+            ("34812345678", &[(0, 11, "34812345678")]),
+            ("34912345678", &[(0, 11, "34912345678")]),
+            ("tel:34612345678", &[(4, 15, "34612345678")]),
+            ("https://wa.me/34612345678", &[(14, 25, "34612345678")]),
+            (
+                "https://wa.me/34612345678?text=hola",
+                &[(14, 25, "34612345678")],
+            ),
+            (
+                "https://api.whatsapp.com/send?phone=34612345678",
+                &[(36, 47, "34612345678")],
+            ),
+            ("34 612 345 678", &[(0, 14, "34 612 345 678")]),
+            ("34 712 345 678", &[(0, 14, "34 712 345 678")]),
+            ("34 812 345 678", &[(0, 14, "34 812 345 678")]),
+            ("34 912 345 678", &[(0, 14, "34 912 345 678")]),
+            ("34 91 234 56 78", &[(0, 15, "34 91 234 56 78")]),
+            ("34 91 234 5678", &[(0, 14, "34 91 234 5678")]),
+            ("34 912 345678", &[(0, 13, "34 912 345678")]),
+            ("34 612 34 56 78", &[(0, 15, "34 612 34 56 78")]),
+            ("34 612345678", &[(0, 12, "34 612345678")]),
+            ("34-612-345-678", &[(0, 14, "34-612-345-678")]),
+            ("34-91-234-56-78", &[(0, 15, "34-91-234-56-78")]),
+            ("34-91-234-5678", &[(0, 14, "34-91-234-5678")]),
+            ("34-912-345678", &[(0, 13, "34-912-345678")]),
+            ("34-612-34-56-78", &[(0, 15, "34-612-34-56-78")]),
+            ("34-612345678", &[(0, 12, "34-612345678")]),
+            ("Café 34 612 345 678.", &[(6, 20, "34 612 345 678")]),
+            ("😀34612345678😀", &[(4, 15, "34612345678")]),
+            ("nº34612345678", &[(3, 14, "34612345678")]),
+            ("nº12 34 612 345 678", &[(6, 20, "34 612 345 678")]),
+            ("34 612 345 678 2ª", &[(0, 14, "34 612 345 678")]),
+            ("nº001 34 612 345 678", &[(7, 21, "34 612 345 678")]),
+            ("34º 612 345 678", &[(5, 16, "612 345 678")]),
+            (
+                "34612345678 34712345678",
+                &[(0, 11, "34612345678"), (12, 23, "34712345678")],
+            ),
+        ];
+
+        for &(input, expected) in cases {
+            assert_spans(input, expected);
+        }
+
+        for (raw, expected) in [
+            ("34612345678", "+34612345678"),
+            ("34 612 345 678", "+34612345678"),
+            ("34-612-345-678", "+34612345678"),
+            ("34 91 234 56 78", "+34912345678"),
+            ("34-91-234-56-78", "+34912345678"),
+            ("34 612345678", "+34612345678"),
+            ("34-612345678", "+34612345678"),
+            ("34 812 345 678", "+34812345678"),
+        ] {
+            assert_eq!(
+                normalize_spain_phone(raw).as_deref(),
+                Some(expected),
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_34_prefix_rejects_nbsp_dots_mixed_near_misses_and_foreign_prefixes() {
+        for input in [
+            "34\u{00A0}612 345 678",
+            "34\u{202F}612 345 678",
+            "34\u{00A0}612345678",
+            "34\u{202F}612345678",
+            "34.612.345.678",
+            "34.612345678",
+            "34 612.345.678",
+            "34-612.345.678",
+            "34612 345 678",
+            "34612-345-678",
+            "34 612-345-678",
+            "34-612 345 678",
+            "3461234567",
+            "346123456789",
+            "134612345678",
+            "034612345678",
+            "34 612 345 67",
+            "34 612 345 6789",
+            "33612345678",
+            "35612345678",
+            "34512345678",
+            "34012345678",
+            "34 512 345 678",
+            "A34612345678",
+            "34612345678Z",
+            "café34612345678",
+            "34612345678é",
+            "١34612345678",
+            "34612345678١",
+            "123 34 612 345 678",
+            "34 612 345 678 90",
+            "123-34-612-345-678",
+            "34-612-345-678-90",
+            "123-34612345678",
+            "34612345678-12",
+            "34612345678.50",
+            "0.34612345678",
+            ".34612345678",
+            "0,34612345678",
+            "34612345678,00",
+            "+33 34612345678",
+            "0033 34612345678",
+            "+33 (34612345678)",
+            "+34 (34612345678)",
+            "0034 (34612345678)",
+            "00/34 612 345 678",
+            "00\u{00A0}34 612 345 678",
+            "(0) 34612345678",
+            "+ 34 612 345 678",
+        ] {
+            assert_no_spans(input);
+            assert_eq!(normalize_spain_phone(input), None, "input={input:?}");
+        }
+
+        for non_standalone in [
+            "34\u{00A0}612345678",
+            "34\u{202F}612345678",
+            "tel:34612345678",
+            "https://wa.me/34612345678",
+        ] {
+            assert_eq!(
+                normalize_spain_phone(non_standalone),
+                None,
+                "input={non_standalone:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parenthesized_landline_area_codes_match_and_normalize() {
+        let cases: &[(&str, &[ExpectedSpan<'_>])] = &[
+            ("(91) 234 56 78", &[(0, 14, "(91) 234 56 78")]),
+            ("(91) 234 5678", &[(0, 13, "(91) 234 5678")]),
+            ("(91) 234-56-78", &[(0, 14, "(91) 234-56-78")]),
+            ("(91) 234-5678", &[(0, 13, "(91) 234-5678")]),
+            ("(91)-234-56-78", &[(0, 14, "(91)-234-56-78")]),
+            ("(91)-234-5678", &[(0, 13, "(91)-234-5678")]),
+            ("(91)2345678", &[(0, 11, "(91)2345678")]),
+            ("(91) 2345678", &[(0, 12, "(91) 2345678")]),
+            ("(91)-2345678", &[(0, 12, "(91)-2345678")]),
+            ("(91)234 56 78", &[(0, 13, "(91)234 56 78")]),
+            ("(91)234-56-78", &[(0, 13, "(91)234-56-78")]),
+            ("(912) 345 678", &[(0, 13, "(912) 345 678")]),
+            ("(912) 34 56 78", &[(0, 14, "(912) 34 56 78")]),
+            ("(912) 345-678", &[(0, 13, "(912) 345-678")]),
+            ("(912) 34-56-78", &[(0, 14, "(912) 34-56-78")]),
+            ("(912)-345-678", &[(0, 13, "(912)-345-678")]),
+            ("(912)-34-56-78", &[(0, 14, "(912)-34-56-78")]),
+            ("(912)345678", &[(0, 11, "(912)345678")]),
+            ("(912) 345678", &[(0, 12, "(912) 345678")]),
+            ("(912)-345678", &[(0, 12, "(912)-345678")]),
+            ("(81) 234 56 78", &[(0, 14, "(81) 234 56 78")]),
+            ("(812) 345 678", &[(0, 13, "(812) 345 678")]),
+            ("(81)-234-56-78", &[(0, 14, "(81)-234-56-78")]),
+            ("(812)345678", &[(0, 11, "(812)345678")]),
+            ("+34 (91) 234 56 78", &[(0, 18, "+34 (91) 234 56 78")]),
+            ("+34 (912) 345 678", &[(0, 17, "+34 (912) 345 678")]),
+            ("(+34) (91) 234 56 78", &[(0, 20, "(+34) (91) 234 56 78")]),
+            ("0034 (91) 234 56 78", &[(0, 19, "0034 (91) 234 56 78")]),
+            ("34 (91) 234 56 78", &[(0, 17, "34 (91) 234 56 78")]),
+            ("Café (91) 234 56 78.", &[(6, 20, "(91) 234 56 78")]),
+            ("((91) 234 56 78)", &[(1, 15, "(91) 234 56 78")]),
+            ("nº12 (91) 234 56 78", &[(6, 20, "(91) 234 56 78")]),
+            ("(91) 234 56 78 2ª", &[(0, 14, "(91) 234 56 78")]),
+            ("nº001 (91) 234 56 78", &[(7, 21, "(91) 234 56 78")]),
+            ("nº(91) 234 56 78", &[(3, 17, "(91) 234 56 78")]),
+            (
+                "(91)2345678 (81)2345678",
+                &[(0, 11, "(91)2345678"), (12, 23, "(81)2345678")],
+            ),
+        ];
+
+        for &(input, expected) in cases {
+            assert_spans(input, expected);
+        }
+
+        for (raw, expected) in [
+            ("(91) 234 56 78", "+34912345678"),
+            ("(91)2345678", "+34912345678"),
+            ("(91)-234-56-78", "+34912345678"),
+            ("(91) 234-56-78", "+34912345678"),
+            ("(91) 234 5678", "+34912345678"),
+            ("(912) 345 678", "+34912345678"),
+            ("(912)345678", "+34912345678"),
+            ("(912)-345-678", "+34912345678"),
+            ("(81) 234 56 78", "+34812345678"),
+            ("(812) 345 678", "+34812345678"),
+            ("+34 (91) 234 56 78", "+34912345678"),
+            ("(+34) (91) 234 56 78", "+34912345678"),
+            ("0034 (91) 234 56 78", "+34912345678"),
+            ("34 (91) 234 56 78", "+34912345678"),
+        ] {
+            assert_eq!(
+                normalize_spain_phone(raw).as_deref(),
+                Some(expected),
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parenthesized_landline_rejects_mobiles_trunks_dots_malformed_and_foreign_prefixes() {
+        for input in [
+            "(612) 345 678",
+            "(712) 345 678",
+            "(61) 234 56 78",
+            "(71) 234 56 78",
+            "(51) 234 56 78",
+            "(512) 345 678",
+            "+34 (612) 345 678",
+            "34 (712) 345 678",
+            "(0) 91 234 56 78",
+            "+34 (0) 91 234 56 78",
+            "+34 (0) (91) 234 56 78",
+            "(0) (91) 234 56 78",
+            "(91).234.56.78",
+            "(91) 234.56.78",
+            "(912).345.678",
+            "(912) 345.678",
+            "+34.(91).234.56.78",
+            "(91)-234 56 78",
+            "(91) 234-56 78",
+            "(91) 234 56-78",
+            "(912)-345 678",
+            "(91)  234 56 78",
+            "(91)--234-56-78",
+            "(91)\u{00A0}234 56 78",
+            "( 91 ) 234 56 78",
+            "((91)) 234 56 78",
+            "(91)) 234 56 78",
+            "(91) (234) 56 78",
+            "(9) 123 456 78",
+            "(9123) 456 78",
+            "(91 234) 56 78",
+            "(91) 234 56 7",
+            "(91) 234 56 789",
+            "(912) 345 67",
+            "(912) 345 6789",
+            "(91)234567",
+            "(91)23456789",
+            "A(91) 234 56 78",
+            "1(91) 234 56 78",
+            "(91) 234 56 78Z",
+            "(91) 234 56 78é",
+            "(91) 234 56 78 90",
+            "123 (91) 234 56 78",
+            "123-(91)-234-56-78",
+            "(91) 234 56 78-90",
+            "(91) 234 56 78.50",
+            "(91) 234 56 78,00",
+            "123\u{00A0}(91) 234 56 78",
+            "(91) 234 56 78\u{202F}9",
+            "123-(91)2345678",
+            "(91)2345678-90",
+            "0.(91)2345678",
+            "+33 (91) 234 56 78",
+            "0033 (912) 345 678",
+            "+44 (81) 234 56 78",
+            "(+33) (91) 234 56 78",
+            "(0033) (912) 345 678",
+            "00 33 (91) 234 56 78",
+            "+33 (0) (91) 234 56 78",
+            "+33\u{00A0}(91) 234 56 78",
+            "+33 ((91) 234 56 78)",
+            "+34\u{00A0}(91) 234 56 78",
+            "34\u{00A0}(91) 234 56 78",
+            "34(91)2345678",
+            "123 34 (91) 234 56 78",
+        ] {
+            assert_no_spans(input);
+            assert_eq!(normalize_spain_phone(input), None, "input={input:?}");
+        }
+
+        // Fixed 64-byte lookback window for parenthesized landline area codes.
+        let at_limit = format!("+33{}(91) 234 56 78", " ".repeat(61));
+        assert_no_spans(&at_limit);
+
+        let beyond_limit = format!("+33{}(91) 234 56 78", " ".repeat(62));
+        let start = 3 + 62;
+        assert_spans(&beyond_limit, &[(start, start + 14, "(91) 234 56 78")]);
+
+        // Vertical separator isolates a parenthesized landline from a foreign prefix.
+        assert_spans("+33\n(91) 234 56 78", &[(4, 18, "(91) 234 56 78")]);
+
+        // Linear-time behavior on repetitive non-matching bare-34 and area-code inputs.
+        let bare_34_repeat = "34 ".repeat(10_000);
+        assert_eq!(find_spain_phone_candidates(&bare_34_repeat).count(), 0);
+        let paren_area_repeat = "(91) ".repeat(10_000);
+        assert_eq!(find_spain_phone_candidates(&paren_area_repeat).count(), 0);
+    }
+
+    #[test]
+    fn spain_phone_detector_scans_bare_34_and_parenthesized_area_codes_with_budget_and_redaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(SpainPhoneDetector).build()?;
+
+        let bare = scanner.scan("https://wa.me/34612345678")?;
+        assert!(bare.is_complete());
+        assert_eq!(bare.candidates_evaluated(), 1);
+        assert_eq!(bare.findings().len(), 1);
+        assert_eq!(bare.findings()[0].detector_id(), SpainPhoneDetector::ID);
+        assert_eq!(bare.findings()[0].severity(), Severity::Medium);
+        assert_eq!(bare.findings()[0].span().as_range(), 14..25);
+        let bare_debug = format!("{bare:?}");
+        assert!(!bare_debug.contains("34612345678"));
+        assert!(!bare_debug.contains("612345678"));
+
+        let paren = scanner.scan("Tel: (91) 234 56 78; Fax: (912) 345 678")?;
+        assert!(paren.is_complete());
+        assert_eq!(paren.candidates_evaluated(), 2);
+        let ranges: Vec<(usize, usize)> = paren
+            .findings()
+            .iter()
+            .map(|finding| (finding.span().start(), finding.span().end()))
+            .collect();
+        assert_eq!(ranges, vec![(5, 19), (26, 39)]);
+        for finding in paren.findings() {
+            assert_eq!(finding.severity(), Severity::Medium);
+        }
+        let paren_debug = format!("{paren:?}");
+        assert!(!paren_debug.contains("234 56 78"));
+        assert!(!paren_debug.contains("345 678"));
+
+        let rejected = scanner.scan("+33 (91) 234 56 78; (612) 345 678; 34\u{00A0}612 345 678")?;
+        assert!(rejected.is_complete());
+        assert_eq!(rejected.candidates_evaluated(), 0);
+        assert!(rejected.findings().is_empty());
+
+        let budget_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(2, 10))
+            .register(SpainPhoneDetector)
+            .build()?;
+        let limited = budget_scanner.scan("34612345678; (91) 234 56 78; 34 712 345 678")?;
+        assert_eq!(
+            limited.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(limited.candidates_evaluated(), 2);
+        assert_eq!(limited.findings().len(), 2);
         Ok(())
     }
 }

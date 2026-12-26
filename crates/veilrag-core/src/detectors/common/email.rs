@@ -41,9 +41,8 @@ impl Detector for EmailDetector {
     }
 
     fn scan(&self, input: &str, ctx: &mut ScanContext<'_>) -> Result<(), ScanStop> {
-        let bytes = input.as_bytes();
-        for (at, &byte) in bytes.iter().enumerate() {
-            if byte != b'@' || !is_email_trigger(bytes, at) {
+        for (at, _) in input.match_indices('@') {
+            if !is_email_trigger(input, at) {
                 continue;
             }
             ctx.record_candidate()?;
@@ -62,25 +61,36 @@ impl Detector for EmailDetector {
 /// adjacent candidate characters is evaluated, including malformed candidates
 /// that are discarded before yielding.
 pub fn find_email_candidates(input: &str) -> impl Iterator<Item = Span> + '_ {
-    let bytes = input.as_bytes();
-    bytes.iter().enumerate().filter_map(move |(at, &byte)| {
-        if byte != b'@' {
-            return None;
-        }
-        match_email_at(input, at)
-    })
+    input
+        .match_indices('@')
+        .filter_map(move |(at, _)| match_email_at(input, at))
 }
 
-/// Returns whether `byte` is an unquoted local-part byte.
+const fn is_ordinal_indicator(ch: char) -> bool {
+    matches!(ch, '\u{00AA}' | '\u{00BA}')
+}
+
+/// Returns whether `ch` is an allowed email alphanumeric character: ASCII
+/// digits or Unicode letters, excluding ordinal indicators and combining or
+/// hidden format characters.
+fn is_email_alnum(ch: char) -> bool {
+    if ch.is_ascii() {
+        ch.is_ascii_alphanumeric()
+    } else {
+        ch.is_alphabetic() && !is_ordinal_indicator(ch) && !is_invisible_format_or_combining(ch)
+    }
+}
+
+/// Returns whether `ch` is an unquoted local-part character.
 ///
-/// ASCII apostrophe is treated as an ordinary local-part byte at every
+/// ASCII apostrophe is treated as an ordinary local-part character at every
 /// position rather than as a paired quote wrapper.
-fn is_local_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'%' | b'+' | b'-' | b'\'')
+fn is_local_char(ch: char) -> bool {
+    is_email_alnum(ch) || matches!(ch, '.' | '_' | '%' | '+' | '-' | '\'')
 }
 
-fn is_domain_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')
+fn is_domain_char(ch: char) -> bool {
+    is_email_alnum(ch) || matches!(ch, '.' | '-')
 }
 
 /// Existing email adjacency exclusions, retained verbatim to preserve legacy
@@ -175,37 +185,41 @@ fn has_disallowed_control_right_adjacency(input: &str, end: usize) -> bool {
         .is_none_or(|tail| tail.chars().next().is_some_and(is_disallowed_control))
 }
 
-fn is_email_trigger(bytes: &[u8], at: usize) -> bool {
-    if bytes.get(at) != Some(&b'@') {
+fn is_email_trigger(input: &str, at: usize) -> bool {
+    if input.as_bytes().get(at) != Some(&b'@') {
         return false;
     }
-    let Some(left) = at.checked_sub(1).and_then(|index| bytes.get(index)) else {
+    let Some(left) = input.get(..at).and_then(|head| head.chars().next_back()) else {
         return false;
     };
-    let Some(right) = at.checked_add(1).and_then(|index| bytes.get(index)) else {
+    let Some(right) = at
+        .checked_add(1)
+        .and_then(|next| input.get(next..))
+        .and_then(|tail| tail.chars().next())
+    else {
         return false;
     };
-    is_local_byte(*left) && right.is_ascii_alphanumeric()
+    is_local_char(left) && is_email_alnum(right)
 }
 
 fn match_email_at(input: &str, at: usize) -> Option<Span> {
-    let bytes = input.as_bytes();
-    if !is_email_trigger(bytes, at) {
+    if !is_email_trigger(input, at) {
         return None;
     }
 
-    // Bound the backward scan to one byte beyond the maximum local-part length
-    // so overlong runs are rejected without slicing a valid-looking suffix.
-    let min_start = at.saturating_sub(MAX_LOCAL_LEN + 1);
+    // Walk backward along UTF-8 char boundaries up to MAX_LOCAL_LEN bytes so
+    // overlong runs are rejected without slicing a valid-looking suffix or
+    // landing mid-codepoint.
+    let prefix = input.get(..at)?;
     let mut local_start = at;
-    while local_start > min_start {
-        let Some(&previous) = bytes.get(local_start - 1) else {
-            break;
-        };
-        if !is_local_byte(previous) {
+    for (offset, ch) in prefix.char_indices().rev() {
+        if !is_local_char(ch) {
             break;
         }
-        local_start -= 1;
+        local_start = offset;
+        if at - local_start > MAX_LOCAL_LEN {
+            return None;
+        }
     }
 
     let local_len = at - local_start;
@@ -223,30 +237,40 @@ fn match_email_at(input: &str, at: usize) -> Option<Span> {
     if has_disallowed_control_left_adjacency(input, local_start) {
         return None;
     }
-    if local_start > 0 && matches!(bytes.get(local_start - 1), Some(b'.' | b'@')) {
+    if matches!(
+        input
+            .get(..local_start)
+            .and_then(|head| head.chars().next_back()),
+        Some('.' | '@')
+    ) {
         return None;
     }
 
-    let local = bytes.get(local_start..at)?;
+    let local = input.get(local_start..at)?;
     if !is_valid_local(local) {
         return None;
     }
 
     let domain_start = at.checked_add(1)?;
-    let mut cursor = domain_start;
-    let mut last_non_dot_end = domain_start;
-    while let Some(&byte) = bytes.get(cursor) {
-        if !is_domain_byte(byte) {
+    let domain_tail = input.get(domain_start..)?;
+    let mut raw_end = domain_start;
+    let mut domain_end = domain_start;
+    for (offset, ch) in domain_tail.char_indices() {
+        if !is_domain_char(ch) {
             break;
         }
-        cursor += 1;
-        if byte != b'.' {
-            last_non_dot_end = cursor;
+        let char_end = domain_start
+            .checked_add(offset)?
+            .checked_add(ch.len_utf8())?;
+        raw_end = char_end;
+        if ch != '.' {
+            domain_end = char_end;
+            if domain_end - domain_start > MAX_DOMAIN_LEN {
+                return None;
+            }
         }
     }
 
-    let raw_end = cursor;
-    let domain_end = last_non_dot_end;
     if domain_end <= domain_start {
         return None;
     }
@@ -259,11 +283,11 @@ fn match_email_at(input: &str, at: usize) -> Option<Span> {
     if has_disallowed_control_right_adjacency(input, raw_end) {
         return None;
     }
-    if bytes.get(raw_end) == Some(&b'@') {
+    if input.get(raw_end..).and_then(|tail| tail.chars().next()) == Some('@') {
         return None;
     }
 
-    let domain = bytes.get(domain_start..domain_end)?;
+    let domain = input.get(domain_start..domain_end)?;
     if domain.len() > MAX_DOMAIN_LEN {
         return None;
     }
@@ -275,23 +299,17 @@ fn match_email_at(input: &str, at: usize) -> Option<Span> {
     Span::new(input, local_start, domain_end).ok()
 }
 
-fn is_valid_local(local: &[u8]) -> bool {
-    let Some(&first) = local.first() else {
-        return false;
-    };
-    let Some(&last) = local.last() else {
-        return false;
-    };
-    if first == b'.' || last == b'.' {
+fn is_valid_local(local: &str) -> bool {
+    if local.is_empty() || local.starts_with('.') || local.ends_with('.') {
         return false;
     }
 
     let mut previous_dot = false;
-    for &byte in local {
-        if !is_local_byte(byte) {
+    for ch in local.chars() {
+        if !is_local_char(ch) {
             return false;
         }
-        if byte == b'.' {
+        if ch == '.' {
             if previous_dot {
                 return false;
             }
@@ -303,66 +321,52 @@ fn is_valid_local(local: &[u8]) -> bool {
     true
 }
 
-fn is_valid_domain(domain: &[u8]) -> bool {
+fn is_valid_domain(domain: &str) -> bool {
     let mut label_count = 0usize;
-    let mut label_start = 0usize;
+    let mut last_label = "";
 
-    for (index, &byte) in domain.iter().enumerate() {
-        if byte == b'.' {
-            let Some(label) = domain.get(label_start..index) else {
-                return false;
-            };
-            if !is_valid_label(label) {
-                return false;
-            }
-            label_count += 1;
-            label_start = index + 1;
+    for label in domain.split('.') {
+        if !is_valid_label(label) {
+            return false;
         }
+        label_count += 1;
+        last_label = label;
     }
-
-    let Some(last_label) = domain.get(label_start..) else {
-        return false;
-    };
-    if !is_valid_label(last_label) {
-        return false;
-    }
-    label_count += 1;
 
     label_count >= 2 && is_valid_tld(last_label)
 }
 
-fn is_valid_label(label: &[u8]) -> bool {
+fn is_valid_label(label: &str) -> bool {
     if label.is_empty() || label.len() > MAX_LABEL_LEN {
         return false;
     }
-    let Some(&first) = label.first() else {
+    let Some(first) = label.chars().next() else {
         return false;
     };
-    let Some(&last) = label.last() else {
+    let Some(last) = label.chars().next_back() else {
         return false;
     };
-    if !first.is_ascii_alphanumeric() || !last.is_ascii_alphanumeric() {
+    if !is_email_alnum(first) || !is_email_alnum(last) {
         return false;
     }
-    label
-        .iter()
-        .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    label.chars().all(|ch| is_email_alnum(ch) || ch == '-')
 }
 
-fn is_valid_tld(tld: &[u8]) -> bool {
-    if tld.len() < 2 {
+fn is_valid_tld(tld: &str) -> bool {
+    let bytes = tld.as_bytes();
+    if bytes.len() < 2 {
         return false;
     }
-    if tld.iter().all(|&byte| byte.is_ascii_alphabetic()) {
+    if bytes.iter().all(|&byte| byte.is_ascii_alphabetic()) {
         return true;
     }
-    let Some(prefix) = tld.get(..4) else {
+    let Some(prefix) = bytes.get(..4) else {
         return false;
     };
     if !prefix.eq_ignore_ascii_case(b"xn--") {
         return false;
     }
-    let Some(suffix) = tld.get(4..) else {
+    let Some(suffix) = bytes.get(4..) else {
         return false;
     };
     (2..=59).contains(&suffix.len())
@@ -499,8 +503,7 @@ mod tests {
             "alice@example.com@",
             "a@b@example.com",
             "alice@example.com@bar.com",
-            "caféalice@example.com",
-            "josé@example.com",
+            "alice@example.é",
             "alice@example.comé",
             "alice@example.com.a",
             "alice@example.com.é",
@@ -744,6 +747,367 @@ mod tests {
         ] {
             assert!(!text.contains(marker));
             assert!(!text.contains("synthetic.person"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn find_email_candidates_accepts_unicode_letters_in_local_and_nonfinal_domain_labels() {
+        let exact_cases = [
+            "josé@example.com",
+            "caféalice@example.com",
+            "café'test@example.org",
+            "ana.muñoz@example.org",
+            "info@españa.example",
+            "niña@año.example.org",
+            "ñ@é.example.org",
+            "JOSÉ.MUÑOZ@ESPAÑA.EXAMPLE",
+            "josé@münchen.españa.example.org",
+            "info@españa.xn--p1ai",
+            "αλφα@παράδειγμα.example",
+            "иван@пример.example",
+            "иван@пример.xn--p1ai",
+            "太郎@例え.example",
+            "홍길동@예시.example",
+            "مستخدم@مثال.example",
+            "משתמש@דוגמה.example",
+        ];
+
+        for input in exact_cases {
+            let actual: Vec<(usize, usize, Option<&str>)> = find_email_candidates(input)
+                .map(|span| (span.start(), span.end(), span.slice(input)))
+                .collect();
+            assert_eq!(
+                actual,
+                vec![(0, input.len(), Some(input))],
+                "input: {input:?}"
+            );
+        }
+
+        let mixed = "Contacto: ana.muñoz@example.org, info@españa.example. (niña@año.example.org)!";
+        let mixed_actual: Vec<Option<&str>> = find_email_candidates(mixed)
+            .map(|span| span.slice(mixed))
+            .collect();
+        assert_eq!(
+            mixed_actual,
+            vec![
+                Some("ana.muñoz@example.org"),
+                Some("info@españa.example"),
+                Some("niña@año.example.org"),
+            ]
+        );
+
+        let wrapped = "«josé@münchen.españa.example.org»";
+        let wrapped_actual: Vec<(usize, usize, Option<&str>)> = find_email_candidates(wrapped)
+            .map(|span| (span.start(), span.end(), span.slice(wrapped)))
+            .collect();
+        assert_eq!(
+            wrapped_actual,
+            vec![(
+                '«'.len_utf8(),
+                wrapped.len() - '»'.len_utf8(),
+                Some("josé@münchen.españa.example.org")
+            )]
+        );
+
+        let bom = "\u{FEFF}josé@españa.example";
+        let bom_actual: Vec<(usize, usize, Option<&str>)> = find_email_candidates(bom)
+            .map(|span| (span.start(), span.end(), span.slice(bom)))
+            .collect();
+        assert_eq!(
+            bom_actual,
+            vec![(3, bom.len(), Some("josé@españa.example"))]
+        );
+    }
+
+    #[test]
+    fn find_email_candidates_enforces_unicode_exclusions_and_ascii_tld() {
+        // Verify Rust classifies these combining marks as alphabetic so the
+        // explicit mark exclusion is genuinely exercised.
+        for mark in ['\u{0345}', '\u{093E}', '\u{0E31}'] {
+            assert!(mark.is_alphabetic(), "expected alphabetic mark {mark:?}");
+        }
+
+        for rejected in [
+            // Ordinal indicators (#37)
+            "mªjose@example.org",
+            "mºjose@example.org",
+            "ªjosé@example.org",
+            "joséª@example.org",
+            "josé@españª.example",
+            "josé@españa.exampleª",
+            "josé@españa.exampleº",
+            // Decomposed NFD and alphabetic combining marks (#19)
+            "ali\u{0301}ce@example.com",
+            "jose\u{0301}@example.com",
+            "info@espan\u{0303}a.example",
+            "alice@example.co\u{0301}m",
+            "\u{0301}josé@example.com",
+            "josé@example.com\u{0301}",
+            "ali\u{0345}ce@example.com",
+            "alice\u{0345}@example.com",
+            "alice@\u{0345}example.com",
+            "alice@ex\u{0345}ample.com",
+            "ali\u{093E}ce@example.com",
+            "alice@ex\u{093E}ample.com",
+            "ali\u{0E31}ce@example.com",
+            // BOM not at input start
+            "x\u{FEFF}josé@example.com",
+            "josé@example.com\u{FEFF}",
+            "\u{FEFF}\u{FEFF}josé@example.com",
+            // Non-ASCII digits
+            "ali٢ce@example.com",
+            "٢alice@example.com",
+            "alice٢@example.com",
+            "alice@ex٢ample.com",
+            "alice@٢example.com",
+            "alice@example.com٢",
+            "ali२ce@example.com",
+            "alice@example.com２",
+            "alice²@example.com",
+            "alice@example.com²",
+            // Non-ASCII TLD / malformed Unicode labels
+            "alice@example.é",
+            "alice@example.comé",
+            "alice@example.com.é",
+            "josé@españa.españa",
+            "alice@example.xn--é",
+            "alice@-españa.example",
+            "alice@españa-.example",
+            "alice@españa..example",
+        ] {
+            assert_eq!(
+                find_email_candidates(rejected).count(),
+                0,
+                "unexpected email candidate in {rejected:?}"
+            );
+        }
+
+        let separated = "nº josé@españa.example";
+        let actual: Vec<Option<&str>> = find_email_candidates(separated)
+            .map(|span| span.slice(separated))
+            .collect();
+        assert_eq!(actual, vec![Some("josé@españa.example")]);
+    }
+
+    #[test]
+    fn find_email_candidates_enforces_multibyte_utf8_byte_limits_and_suffix_suppression()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Local part 63/64/65 UTF-8 bytes
+        let local_63 = format!("{}a@example.com", "é".repeat(31));
+        let local_64 = format!("{}@example.com", "é".repeat(32));
+        let local_64_three_byte = format!("{}a@example.com", "あ".repeat(21));
+        let local_65_prefix_ascii = format!("a{}@example.com", "é".repeat(32));
+        let local_65_suffix_ascii = format!("{}a@example.com", "é".repeat(32));
+        let local_65_mid_codepoint = format!("é{}@example.com", "a".repeat(63));
+        let local_66_mid_codepoint = format!("abé{}@example.com", "a".repeat(62));
+        let local_65_three_byte = format!("あ{}@example.com", "a".repeat(62));
+        let local_66_two_byte = format!("{}@example.com", "é".repeat(33));
+
+        for valid in [&local_63, &local_64, &local_64_three_byte] {
+            let actual: Vec<(usize, usize, Option<&str>)> = find_email_candidates(valid)
+                .map(|span| (span.start(), span.end(), span.slice(valid)))
+                .collect();
+            assert_eq!(actual, vec![(0, valid.len(), Some(valid.as_str()))]);
+        }
+
+        // Non-local multibyte prefixes immediately before a 64-byte local part
+        let euro_prefixed = format!("€{}@example.com", "é".repeat(32));
+        let euro_actual: Vec<(usize, usize, Option<&str>)> = find_email_candidates(&euro_prefixed)
+            .map(|span| (span.start(), span.end(), span.slice(&euro_prefixed)))
+            .collect();
+        assert_eq!(
+            euro_actual,
+            vec![(
+                '€'.len_utf8(),
+                euro_prefixed.len(),
+                Some(&euro_prefixed['€'.len_utf8()..])
+            )]
+        );
+
+        let emoji_prefixed = format!("😀{}@example.com", "a".repeat(64));
+        let emoji_actual: Vec<(usize, usize, Option<&str>)> =
+            find_email_candidates(&emoji_prefixed)
+                .map(|span| (span.start(), span.end(), span.slice(&emoji_prefixed)))
+                .collect();
+        assert_eq!(
+            emoji_actual,
+            vec![(
+                '😀'.len_utf8(),
+                emoji_prefixed.len(),
+                Some(&emoji_prefixed['😀'.len_utf8()..])
+            )]
+        );
+
+        // Domain label 62/63/64 UTF-8 bytes
+        let label_62 = format!("alice@{}.com", "é".repeat(31));
+        let label_63 = format!("alice@a{}.com", "é".repeat(31));
+        let label_63_three_byte = format!("alice@{}.com", "あ".repeat(21));
+        let label_64 = format!("alice@{}.com", "é".repeat(32));
+        let label_64_mixed = format!("alice@ab{}.com", "é".repeat(31));
+        let label_64_three_byte = format!("alice@{}a.com", "あ".repeat(21));
+
+        for valid in [&label_62, &label_63, &label_63_three_byte] {
+            let actual: Vec<(usize, usize, Option<&str>)> = find_email_candidates(valid)
+                .map(|span| (span.start(), span.end(), span.slice(valid)))
+                .collect();
+            assert_eq!(actual, vec![(0, valid.len(), Some(valid.as_str()))]);
+        }
+
+        // Full address 253/254/255 UTF-8 bytes and overlong domain
+        let domain_189 = format!("a{}.b{}.{}", "é".repeat(31), "ñ".repeat(31), "c".repeat(61));
+        assert_eq!(domain_189.len(), 189);
+        let addr_253 = format!("{}a@{domain_189}", "é".repeat(31));
+        let addr_254 = format!("{}@{domain_189}", "é".repeat(32));
+        let addr_254_with_period = format!("{addr_254}.");
+        let addr_255 = format!("{}@{domain_189}c", "é".repeat(32));
+        // 251/252/253/254-byte multibyte domains with 1-byte and 2-byte local parts
+        let domain_251 = format!(
+            "a{}.b{}.c{}.d{}.com",
+            "é".repeat(30),
+            "ñ".repeat(30),
+            "ü".repeat(30),
+            "ö".repeat(30)
+        );
+        let domain_252 = format!(
+            "ab{}.b{}.c{}.d{}.com",
+            "é".repeat(30),
+            "ñ".repeat(30),
+            "ü".repeat(30),
+            "ö".repeat(30)
+        );
+        let domain_253 = format!(
+            "ab{}.bc{}.c{}.d{}.com",
+            "é".repeat(30),
+            "ñ".repeat(30),
+            "ü".repeat(30),
+            "ö".repeat(30)
+        );
+        let domain_254 = format!(
+            "ab{}.bc{}.cd{}.d{}.com",
+            "é".repeat(30),
+            "ñ".repeat(30),
+            "ü".repeat(30),
+            "ö".repeat(30)
+        );
+        assert_eq!(domain_251.len(), 251);
+        assert_eq!(domain_252.len(), 252);
+        assert_eq!(domain_253.len(), 253);
+        assert_eq!(domain_254.len(), 254);
+        let n_local_addr_254 = format!("ñ@{domain_251}");
+        let n_local_addr_255 = format!("ñ@{domain_252}");
+        let a_local_addr_254 = format!("a@{domain_252}");
+        let a_local_addr_255 = format!("a@{domain_253}");
+        let overlong_domain = format!("a@{domain_254}");
+        assert_eq!(addr_253.len(), 253);
+        assert_eq!(addr_254.len(), 254);
+        assert_eq!(addr_255.len(), 255);
+        assert_eq!(n_local_addr_254.len(), 254);
+        assert_eq!(n_local_addr_255.len(), 255);
+        assert_eq!(a_local_addr_254.len(), 254);
+        assert_eq!(a_local_addr_255.len(), 255);
+
+        for valid in [&addr_253, &addr_254, &n_local_addr_254, &a_local_addr_254] {
+            let actual: Vec<(usize, usize, Option<&str>)> = find_email_candidates(valid)
+                .map(|span| (span.start(), span.end(), span.slice(valid)))
+                .collect();
+            assert_eq!(actual, vec![(0, valid.len(), Some(valid.as_str()))]);
+        }
+        let trailing_period_actual: Vec<(usize, usize, Option<&str>)> =
+            find_email_candidates(&addr_254_with_period)
+                .map(|span| (span.start(), span.end(), span.slice(&addr_254_with_period)))
+                .collect();
+        assert_eq!(
+            trailing_period_actual,
+            vec![(0, addr_254.len(), Some(addr_254.as_str()))]
+        );
+
+        let scanner = Scanner::builder().register(EmailDetector).build()?;
+        for rejected in [
+            &local_65_prefix_ascii,
+            &local_65_suffix_ascii,
+            &local_65_mid_codepoint,
+            &local_66_mid_codepoint,
+            &local_65_three_byte,
+            &local_66_two_byte,
+            &label_64,
+            &label_64_mixed,
+            &label_64_three_byte,
+            &addr_255,
+            &n_local_addr_255,
+            &a_local_addr_255,
+            &overlong_domain,
+        ] {
+            assert_eq!(
+                find_email_candidates(rejected).count(),
+                0,
+                "unexpected candidate for len={} input",
+                rejected.len()
+            );
+            let report = scanner.scan(rejected)?;
+            assert!(report.is_complete());
+            assert!(report.findings().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn email_detector_enforces_unicode_candidate_budgets_at_zero_and_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let zero_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(0, 10))
+            .register(EmailDetector)
+            .build()?;
+        for input in ["josé@example.com", "ñ@é.example.org"] {
+            let report = zero_scanner.scan(input)?;
+            assert_eq!(
+                report.status(),
+                ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted),
+                "input: {input:?}"
+            );
+            assert_eq!(report.candidates_evaluated(), 0);
+            assert!(report.findings().is_empty());
+        }
+
+        let one_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(1, 10))
+            .register(EmailDetector)
+            .build()?;
+
+        let single = one_scanner.scan("ñ@é.example.org")?;
+        assert!(single.is_complete());
+        assert_eq!(single.candidates_evaluated(), 1);
+        assert_eq!(single.findings().len(), 1);
+        assert_eq!(
+            single.findings()[0].span().slice("ñ@é.example.org"),
+            Some("ñ@é.example.org")
+        );
+
+        let two_valid = "josé@example.com info@españa.example";
+        let report_two = one_scanner.scan(two_valid)?;
+        assert_eq!(
+            report_two.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(report_two.candidates_evaluated(), 1);
+        assert_eq!(report_two.findings().len(), 1);
+        assert_eq!(
+            report_two.findings()[0].span().slice(two_valid),
+            Some("josé@example.com")
+        );
+
+        for leading_invalid in [
+            "mªjose@example.org josé@example.com",
+            "josé@españa info@españa.example",
+        ] {
+            let report = one_scanner.scan(leading_invalid)?;
+            assert_eq!(
+                report.status(),
+                ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted),
+                "input: {leading_invalid:?}"
+            );
+            assert_eq!(report.candidates_evaluated(), 1);
+            assert!(report.findings().is_empty());
         }
         Ok(())
     }

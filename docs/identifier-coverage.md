@@ -2,7 +2,7 @@
 
 ## Scope and baseline
 
-This document describes the Spanish tax identifiers and NUSS detected by `veilrag scan`. The DNI and NIE fixtures characterize the behavior at `2b7820b5`. T08 adds source-backed synthetic fixtures for entity NIF/CIF and the numeric forms of personal NIF K/L/M.
+This document describes the Spanish tax identifiers, NUSS, and the Spanish phone and email detector enhancements reported by `veilrag scan`. The DNI and NIE fixtures characterize the behavior at `2b7820b5`. T08 adds source-backed synthetic fixtures for entity NIF/CIF and the numeric forms of personal NIF K/L/M.
 
 The source specifications for the frozen contract are the [Eustat control specification](https://www.eustat.eus/documentos/datos/CT_fusion_cas.pdf#page=25), the [AEAT identifier specification](https://www.caib.es/sites/civitasmanualsisuport/f/41519#page=9), and [RD 1065/2007, arts. 19–20](https://www.boe.es/buscar/act.php?id=BOE-A-2007-15984#a19), as recorded in the [T08 task report](t08-task-report.md).
 
@@ -38,7 +38,7 @@ The accepted control form depends on the entity prefix:
 
 **Scanner compatibility versus the strict published entity table.** The either-form rule for `C`, `D`, `F`, `G`, `J`, `U`, and `V` is the explicit T08 scanner compatibility policy. The corresponding strict published entity classification uses numeric controls for that group. Accepting the matching alphabetic control for those seven prefixes is therefore an intentional scanner compatibility extension, not a claim that the strict published entity table permits alphabetic controls for them. The fixtures freeze both accepted forms for that group. Conversely, `A`/`B`/`E`/`H` accept only the numeric form, and `N`/`P`/`Q`/`R`/`S`/`W` accept only the alphabetic form; a matching control character in the wrong form is rejected, as is a correct-form control with the wrong mod-10 value.
 
-The frozen CIF labels use compact uppercase tokens only. Lowercase CIF tokens and hyphenated CIF forms are not part of this label contract. Token boundaries, Unicode neighbor handling, and raw-byte offsets follow the same scanner boundary rules documented for DNI and NIE below.
+The frozen T08 CIF labels use compact uppercase tokens only; lowercase CIF tokens and hyphenated CIF forms are not part of that T08 label contract (the detector still accepts ASCII case-insensitive and optional-hyphen forms, and Issue #40 adds attached-`ES` hyphenated fixtures). Token boundaries, Unicode neighbor handling, and raw-byte offsets follow the same scanner boundary rules documented for DNI and NIE below.
 
 ### Personal NIF K/L/M rules
 
@@ -53,6 +53,30 @@ The check letter uses the personal mod-23 table `TRWAGMYFPDXBNJZSQVHLCKE[number 
 `nuss` has severity `high`. It accepts twelve ASCII digits in compact form or as groups of two, eight, and two digits. A single space, hyphen, or slash can separate each pair of groups. It uses the TGSS code table and the short- and long-serial mod-97 rules documented in the [T08 task report](t08-task-report.md).
 
 An ASCII space can separate a grouped NUSS from another complete identifier or multi-digit number. A single ASCII digit immediately outside a grouped token, separated by one space, is treated as an ambiguous extension unless it carries an [ordinal indicator](#token-boundaries-and-unicode-normalization), as in `2ª`. The detector also protects against nearby digit chains joined by punctuation or nonbreaking grouping spaces.
+
+## Detector enhancements (Issues #39, #40, #41)
+
+### Spanish phone numbers (`es_phone`, Issue #39)
+
+`es_phone` keeps its `medium` severity and adds bare `34` prefixes, URI-wrapped forms, and parenthesized 2- or 3-digit Spanish area codes to the existing local and international forms.
+
+- Accepted examples include `34612345678`, `34 612 345 678`, `34-612-345-678`, `tel:34612345678`, `https://wa.me/34612345678`, `(91) 234 56 78`, `(912) 345 678`, `(81) 234 56 78`, and `(812) 345 678`.
+- Reported spans include an attached `34` or the parenthesized area code `(area)` and exclude URI syntax such as `tel:` and `https://wa.me/`. For example, `tel:34612345678` reports `[4, 15)` and `(91) 234 56 78` reports `[0, 14)`.
+- Rejected forms include a bare `34` followed by a nonbreaking space (`34\u{00A0}612 345 678`), 10- and 12-digit near misses, `(612) 345 678`, `(0) 912 345 678`, `+34 (0) 912 345 678`, foreign-prefixed parenthesized forms such as `+33 (91) 234 56 78` and `0033 (912) 345 678`, dotted grouping `(91).234.56.78`, and overlong `(91) 234 56 78 90`.
+
+**Bare-`34` false-positive tradeoff.** Spanish phone numbers carry no check digit, so an attached bare `34` prefix cannot be checksum-validated. Accepting `34` as a prefix (including compact `34612345678` and space/hyphen-grouped forms) intentionally trades a bounded false-positive risk for recall: an 11-digit numeric run beginning with `34` whose remaining nine digits form a syntactically valid Spanish NSN can be reported even when it was not intended as a phone number. The detector still requires the exact nine-digit NSN shape, rejects nonbreaking-space separation after bare `34`, and relies on token boundaries to avoid matching inside longer digit runs; it does not claim check-digit validation for phones.
+
+### Attached `ES` VAT prefix (`cif`, `dni`, `nie`, `nif`, Issue #40)
+
+Entity `cif`, `dni`, `nie`, and personal `nif` accept an attached ASCII case-insensitive `ES` VAT prefix immediately before the identifier. The reported span includes the attached `ES`: `ESA12345674` is `cif` at `[0, 11)`, `es12345678Z` is `dni` at `[0, 11)`, `EsX1234567L` is `nie` at `[0, 11)`, and `eSK1234567L` is `nif` at `[0, 11)`. Hyphenated identifier variants with an attached prefix are included too, such as `ESA-1234567-4`, `ES12345678-Z`, `ESX-1234567-L`, and `ESK-1234567-L`.
+
+A separated prefix is not part of the finding. `ES 12345678Z` and `ES-12345678Z` report only the inner DNI span `[3, 12)` (`12345678Z`). Embedded runs (`XESA12345674`, `ESESA12345674`, `FRA12345674`), bad checksums, and attached alphanumeric suffixes are rejected without reporting a partial inner identifier. The compact Spanish IBAN `ES9121000418450200051332` produces only one `iban` finding at `[0, 24)`, never an additional `cif`, `dni`, `nie`, or `nif` finding.
+
+### Unicode email letters (`email`, Issue #41)
+
+`email` accepts Unicode letters in the local part and in non-final domain labels, including precomposed accented letters and non-Latin scripts. Accepted examples include `josé@example.org`, `ana.muñoz@example.org`, `info@españa.example`, `café'test@example.org`, `niña@año.example.org`, `ñ@é.example.org`, `δοκιμή@παράδειγμα.example`, and `用户@例子.example`. Spans are original UTF-8 raw-byte offsets, and trailing sentence punctuation is excluded: `josé@example.org.` reports `[0, 17)` and `(josé@example.org),` reports `[1, 18)`.
+
+The TLD/final domain label is restricted to ASCII letters: `alice@example.comé` and `alice@example.é` are rejected, while non-ASCII letters remain allowed in non-final labels such as `españa` in `info@españa.example`. Non-ASCII digits are not letters and are rejected in local parts and domain labels (for example Arabic-Indic `١٢٣` and fullwidth `１２３`). Existing exclusions remain in force: NFD combining marks such as `ali\u{0301}ce@example.com` are rejected per Issue #19, and ordinal indicators are excluded per Issue #37, so `mªjose@example.org` does not report the suffix `jose@example.org`. No Unicode normalization or non-ASCII case folding is performed.
 
 ## Current boundary, Unicode, and overlap behavior
 
@@ -82,6 +106,8 @@ The same cross-detector rule applies when a personal NIF shares its final letter
 ## Fixture and expectation conventions
 
 Fixtures live in `tests/corpus/t08-identifiers/` for DNI, NIE, and entity NIF/CIF, and in `tests/corpus/nif/` for personal NIF K/L/M. Each fixture is one file named `<fixture id>.txt`. Each current fixture is a single line with no trailing newline and no CR or LF byte. Repository `.gitattributes` already pins `tests/corpus/**` to LF if future fixtures add line breaks. All fixture content is synthetic UTF-8.
+
+Detector-enhancement fixtures for Issues #39, #40, and #41 live in `tests/corpus/detector-enhancements/` with expectations in `tests/corpus/expected-results/detector-enhancements.json` (`corpus_version` `0.1.0-dev`). Those six fixtures are LF-terminated UTF-8 text with one synthetic case per line; the manifest uses the same schema, canonical finding order, and raw-byte offsets into the complete file.
 
 Expectations live outside the scanned fixture directories in `tests/corpus/expected-results/t08-identifiers.json` for DNI/NIE/CIF and `tests/corpus/expected-results/nif.json` for personal K/L/M. Both files use the same schema and field conventions as the existing corpus expectation files:
 
@@ -148,3 +174,16 @@ Raw content in the tables below uses `\u{0301}` to show U+0301 visibly; the fixt
 | `nif_unicode_nfd_separated` | `cafe\u{0301} K1234567L` (bytes `65 CC 81` for the decomposed neighbor) | `[7, 16)` `nif` -> `K1234567L` | NFD equivalent separated by a space; raw start is byte 7. |
 | `nif_unicode_nfc_attached` | `caféK1234567L K1234567Lé` | None | Attached NFC alphanumeric neighbors block both left and right candidate boundaries. |
 | `nif_unicode_nfd_attached` | `cafe\u{0301}K1234567L K1234567L\u{0301}` (bytes `CC 81` are the U+0301 marks) | `[6, 15)` `nif` -> `K1234567L`; `[16, 25)` `nif` -> `K1234567L` | Attached NFD combining-mark neighbors are eligible under current boundary behavior; raw byte offsets reflect the original bytes. |
+
+### Detector enhancement fixtures (Issues #39, #40, #41)
+
+`tests/corpus/expected-results/detector-enhancements.json` labels these six LF-terminated fixtures. Offsets are raw UTF-8 byte offsets into the complete file, so line breaks shift subsequent findings.
+
+| Fixture ID | Path | Expected findings (`[start, end)` detector -> slice) | Characterization |
+| --- | --- | --- | --- |
+| `issue_39_phone_positive` | `tests/corpus/detector-enhancements/phone_positive.txt` | Nine `es_phone` spans: `[0, 11)` `34612345678`; `[12, 26)` `34 612 345 678`; `[27, 41)` `34-612-345-678`; `[46, 57)` `34612345678`; `[72, 83)` `34612345678`; `[84, 98)` `(91) 234 56 78`; `[99, 112)` `(912) 345 678`; `[113, 127)` `(81) 234 56 78`; `[128, 141)` `(812) 345 678` | Bare `34`, URI-wrapped, and parenthesized area-code positives; spans include `34` or `(area)` and exclude `tel:`/`https://wa.me/`. |
+| `issue_39_phone_negative` | `tests/corpus/detector-enhancements/phone_negative.txt` | None | NBSP after bare `34`, 10/12-digit near misses, invalid parenthesized/mobile/zero area codes, foreign prefixes, dotted grouping, and overlong parenthesized forms. |
+| `issue_40_vat_positive` | `tests/corpus/detector-enhancements/vat_positive.txt` | Ten spans: `[0, 11)` `cif` -> `ESA12345674`; `[12, 23)` `dni` -> `es12345678Z`; `[24, 35)` `nie` -> `EsX1234567L`; `[36, 47)` `nif` -> `eSK1234567L`; `[48, 61)` `cif` -> `ESA-1234567-4`; `[62, 74)` `dni` -> `ES12345678-Z`; `[75, 88)` `nie` -> `ESX-1234567-L`; `[89, 102)` `nif` -> `ESK-1234567-L`; `[106, 115)` `dni` -> `12345678Z`; `[119, 128)` `dni` -> `12345678Z` | Attached case-insensitive `ES` included for all four families plus hyphenated variants; separated `ES ` and `ES-` report only the inner DNI span. |
+| `issue_40_vat_negative` | `tests/corpus/detector-enhancements/vat_negative.txt` | None | Embedded runs (`XESA...`, `ESESA...`, `FRA...`), bad checksums, and attached alphanumeric suffixes produce no findings. |
+| `issue_41_email_positive` | `tests/corpus/detector-enhancements/email_positive.txt` | Ten `email` spans: `[0, 17)` `josé@example.org`; `[18, 40)` `ana.muñoz@example.org`; `[41, 61)` `info@españa.example`; `[62, 84)` `café'test@example.org`; `[85, 107)` `niña@año.example.org`; `[108, 125)` `ñ@é.example.org`; `[126, 167)` `δοκιμή@παράδειγμα.example`; `[168, 189)` `用户@例子.example`; `[190, 207)` `josé@example.org`; `[210, 227)` `josé@example.org` | Unicode letters in local and non-final domain labels, Latin and non-Latin scripts; trailing period/parentheses/comma excluded. |
+| `issue_41_email_negative` | `tests/corpus/detector-enhancements/email_negative.txt` | None | Non-ASCII trailing/final labels (`comé`, `.é`), ordinal indicator `mªjose@example.org`, NFD combining mark `ali\u{0301}ce@example.com`, and non-ASCII Arabic-Indic/fullwidth digits. |

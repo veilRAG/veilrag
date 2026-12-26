@@ -26,6 +26,15 @@ pub(crate) const fn mod23_letter(number: u32) -> char {
     MOD23_TABLE[(number % 23) as usize] as char
 }
 
+/// Returns the byte length (`2`) of an optional attached ASCII `ES` VAT prefix
+/// (`ES`, `es`, `Es`, `eS`) at the start of `bytes`, or `0` when absent.
+const fn es_vat_prefix_len(bytes: &[u8]) -> usize {
+    match bytes {
+        [b'E' | b'e', b'S' | b's', ..] => 2,
+        _ => 0,
+    }
+}
+
 /// Parses a slice of ASCII decimal digits into `u32`, returning `None` if any
 /// byte is not an ASCII digit or on arithmetic overflow.
 pub(crate) fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
@@ -41,13 +50,31 @@ pub(crate) fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AlnumRunStarts, has_valid_right_boundary, mod23_letter, parse_ascii_digits};
+    use super::{
+        AlnumRunStarts, es_vat_prefix_len, has_valid_right_boundary, mod23_letter,
+        parse_ascii_digits,
+    };
 
     #[test]
     fn helpers_handle_boundaries_overflow_and_unicode_runs() {
         assert_eq!(mod23_letter(0), 'T');
         assert_eq!(mod23_letter(22), 'E');
         assert_eq!(mod23_letter(23), 'T');
+
+        for prefixed in [b"ES123".as_slice(), b"es123", b"Es123", b"eS123", b"ES"] {
+            assert_eq!(es_vat_prefix_len(prefixed), 2);
+        }
+        for unprefixed in [
+            b"".as_slice(),
+            b"E",
+            b"E12345674",
+            b"E-S",
+            b"FR12345674",
+            b"XES12345678Z",
+            "\u{0415}S12345678Z".as_bytes(),
+        ] {
+            assert_eq!(es_vat_prefix_len(unprefixed), 0);
+        }
 
         assert_eq!(parse_ascii_digits(b"00123456"), Some(123_456));
         assert_eq!(parse_ascii_digits(b"12a4"), None);
@@ -64,5 +91,60 @@ mod tests {
 
         let starts: Vec<usize> = AlnumRunStarts::new("Café_123-😀A").collect();
         assert_eq!(starts, vec![0, 6, 14]);
+    }
+
+    #[test]
+    fn es_vat_prefix_cross_detector_safety_with_spanish_iban()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{CifDetector, DniDetector, NieDetector, NifDetector};
+        use crate::detectors::common::IbanDetector;
+        use crate::scanner::Scanner;
+
+        let scanner = Scanner::builder()
+            .register(CifDetector)
+            .register(DniDetector)
+            .register(NieDetector)
+            .register(NifDetector)
+            .register(IbanDetector)
+            .build()?;
+
+        // Compact, spaced, and hyphenated Spanish IBANs must produce ONLY iban findings.
+        for iban in [
+            "ES9121000418450200051332",
+            "ES91 2100 0418 4502 0005 1332",
+            "ES91-2100-0418-4502-0005-1332",
+        ] {
+            let report = scanner.scan(iban)?;
+            assert!(report.is_complete(), "iban={iban:?}");
+            let findings: Vec<(&str, Option<&str>)> = report
+                .findings()
+                .iter()
+                .map(|finding| (finding.detector_id().as_str(), finding.span().slice(iban)))
+                .collect();
+            assert_eq!(findings, vec![("iban", Some(iban))], "iban={iban:?}");
+        }
+
+        // Combined document with attached ES, separated ES, and compact IBAN.
+        let mixed = "VAT ESA12345674 ES12345678Z esX1234567L eSK1234567L ES 12345678Z ES-A12345674 IBAN ES9121000418450200051332";
+        let report = scanner.scan(mixed)?;
+        assert!(report.is_complete());
+        let actual: Vec<(&str, Option<&str>)> = report
+            .findings()
+            .iter()
+            .map(|finding| (finding.detector_id().as_str(), finding.span().slice(mixed)))
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                ("cif", Some("ESA12345674")),
+                ("dni", Some("ES12345678Z")),
+                ("nie", Some("esX1234567L")),
+                ("nif", Some("eSK1234567L")),
+                ("dni", Some("12345678Z")),
+                ("cif", Some("A12345674")),
+                ("iban", Some("ES9121000418450200051332")),
+            ]
+        );
+        Ok(())
     }
 }
