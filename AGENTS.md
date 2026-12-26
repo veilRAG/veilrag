@@ -12,6 +12,12 @@ Prefer GPT-6.2 Sol at low effort for routine coordination. Preserve the user's a
 
 Before dispatch, read the [assignment rules](docs/agent-assignments.md), [workflow](docs/development-workflow.md), [checklist](docs/v0.1.0-checklist.md), [testing strategy](docs/testing-strategy.md) and [task template](docs/task-template.md). Apply the linked model, effort, risk, candidate, reuse and fallback rules to every implementation. Honor explicit user overrides.
 
+## Temporary Astra implementation on 2026-12-26 (UTC)
+
+Keep DeepSeek as lead implementer. Once per feature, the planner may assign a fresh Codex GPT-6.3 Astra agent at medium effort one small, independent low- or medium-risk subtask and its tests in parallel with DeepSeek. Astra replaces DeepSeek only for that subtask. Skip this exception if there is no natural split. Preserve candidate counts, competitions and all usual review assignments.
+
+At dispatch, require at least 60% remaining in both the five-hour and weekly Codex allowances. Use the usual assignments if quota is unknown, the second weekly reset has occurred or it is 2026-12-27 00:00 UTC or later. If Astra hits a limit, hand off the work once to a fresh DeepSeek implementer at the usual effort. Keep follow-up fixes with DeepSeek.
+
 ## Efficient use of agents and context
 
 - Aim for one consolidated Astra plan. Bundle open product questions and collect the architecture findings before requesting any necessary revision. Use an agreed plan directly. Send only the affected decisions and new constraints back to the planner for binding revisions or technical escalations.
