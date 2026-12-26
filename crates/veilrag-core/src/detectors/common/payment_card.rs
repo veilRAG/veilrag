@@ -2,7 +2,10 @@
 
 use super::iban::{IBAN_MAX_RAW_LEN, find_iban_candidates, iban_mod97_is_valid, is_grouping_space};
 use crate::detector::{Detector, ScanContext, ScanStop};
-use crate::detectors::boundary::{has_valid_left_boundary, has_valid_right_boundary};
+use crate::detectors::boundary::{
+    follows_ordinal_indicator, has_valid_left_boundary, has_valid_right_boundary,
+    precedes_ordinal_indicator, precedes_ordinal_number,
+};
 use crate::finding::{DetectorId, Severity};
 use crate::span::Span;
 
@@ -18,6 +21,10 @@ const MIN_FIRST_GROUP_LEN: usize = 4;
 const MIN_OVERLONG_PARTITION_DIGITS: usize = PAYMENT_CARD_MIN_LEN * 2;
 const MAX_EDGE_OFFSET_COUNT: usize = MAX_GROUPED_GROUPS - MIN_GROUPED_GROUPS + 1;
 const MAX_LEFT_CHAIN_SCAN: usize = 32;
+
+/// Longest number read as an ordinal (`2ª`, `123º`) rather than as a card group
+/// that an ordinal indicator touches.
+const MAX_ORDINAL_NUMBER_LEN: usize = 3;
 
 /// Trailing bytes needed to reproduce IBAN right-boundary and overlong-tail
 /// checks at the end of a bounded overlap window.
@@ -67,6 +74,10 @@ const IBAN_WINDOW_TRAILING_CONTEXT: usize = 16;
 /// emitted spans and prior findings are preserved. Existing decimal, Unicode,
 /// alphanumeric-prefix, mixed-separator, and complete mod-97-valid IBAN overlap
 /// guards reject invalid spans before Luhn validation.
+///
+/// Ordinal indicators delimit a chain. An ordinal number (`2ª`) never joins one,
+/// and the number after an indicator (`nº1234`) opens one only when the groups
+/// that follow it are not a candidate on their own.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PaymentCardDetector;
 
@@ -765,8 +776,12 @@ fn next_token(input: &str, cursor: &mut usize) -> Option<NextItem> {
         }
 
         // Preserve alphanumeric prefixes like `INV12 4532...` or `ID1-4532-...`
-        // by skipping only the attached digit tail.
-        if !has_valid_left_boundary(input, start) {
+        // by skipping only the attached digit tail. After an ordinal indicator,
+        // `nº1234 4532...` is skipped too, but `Nº4532...` opens the card.
+        if !has_valid_left_boundary(input, start)
+            || (follows_ordinal_indicator(input, start)
+                && !opens_grouped_candidate(input, start, run_end))
+        {
             *cursor = run_end;
             continue;
         }
@@ -862,6 +877,30 @@ fn digit_run_end(bytes: &[u8], start: usize) -> usize {
     cursor
 }
 
+/// Returns whether the digit run at `start` is the first group of a candidate
+/// and the groups after it are not a candidate on their own.
+fn opens_grouped_candidate(input: &str, start: usize, run_end: usize) -> bool {
+    let next_start = run_end + 1;
+    let next_end = digit_run_end(input.as_bytes(), next_start);
+    is_grouped_candidate(input, start, run_end)
+        && !is_grouped_candidate(input, next_start, next_end)
+}
+
+fn is_grouped_candidate(input: &str, start: usize, first_end: usize) -> bool {
+    match input.as_bytes().get(first_end) {
+        Some(b'-') => scan_hyphen_chain(input, start, first_end).1.is_some(),
+        Some(b' ') => !matches!(
+            scan_space_chain(input, start, first_end),
+            SpaceChainOutcome::Skip(_)
+        ),
+        _ => false,
+    }
+}
+
+fn is_ordinal_number(input: &str, start: usize, end: usize) -> bool {
+    end - start <= MAX_ORDINAL_NUMBER_LEN && precedes_ordinal_indicator(input, end)
+}
+
 fn scan_hyphen_chain(input: &str, start: usize, first_end: usize) -> (usize, Option<Span>) {
     let bytes = input.as_bytes();
     let first_len = first_end - start;
@@ -877,6 +916,9 @@ fn scan_hyphen_chain(input: &str, start: usize, first_end: usize) -> (usize, Opt
     {
         let group_start = cursor + 1;
         let group_end = digit_run_end(bytes, group_start);
+        if is_ordinal_number(input, group_start, group_end) {
+            break;
+        }
         digits = digits.saturating_add(group_end - group_start);
         groups = groups.saturating_add(1);
         cursor = group_end;
@@ -916,6 +958,10 @@ fn scan_space_chain(input: &str, first_start: usize, first_end: usize) -> SpaceC
             break;
         }
         let group_end = digit_run_end(bytes, group_start);
+        if is_ordinal_number(input, group_start, group_end) {
+            stopped_at_independent = true;
+            break;
+        }
         let group_len = group_end - group_start;
         let completes_slash_card = bytes.get(group_end) == Some(&b'/')
             && first_eligible
@@ -1529,6 +1575,9 @@ fn left_separator_guard(input: &str, start: usize) -> Option<u8> {
 }
 
 fn right_separator_guard(input: &str, end: usize) -> Option<u8> {
+    if precedes_ordinal_number(input, end) {
+        return None;
+    }
     let mut chars = input.get(end..)?.chars();
     let separator = match chars.next()? {
         ' ' | '\u{00A0}' | '\u{202F}' => b' ',
