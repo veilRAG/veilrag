@@ -4,7 +4,7 @@
 mod common;
 
 use std::error::Error;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 
 use common::{RunOutput, Summary, TempDir, assert_bytes_unchanged, run_veilrag, workspace_fixture};
 
@@ -17,6 +17,19 @@ fn assert_result(
     assert_eq!(output.code, Some(expected_code), "unexpected exit code");
     assert_eq!(output.stderr, expected_stderr, "unexpected stderr");
     assert_eq!(output.stdout, expected_stdout, "unexpected stdout");
+}
+
+fn assert_output_private(output: &RunOutput, markers: &[&str]) {
+    for (index, marker) in markers.iter().enumerate() {
+        assert!(
+            !output.stdout.contains(marker),
+            "stdout disclosed marker index={index}"
+        );
+        assert!(
+            !output.stderr.contains(marker),
+            "stderr disclosed marker index={index}"
+        );
+    }
 }
 
 fn static_usage() -> Result<String, Box<dyn Error>> {
@@ -176,6 +189,262 @@ fn scan_invalid_root_prints_fixed_error_and_exits_two() -> Result<(), Box<dyn Er
     let missing = temp.join("missing-root");
     let output = run_veilrag([OsStr::new("scan"), missing.as_os_str()], None)?;
     assert_result(&output, "", 2, "Error: invalid scan root.\n");
+    Ok(())
+}
+
+#[test]
+fn scan_ordinary_directory_root_spellings_and_relative_paths_preserve_inputs()
+-> Result<(), Box<dyn Error>> {
+    const PARENT_MARKER: &str = "SYNTH_ROOT_VARIANT_PARENT";
+    const FILENAME_MARKER: &str = "SYNTH_ROOT_FILENAME";
+    const ALPHA_MARKER: &str = "SYNTH_ROOT_ALPHA_CONTENT";
+    const BETA_MARKER: &str = "SYNTH_ROOT_BETA_CONTENT";
+    let temp = TempDir::new("root-variants")?;
+    let parent = temp.create_dir(PARENT_MARKER)?;
+    let root = parent.join("root");
+    let alpha_bytes = b"ID 12345678Z\nSYNTH_ROOT_ALPHA_CONTENT";
+    let beta_bytes = b"ID 00123456S\nSYNTH_ROOT_BETA_CONTENT";
+    let alpha = temp.write(
+        &format!("{PARENT_MARKER}/root/{FILENAME_MARKER}_alpha.txt"),
+        alpha_bytes,
+    )?;
+    let beta = temp.write(
+        &format!("{PARENT_MARKER}/root/nested/{FILENAME_MARKER}_beta.txt"),
+        beta_bytes,
+    )?;
+    let expected = Summary {
+        discovered: 2,
+        analyzed: 2,
+        dni: 2,
+        total: 2,
+        ..Summary::complete()
+    }
+    .render();
+    let sep = std::path::MAIN_SEPARATOR;
+    let relative = format!("{PARENT_MARKER}{sep}root");
+    let repeated = {
+        #[cfg(unix)]
+        {
+            Some((
+                "repeated-separator",
+                OsString::from(format!("{relative}//")),
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    };
+    let variants = [
+        ("absolute", root.into_os_string()),
+        ("relative", OsString::from(relative.clone())),
+        (
+            "trailing-separator",
+            OsString::from(format!("{relative}{sep}")),
+        ),
+        ("dot-component", OsString::from(format!("{relative}{sep}."))),
+        (
+            "child-parent",
+            OsString::from(format!("{relative}{sep}nested{sep}..")),
+        ),
+        (
+            "parent-roundtrip",
+            OsString::from(format!("{relative}{sep}..{sep}root")),
+        ),
+    ]
+    .into_iter()
+    .chain(repeated);
+    let markers = [
+        PARENT_MARKER,
+        FILENAME_MARKER,
+        ALPHA_MARKER,
+        BETA_MARKER,
+        "12345678Z",
+        "00123456S",
+    ];
+    for (case_id, variant) in variants {
+        let output = run_veilrag([OsString::from("scan"), variant], Some(temp.path()))?;
+        assert_eq!(output.code, Some(0), "unexpected exit code case={case_id}");
+        assert_eq!(output.stderr, "", "unexpected stderr case={case_id}");
+        assert_eq!(output.stdout, expected, "unexpected stdout case={case_id}");
+        assert_output_private(&output, &markers);
+        assert_bytes_unchanged("root_variant_alpha", &alpha, alpha_bytes)?;
+        assert_bytes_unchanged("root_variant_beta", &beta, beta_bytes)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn scan_root_paths_keep_real_filesystem_semantics_and_exit_two_path_free()
+-> Result<(), Box<dyn Error>> {
+    const PARENT_MARKER: &str = "SYNTH_FILE_ROOT_PARENT";
+    const FILENAME_MARKER: &str = "SYNTH_FILE_ROOT_NAME";
+    const CONTENT_MARKER: &str = "SYNTH_FILE_ROOT_CONTENT";
+    let temp = TempDir::new("root-semantics")?;
+    let parent = temp.create_dir(PARENT_MARKER)?;
+    let root = parent.join("root");
+    let bytes = b"ID 12345678Z\nSYNTH_FILE_ROOT_CONTENT";
+    let file = temp.write(
+        &format!("{PARENT_MARKER}/root/{FILENAME_MARKER}.txt"),
+        bytes,
+    )?;
+    let markers = [PARENT_MARKER, FILENAME_MARKER, CONTENT_MARKER, "12345678Z"];
+    let expected = Summary {
+        discovered: 1,
+        analyzed: 1,
+        dni: 1,
+        total: 1,
+        ..Summary::complete()
+    }
+    .render();
+    let output = run_veilrag([OsStr::new("scan"), file.as_os_str()], None)?;
+    assert_result(&output, &expected, 0, "");
+    assert_output_private(&output, &markers);
+    assert_bytes_unchanged("file_root_valid", &file, bytes)?;
+
+    let mut trailing = file.as_os_str().to_os_string();
+    trailing.push(std::path::MAIN_SEPARATOR.to_string());
+    let invalid = [
+        ("trailing-separator", std::path::PathBuf::from(trailing)),
+        ("dot-component", file.join(".")),
+        ("parent-component", file.join("..")),
+        ("child-component", file.join("child.txt")),
+        (
+            "missing-intermediate",
+            root.join("missing")
+                .join("..")
+                .join(format!("{FILENAME_MARKER}.txt")),
+        ),
+        ("missing-directory", root.join("missing").join("..")),
+    ];
+    for (case_id, path) in invalid {
+        let output = run_veilrag([OsStr::new("scan"), path.as_os_str()], None)?;
+        assert_eq!(output.code, Some(2), "unexpected exit code case={case_id}");
+        assert_eq!(
+            output.stderr, "Error: invalid scan root.\n",
+            "unexpected stderr case={case_id}"
+        );
+        assert_eq!(output.stdout, "", "unexpected stdout case={case_id}");
+        assert_output_private(&output, &markers);
+        assert_bytes_unchanged("file_root_invalid", &file, bytes)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_non_utf8_unix_root_names_are_preserved_and_private() -> Result<(), Box<dyn Error>> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    fn non_utf8(bytes: &[u8]) -> OsString {
+        let name = OsString::from_vec(bytes.to_vec());
+        assert!(name.to_str().is_none());
+        name
+    }
+
+    fn sorted_names(path: &std::path::Path) -> Result<Vec<OsString>, Box<dyn Error>> {
+        let mut names: Vec<_> = std::fs::read_dir(path)?
+            .map(|entry| entry.map(|value| value.file_name()))
+            .collect::<Result<Vec<_>, _>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    const PARENT_MARKER: &str = "SYNTH_NON_UTF8_PARENT";
+    let temp = TempDir::new("non-utf8-roots")?;
+    let parent = temp.create_dir(PARENT_MARKER)?;
+    let root_name = non_utf8(b"root_\xFF");
+    let root = parent.join(&root_name);
+    std::fs::create_dir(&root)?;
+    let child_name = non_utf8(b"child_\xFE.txt");
+    let child = root.join(&child_name);
+    let dir_bytes = b"ID 12345678Z\nSYNTH_NON_UTF8_DIR_CONTENT";
+    std::fs::write(&child, dir_bytes)?;
+    let direct_name = non_utf8(b"direct_\xFF.txt");
+    let direct = parent.join(&direct_name);
+    let file_bytes = b"ID 00123456S\nSYNTH_NON_UTF8_FILE_CONTENT";
+    std::fs::write(&direct, file_bytes)?;
+    assert!(root.to_str().is_none());
+    assert!(child.to_str().is_none());
+    assert!(direct.to_str().is_none());
+    let root_names_before = sorted_names(&root)?;
+    let parent_names_before = sorted_names(&parent)?;
+    assert_eq!(root_names_before, vec![child_name]);
+    assert!(parent_names_before.contains(&root_name));
+    assert!(parent_names_before.contains(&direct_name));
+
+    let expected = Summary {
+        discovered: 1,
+        analyzed: 1,
+        dni: 1,
+        total: 1,
+        ..Summary::complete()
+    }
+    .render();
+    let dir_markers = [PARENT_MARKER, "SYNTH_NON_UTF8_DIR_CONTENT", "12345678Z"];
+    let output = run_veilrag([OsStr::new("scan"), root.as_os_str()], None)?;
+    assert_result(&output, &expected, 0, "");
+    assert_output_private(&output, &dir_markers);
+    assert_bytes_unchanged("non_utf8_dir_root", &child, dir_bytes)?;
+    assert_eq!(sorted_names(&root)?, root_names_before);
+    assert_eq!(sorted_names(&parent)?, parent_names_before);
+
+    let file_markers = [
+        PARENT_MARKER,
+        "SYNTH_NON_UTF8_FILE_CONTENT",
+        "00123456S",
+        "12345678Z",
+    ];
+    let output = run_veilrag([OsStr::new("scan"), direct.as_os_str()], None)?;
+    assert_result(&output, &expected, 0, "");
+    assert_output_private(&output, &file_markers);
+    assert_bytes_unchanged("non_utf8_file_root", &direct, file_bytes)?;
+    assert_eq!(sorted_names(&root)?, root_names_before);
+    assert_eq!(sorted_names(&parent)?, parent_names_before);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_static_root_symlinks_are_rejected_with_path_free_exit_two() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+
+    const OUTSIDE_MARKER: &str = "SYNTH_STATIC_OUTSIDE_PARENT";
+    const SECRET_MARKER: &str = "SYNTH_STATIC_SECRET_CONTENT";
+    const DIR_LINK_MARKER: &str = "SYNTH_STATIC_DIR_LINK";
+    const FILE_LINK_MARKER: &str = "SYNTH_STATIC_FILE_LINK";
+    let temp = TempDir::new("static-links")?;
+    let outside = temp.create_dir(OUTSIDE_MARKER)?;
+    let secret_bytes = b"ID 12345678Z\nSYNTH_STATIC_SECRET_CONTENT";
+    let secret = temp.write(&format!("{OUTSIDE_MARKER}/secret.txt"), secret_bytes)?;
+    let dir_link = temp.path().join(DIR_LINK_MARKER);
+    symlink(&outside, &dir_link)?;
+    let file_link = temp.path().join(FILE_LINK_MARKER);
+    symlink(&secret, &file_link)?;
+    let markers = [
+        OUTSIDE_MARKER,
+        SECRET_MARKER,
+        DIR_LINK_MARKER,
+        FILE_LINK_MARKER,
+        "12345678Z",
+    ];
+    for (case_id, link) in [("directory", &dir_link), ("file", &file_link)] {
+        let output = run_veilrag([OsStr::new("scan"), link.as_os_str()], None)?;
+        assert_eq!(output.code, Some(2), "unexpected exit code case={case_id}");
+        assert_eq!(
+            output.stderr, "Error: invalid scan root.\n",
+            "unexpected stderr case={case_id}"
+        );
+        assert_eq!(output.stdout, "", "unexpected stdout case={case_id}");
+        assert_output_private(&output, &markers);
+        assert!(
+            std::fs::symlink_metadata(link)?.file_type().is_symlink(),
+            "symlink changed case={case_id}"
+        );
+    }
+    assert_bytes_unchanged("static_root_symlink_secret", &secret, secret_bytes)?;
+    assert_eq!(std::fs::read_dir(&outside)?.count(), 1);
     Ok(())
 }
 
