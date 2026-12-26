@@ -15,9 +15,11 @@ const EXPECTED_RESULTS_DIR: &str = "tests/corpus/expected-results";
 const DEVELOPMENT_MANIFEST: &str = "development-v1.json";
 const EVALUATION_V1_MANIFEST: &str = "evaluation-v1.json";
 const EVALUATION_V2_MANIFEST: &str = "evaluation-v2.json";
+const EVALUATION_V3_MANIFEST: &str = "evaluation-v3.json";
 const DEVELOPMENT_VERSION: &str = "development-v1";
 const EVALUATION_V1_VERSION: &str = "evaluation-v1";
 const EVALUATION_V2_VERSION: &str = "evaluation-v2";
+const EVALUATION_V3_VERSION: &str = "evaluation-v3";
 const LEGACY_VERSION: &str = "0.1.0-dev";
 
 const EXPECTED_MANIFESTS: &[&str] = &[
@@ -26,6 +28,7 @@ const EXPECTED_MANIFESTS: &[&str] = &[
     "dni.json",
     "evaluation-v1.json",
     "evaluation-v2.json",
+    "evaluation-v3.json",
     "nif.json",
     "t08-acceptance.json",
     "t08-identifiers.json",
@@ -57,6 +60,18 @@ const EVALUATION_V2_LABEL_DIGEST: u64 = 0xC1BC_8C29_FF22_7001;
 /// fixture prefixed by its byte length as an eight-byte big-endian integer.
 /// This pins the archived v1 fixtures independently of the label-only digest.
 const EVALUATION_V1_FIXTURE_BYTES_DIGEST: u64 = 0x3482_8B7A_730E_D445;
+
+/// FNV-1a digest of `evaluation-v2` fixture bytes in manifest order, with each
+/// fixture prefixed by its byte length as an eight-byte big-endian integer.
+/// This pins the frozen v2 fixtures independently of the label-only digest.
+const EVALUATION_V2_FIXTURE_BYTES_DIGEST: u64 = 0x1D3D_A639_DE28_30C5;
+
+/// FNV-1a digest of the frozen `evaluation-v3.json` fixture IDs and label list.
+const EVALUATION_V3_LABEL_DIGEST: u64 = 0x8C08_A802_64E9_DEC3;
+
+/// FNV-1a digest of `evaluation-v3` fixture bytes in manifest order, with each
+/// fixture prefixed by its byte length as an eight-byte big-endian integer.
+const EVALUATION_V3_FIXTURE_BYTES_DIGEST: u64 = 0xAF49_5E62_D899_3798;
 
 /// The only fixtures allowed to reuse archived `evaluation-v1` content, family
 /// and seed metadata. Each pair maps a v1 ID to its explicit v2 carryover ID.
@@ -243,6 +258,7 @@ fn expected_version_for_manifest(manifest_name: &str) -> Option<&'static str> {
     match manifest_name {
         EVALUATION_V1_MANIFEST => Some(EVALUATION_V1_VERSION),
         EVALUATION_V2_MANIFEST => Some(EVALUATION_V2_VERSION),
+        EVALUATION_V3_MANIFEST => Some(EVALUATION_V3_VERSION),
         DEVELOPMENT_MANIFEST => Some(DEVELOPMENT_VERSION),
         "common.json"
         | "dni.json"
@@ -436,9 +452,26 @@ fn audit_corpus() -> Result<Audit, Box<dyn Error>> {
                     )
                     .into());
                 }
+            } else if manifest_name == EVALUATION_V3_MANIFEST {
+                if !fixture.id.starts_with("eval_v3_")
+                    || !fixture.path.starts_with("tests/corpus/evaluation-v3/")
+                    || !fixture
+                        .provenance
+                        .starts_with("synthetic:t09.1-evaluation-v3-")
+                    || fixture.format != "txt"
+                    || fixture.expected_completeness != "complete"
+                    || !fixture.findings.is_empty()
+                {
+                    return Err(format!(
+                        "evaluation-v3 fixture violates frozen metadata fixture={}",
+                        fixture.id
+                    )
+                    .into());
+                }
             } else if manifest_name == DEVELOPMENT_MANIFEST {
                 if fixture.path.starts_with("tests/corpus/evaluation-v1/")
                     || fixture.path.starts_with("tests/corpus/evaluation-v2/")
+                    || fixture.path.starts_with("tests/corpus/evaluation-v3/")
                     || !fixture
                         .provenance
                         .starts_with("synthetic:t09.1-development-v1-")
@@ -453,6 +486,7 @@ fn audit_corpus() -> Result<Audit, Box<dyn Error>> {
                 }
             } else if fixture.path.starts_with("tests/corpus/evaluation-v1/")
                 || fixture.path.starts_with("tests/corpus/evaluation-v2/")
+                || fixture.path.starts_with("tests/corpus/evaluation-v3/")
             {
                 return Err(format!(
                     "development fixture references frozen evaluation path fixture={}",
@@ -682,7 +716,10 @@ fn templates_for_manifest(
 fn development_templates(audit: &Audit) -> Result<Vec<(String, String)>, Box<dyn Error>> {
     let mut templates = Vec::new();
     for manifest_name in audit.manifests.keys() {
-        if manifest_name == EVALUATION_V1_MANIFEST || manifest_name == EVALUATION_V2_MANIFEST {
+        if manifest_name == EVALUATION_V1_MANIFEST
+            || manifest_name == EVALUATION_V2_MANIFEST
+            || manifest_name == EVALUATION_V3_MANIFEST
+        {
             continue;
         }
         templates.extend(templates_for_manifest(audit, manifest_name)?);
@@ -741,6 +778,10 @@ fn t09_1_corpus_inventory_manifests_metadata_labels_and_orphans_are_valid()
         EVALUATION_V2_VERSION
     );
     assert_eq!(
+        audit.manifests[EVALUATION_V3_MANIFEST].corpus_version,
+        EVALUATION_V3_VERSION
+    );
+    assert_eq!(
         audit.manifests[DEVELOPMENT_MANIFEST].corpus_version,
         DEVELOPMENT_VERSION
     );
@@ -777,6 +818,7 @@ fn t09_1_every_detector_has_preferred_matching_and_pure_negative_coverage()
             let audited = fixture_by_id(&audit, fixture_id)?;
             assert_ne!(audited.manifest, EVALUATION_V1_MANIFEST);
             assert_ne!(audited.manifest, EVALUATION_V2_MANIFEST);
+            assert_ne!(audited.manifest, EVALUATION_V3_MANIFEST);
             assert!(
                 audited
                     .fixture
@@ -791,6 +833,7 @@ fn t09_1_every_detector_has_preferred_matching_and_pure_negative_coverage()
             let audited = fixture_by_id(&audit, fixture_id)?;
             assert_ne!(audited.manifest, EVALUATION_V1_MANIFEST);
             assert_ne!(audited.manifest, EVALUATION_V2_MANIFEST);
+            assert_ne!(audited.manifest, EVALUATION_V3_MANIFEST);
             assert!(
                 audited.fixture.findings.is_empty(),
                 "development pure negative has labels detector={} fixture={fixture_id}",
@@ -906,6 +949,11 @@ fn t20_evaluation_v1_bytes_are_pinned_and_v2_carryovers_are_explicit() -> Result
         ordered_fixture_bytes_digest(&audit, EVALUATION_V1_MANIFEST)?,
         EVALUATION_V1_FIXTURE_BYTES_DIGEST,
         "evaluation-v1 fixture bytes changed after freeze; replace with a new independent evaluation set"
+    );
+    assert_eq!(
+        ordered_fixture_bytes_digest(&audit, EVALUATION_V2_MANIFEST)?,
+        EVALUATION_V2_FIXTURE_BYTES_DIGEST,
+        "evaluation-v2 fixture bytes changed after freeze; replace with a new independent evaluation set"
     );
 
     let evaluation_v1 = &audit.manifests[EVALUATION_V1_MANIFEST];
@@ -1035,6 +1083,7 @@ fn t09_1_evaluation_labels_are_frozen_and_independent() -> Result<(), Box<dyn Er
     let audit = audit_corpus()?;
     let evaluation_v1 = &audit.manifests[EVALUATION_V1_MANIFEST];
     let evaluation_v2 = &audit.manifests[EVALUATION_V2_MANIFEST];
+    let evaluation_v3 = &audit.manifests[EVALUATION_V3_MANIFEST];
 
     assert_eq!(
         evaluation_label_digest(evaluation_v1),
@@ -1045,6 +1094,11 @@ fn t09_1_evaluation_labels_are_frozen_and_independent() -> Result<(), Box<dyn Er
         evaluation_label_digest(evaluation_v2),
         EVALUATION_V2_LABEL_DIGEST,
         "evaluation-v2 labels changed after freeze; replace with a new independent evaluation set"
+    );
+    assert_eq!(
+        evaluation_label_digest(evaluation_v3),
+        EVALUATION_V3_LABEL_DIGEST,
+        "evaluation-v3 labels changed after freeze; replace with a new independent evaluation set"
     );
 
     let mut carryover_v2_ids = BTreeSet::new();
@@ -1064,6 +1118,7 @@ fn t09_1_evaluation_labels_are_frozen_and_independent() -> Result<(), Box<dyn Er
     for audited in audit.fixtures.values() {
         let is_structured_manifest = audited.manifest == EVALUATION_V1_MANIFEST
             || audited.manifest == EVALUATION_V2_MANIFEST
+            || audited.manifest == EVALUATION_V3_MANIFEST
             || audited.manifest == DEVELOPMENT_MANIFEST;
         let is_v2_carryover = audited.manifest == EVALUATION_V2_MANIFEST
             && carryover_v2_ids.contains(audited.fixture.id.as_str());
@@ -1105,6 +1160,13 @@ fn t09_1_evaluation_labels_are_frozen_and_independent() -> Result<(), Box<dyn Er
                     .provenance
                     .starts_with("synthetic:t09.1-evaluation-v2-family=")
             );
+        } else if audited.manifest == EVALUATION_V3_MANIFEST {
+            assert!(
+                audited
+                    .fixture
+                    .provenance
+                    .starts_with("synthetic:t09.1-evaluation-v3-family=")
+            );
         } else {
             if audited.manifest == DEVELOPMENT_MANIFEST {
                 assert!(
@@ -1127,6 +1189,7 @@ fn t09_1_evaluation_labels_are_frozen_and_independent() -> Result<(), Box<dyn Er
     let development_templates = development_templates(&audit)?;
     let v1_templates = templates_for_manifest(&audit, EVALUATION_V1_MANIFEST)?;
     let v2_templates = templates_for_manifest(&audit, EVALUATION_V2_MANIFEST)?;
+    let v3_templates = templates_for_manifest(&audit, EVALUATION_V3_MANIFEST)?;
 
     let mut expected_v1_collisions = BTreeSet::new();
     expected_v1_collisions.insert((
@@ -1167,6 +1230,27 @@ fn t09_1_evaluation_labels_are_frozen_and_independent() -> Result<(), Box<dyn Er
         "evaluation-v1 internal template collisions={v1_internal_collisions:?}"
     );
 
+    let v3_development_collisions = template_collisions(&v3_templates, &development_templates);
+    assert!(
+        v3_development_collisions.is_empty(),
+        "evaluation-v3 cross-development template collisions={v3_development_collisions:?}"
+    );
+    let v3_v1_collisions = template_collisions(&v3_templates, &v1_templates);
+    assert!(
+        v3_v1_collisions.is_empty(),
+        "evaluation-v3 reuses archived evaluation-v1 template={v3_v1_collisions:?}"
+    );
+    let v3_v2_collisions = template_collisions(&v3_templates, &v2_templates);
+    assert!(
+        v3_v2_collisions.is_empty(),
+        "evaluation-v3 reuses evaluation-v2 template={v3_v2_collisions:?}"
+    );
+    let v3_internal_collisions = internal_template_collisions(&v3_templates);
+    assert!(
+        v3_internal_collisions.is_empty(),
+        "evaluation-v3 internal template collisions={v3_internal_collisions:?}"
+    );
+
     for (fixture_id, template) in &v2_templates {
         if carryover_v2_ids.contains(fixture_id.as_str()) {
             continue;
@@ -1182,6 +1266,7 @@ fn t09_1_evaluation_labels_are_frozen_and_independent() -> Result<(), Box<dyn Er
     for (version_name, evaluation) in [
         (EVALUATION_V1_VERSION, evaluation_v1),
         (EVALUATION_V2_VERSION, evaluation_v2),
+        (EVALUATION_V3_VERSION, evaluation_v3),
     ] {
         for fixture in &evaluation.fixtures {
             let audited = fixture_by_id(&audit, &fixture.id)?;
@@ -1219,6 +1304,86 @@ fn t09_1_evaluation_labels_are_frozen_and_independent() -> Result<(), Box<dyn Er
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn t09_1_evaluation_v3_is_single_pure_negative_calibration_fixture() -> Result<(), Box<dyn Error>> {
+    let audit = audit_corpus()?;
+    let evaluation_v3 = &audit.manifests[EVALUATION_V3_MANIFEST];
+    assert_eq!(evaluation_v3.corpus_version, EVALUATION_V3_VERSION);
+    assert_eq!(evaluation_v3.fixtures.len(), 1);
+    let fixture = &evaluation_v3.fixtures[0];
+    assert_eq!(fixture.id, "eval_v3_es_phone_negative_calibration_log");
+    assert_eq!(
+        fixture.path,
+        "tests/corpus/evaluation-v3/eval_v3_es_phone_negative_calibration_log.txt"
+    );
+    assert_eq!(fixture.format, "txt");
+    assert_eq!(fixture.expected_completeness, "complete");
+    assert!(fixture.id.starts_with("eval_v3_"));
+    assert!(fixture.path.starts_with("tests/corpus/evaluation-v3/"));
+    assert!(
+        fixture
+            .provenance
+            .starts_with("synthetic:t09.1-evaluation-v3-")
+    );
+    assert!(fixture.findings.is_empty());
+
+    let audited = fixture_by_id(&audit, &fixture.id)?;
+    let (v3_family, v3_seed) = parse_family_and_seed(&fixture.provenance)
+        .ok_or("evaluation-v3 fixture lacks template family or seed metadata")?;
+    let v3_template = canonical_template(&audited.content);
+
+    for archived_manifest in [EVALUATION_V1_MANIFEST, EVALUATION_V2_MANIFEST] {
+        let archived = &audit.manifests[archived_manifest];
+        for archived_fixture in &archived.fixtures {
+            assert_ne!(archived_fixture.id, fixture.id);
+            let archived_audited = fixture_by_id(&audit, &archived_fixture.id)?;
+            assert_ne!(
+                archived_audited.content.as_bytes(),
+                audited.content.as_bytes(),
+                "evaluation-v3 reuses archived evaluation content fixture={}",
+                fixture.id
+            );
+            assert_ne!(
+                canonical_template(&archived_audited.content),
+                v3_template,
+                "evaluation-v3 reuses archived evaluation template fixture={}",
+                fixture.id
+            );
+            let (archived_family, archived_seed) = parse_family_and_seed(
+                &archived_fixture.provenance,
+            )
+            .ok_or_else(|| {
+                format!(
+                    "archived evaluation fixture lacks template family or seed metadata fixture={}",
+                    archived_fixture.id
+                )
+            })?;
+            assert_ne!(
+                archived_family, v3_family,
+                "evaluation-v3 reuses archived evaluation family fixture={}",
+                fixture.id
+            );
+            assert_ne!(
+                archived_seed, v3_seed,
+                "evaluation-v3 reuses archived evaluation seed fixture={}",
+                fixture.id
+            );
+        }
+    }
+
+    assert_eq!(
+        evaluation_label_digest(evaluation_v3),
+        EVALUATION_V3_LABEL_DIGEST,
+        "evaluation-v3 labels changed after freeze; replace with a new independent evaluation set"
+    );
+    assert_eq!(
+        ordered_fixture_bytes_digest(&audit, EVALUATION_V3_MANIFEST)?,
+        EVALUATION_V3_FIXTURE_BYTES_DIGEST,
+        "evaluation-v3 fixture bytes changed after freeze; replace with a new independent evaluation set"
+    );
     Ok(())
 }
 

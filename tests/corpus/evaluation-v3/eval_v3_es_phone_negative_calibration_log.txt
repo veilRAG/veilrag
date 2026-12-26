@@ -1,0 +1,6 @@
+Registro de calibración instrumental: lecturas sintéticas de descartes telefónicos
+Fecha de control: 2026-12-26
+Canal A: cortos 81234567 y 73451234; diez cifras 5123456780 y 2345678901
+Canal B: prefijos ajenos +33 1 42 68 53 00 y 00 49 30 123456; agrupaciones 512 345 678 y 234 567 890
+Canal C: separadores mixtos 612-345 678 y 712 345-678; lecturas 812/345/678 y 734_512_345
+Canal D: sensores SENSOR612345678, LOTE712345678 y REF812345678; prefijos descartados 34 512 345 678 y 34 234 567 890
