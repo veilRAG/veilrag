@@ -107,14 +107,28 @@ struct NsnParse {
     digits: [u8; NSN_DIGITS],
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CompactHyphenChain {
+    start: usize,
+    end: usize,
+    valid: bool,
+}
+
 struct PhoneCandidateIter<'a> {
     input: &'a str,
     pos: usize,
+    last_valid_phone_end: Option<usize>,
+    compact_hyphen_chain: Option<CompactHyphenChain>,
 }
 
 impl<'a> PhoneCandidateIter<'a> {
     fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
+        Self {
+            input,
+            pos: 0,
+            last_valid_phone_end: None,
+            compact_hyphen_chain: None,
+        }
     }
 }
 
@@ -127,8 +141,16 @@ impl Iterator for PhoneCandidateIter<'_> {
             let start = self.pos;
             let &byte = bytes.get(start)?;
             if matches!(byte, b'+' | b'(' | b'0'..=b'9')
-                && let Some(candidate) = parse_phone_at(self.input, start)
+                && let Some(candidate) = parse_phone_at_with_state(
+                    self.input,
+                    start,
+                    self.last_valid_phone_end,
+                    &mut self.compact_hyphen_chain,
+                )
             {
+                if candidate.valid_leading {
+                    self.last_valid_phone_end = Some(candidate.end);
+                }
                 self.pos = candidate.end;
                 return Some(candidate);
             }
@@ -152,8 +174,18 @@ fn parse_raw_phone_at(input: &str, start: usize) -> Option<RawPhone> {
 }
 
 fn parse_phone_at(input: &str, start: usize) -> Option<PhoneMatch> {
+    let mut chain = None;
+    parse_phone_at_with_state(input, start, None, &mut chain)
+}
+
+fn parse_phone_at_with_state(
+    input: &str,
+    start: usize,
+    last_valid_phone_end: Option<usize>,
+    compact_hyphen_chain: &mut Option<CompactHyphenChain>,
+) -> Option<PhoneMatch> {
     let raw = parse_raw_phone_at(input, start)?;
-    validate_raw(input, raw)
+    validate_raw(input, raw, last_valid_phone_end, compact_hyphen_chain)
 }
 
 fn parse_plus34(input: &str, start: usize) -> Option<RawPhone> {
@@ -265,12 +297,20 @@ fn parse_00_prefix(input: &str, start: usize) -> Option<RawPhone> {
     })
 }
 
-fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
+fn validate_raw(
+    input: &str,
+    raw: RawPhone,
+    last_valid_phone_end: Option<usize>,
+    compact_hyphen_chain: &mut Option<CompactHyphenChain>,
+) -> Option<PhoneMatch> {
     let bytes = input.as_bytes();
     // One fixed lookback window, measured from the first national digit. Every
     // prefix check below shares it; none of them starts a new lookback.
     let min = prefix_lookback_start(input, raw.start);
     if !has_valid_left_boundary(input, raw.start) {
+        return None;
+    }
+    if has_attached_ext_prefix(input, raw.start) {
         return None;
     }
     if raw.is_plus && raw.start.checked_sub(1).and_then(|index| bytes.get(index)) == Some(&b'+') {
@@ -285,7 +325,7 @@ fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
     if !has_valid_right_boundary(input, raw.end) {
         return None;
     }
-    let guard = passes_longer_number_guard(input, raw);
+    let guard = passes_longer_number_guard(input, raw, last_valid_phone_end, compact_hyphen_chain);
     if !guard.passed {
         return None;
     }
@@ -294,8 +334,7 @@ fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
             || (raw.nsn_sep.is_none()
                 && digit_before_number_separator(input, raw.start).is_some_and(
                     |(sep, neighbor_end)| {
-                        sep == PhoneSep::Space
-                            && is_valid_spanish_phone_ending_at(input, neighbor_end)
+                        sep == PhoneSep::Space && last_valid_phone_end == Some(neighbor_end)
                     },
                 )));
     if !raw.prefixed
@@ -484,14 +523,47 @@ fn has_preceding_dot_without_alpha(input: &str, start: usize) -> bool {
     !chars.next().is_some_and(char::is_alphabetic)
 }
 
-fn passes_longer_number_guard(input: &str, raw: RawPhone) -> LongerNumberCheck {
+fn has_attached_ext_prefix(input: &str, start: usize) -> bool {
+    let Some(ext_start) = start.checked_sub(4) else {
+        return false;
+    };
+    let Some(prefix) = input.get(ext_start..start) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case("ext.") && has_valid_left_boundary(input, ext_start)
+}
+
+fn has_digit_hyphen_before(bytes: &[u8], start: usize) -> bool {
+    start >= 2
+        && bytes.get(start - 1) == Some(&b'-')
+        && bytes.get(start - 2).is_some_and(u8::is_ascii_digit)
+}
+
+fn has_hyphen_digit_after(bytes: &[u8], end: usize) -> bool {
+    end.checked_add(1).is_some_and(|following| {
+        bytes.get(end) == Some(&b'-') && bytes.get(following).is_some_and(u8::is_ascii_digit)
+    })
+}
+
+fn has_dot_digit_after(bytes: &[u8], end: usize) -> bool {
+    end.checked_add(1).is_some_and(|following| {
+        bytes.get(end) == Some(&b'.') && bytes.get(following).is_some_and(u8::is_ascii_digit)
+    })
+}
+
+fn passes_longer_number_guard(
+    input: &str,
+    raw: RawPhone,
+    last_valid_phone_end: Option<usize>,
+    compact_hyphen_chain: &mut Option<CompactHyphenChain>,
+) -> LongerNumberCheck {
     let bytes = input.as_bytes();
-    let Some(following) = raw.end.checked_add(1) else {
+    if raw.end.checked_add(1).is_none() {
         return LongerNumberCheck {
             passed: false,
             preceded_by_phone: false,
         };
-    };
+    }
     if has_digit_comma_before(bytes, raw.start) || has_comma_digit_after(bytes, raw.end) {
         return LongerNumberCheck {
             passed: false,
@@ -510,7 +582,7 @@ fn passes_longer_number_guard(input: &str, raw: RawPhone) -> LongerNumberCheck {
                 digit_before_number_separator(input, raw.start)
             {
                 if sep == PhoneSep::Space {
-                    if is_valid_spanish_phone_ending_at(input, neighbor_end) {
+                    if last_valid_phone_end == Some(neighbor_end) {
                         preceded_by_phone = true;
                         false
                     } else {
@@ -543,28 +615,31 @@ fn passes_longer_number_guard(input: &str, raw: RawPhone) -> LongerNumberCheck {
             }
         }
         None => {
-            let allow_compact_pair = !raw.prefixed && raw.has_valid_leading();
-            let preceded = raw.start >= 2
-                && bytes.get(raw.start - 2).is_some_and(u8::is_ascii_digit)
-                && match bytes.get(raw.start - 1) {
-                    Some(&b'-') => {
-                        !(allow_compact_pair
-                            && is_valid_compact_phone_ending_at(input, raw.start - 1))
-                    }
-                    Some(&b'.') => true,
-                    _ => false,
+            let has_dot_before = raw.start >= 2
+                && bytes.get(raw.start - 1) == Some(&b'.')
+                && bytes.get(raw.start - 2).is_some_and(u8::is_ascii_digit);
+            if has_dot_before || has_dot_digit_after(bytes, raw.end) {
+                return LongerNumberCheck {
+                    passed: false,
+                    preceded_by_phone: false,
                 };
-            let followed = bytes.get(following).is_some_and(u8::is_ascii_digit)
-                && match bytes.get(raw.end) {
-                    Some(&b'-') => {
-                        !(allow_compact_pair
-                            && is_valid_compact_phone_starting_at(input, following))
-                    }
-                    Some(&b'.') => true,
-                    _ => false,
-                };
+            }
+            let hyphen_before = has_digit_hyphen_before(bytes, raw.start);
+            let hyphen_after = has_hyphen_digit_after(bytes, raw.end);
+            let passed = if hyphen_before || hyphen_after {
+                let allow_compact_pair = !raw.prefixed && raw.has_valid_leading();
+                allow_compact_pair
+                    && is_valid_compact_hyphen_chain(
+                        input,
+                        raw,
+                        last_valid_phone_end,
+                        compact_hyphen_chain,
+                    )
+            } else {
+                true
+            };
             LongerNumberCheck {
-                passed: !preceded && !followed,
+                passed,
                 preceded_by_phone: false,
             }
         }
@@ -604,9 +679,29 @@ fn is_iso_date_slice(bytes: &[u8]) -> bool {
     {
         return false;
     }
+    let year = u16::from(bytes[0] - b'0') * 1000
+        + u16::from(bytes[1] - b'0') * 100
+        + u16::from(bytes[2] - b'0') * 10
+        + u16::from(bytes[3] - b'0');
     let month = (bytes[5] - b'0') * 10 + (bytes[6] - b'0');
     let day = (bytes[8] - b'0') * 10 + (bytes[9] - b'0');
-    (1..=12).contains(&month) && (1..=31).contains(&day)
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
+}
+
+fn is_leap_year(year: u16) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 fn has_valid_numeric_outer_left_boundary(
@@ -690,78 +785,101 @@ fn is_standalone_five_digit_starting_at(input: &str, start: usize) -> bool {
         && has_valid_numeric_outer_right_boundary(input, end, true)
 }
 
-fn is_valid_compact_phone_starting_at(input: &str, start: usize) -> bool {
-    let bytes = input.as_bytes();
-    let Some(end) = start.checked_add(NSN_DIGITS) else {
-        return false;
-    };
-    if !has_digits(bytes, start, NSN_DIGITS) {
-        return false;
-    }
-    if !bytes
-        .get(start)
-        .is_some_and(|byte| matches!(*byte, b'6'..=b'9'))
+fn is_valid_compact_hyphen_chain(
+    input: &str,
+    raw: RawPhone,
+    last_valid_phone_end: Option<usize>,
+    cache: &mut Option<CompactHyphenChain>,
+) -> bool {
+    if let Some(cached) = *cache
+        && cached.start <= raw.start
+        && raw.end <= cached.end
     {
-        return false;
+        return cached.valid;
     }
-    if !has_valid_right_boundary(input, end) || has_comma_digit_after(bytes, end) {
-        return false;
-    }
-    let has_dot_digit_after = end.checked_add(1).is_some_and(|next| {
-        bytes.get(end) == Some(&b'.') && bytes.get(next).is_some_and(u8::is_ascii_digit)
-    });
-    !has_dot_digit_after
-}
 
-fn is_valid_compact_phone_ending_at(input: &str, end: usize) -> bool {
     let bytes = input.as_bytes();
-    let Some(start) = end.checked_sub(NSN_DIGITS) else {
-        return false;
-    };
-    if !has_digits(bytes, start, NSN_DIGITS) {
-        return false;
+    let mut chain_start = raw.start;
+    while has_digit_hyphen_before(bytes, chain_start) {
+        let mut cursor = chain_start - 1;
+        while cursor > 0 && bytes.get(cursor - 1).is_some_and(u8::is_ascii_digit) {
+            cursor -= 1;
+        }
+        chain_start = cursor;
     }
-    if !bytes
-        .get(start)
-        .is_some_and(|byte| matches!(*byte, b'6'..=b'9'))
-    {
-        return false;
-    }
-    if !has_valid_left_boundary(input, start)
-        || has_digit_comma_before(bytes, start)
-        || has_preceding_dot_without_alpha(input, start)
-    {
-        return false;
-    }
-    let min = prefix_lookback_start(input, start);
-    !has_plus_prefix_within(input, min, start)
-        && !has_international_prefix_within(input, min, start)
-        && !has_disqualifying_prefix_within(input, min, start)
-        && !has_foreign_round_wrapper_within(input, min, start)
-}
 
-fn find_nsn_start_ending_at(input: &str, end: usize) -> Option<usize> {
-    let mut cursor = end;
-    let mut digits_found = 0usize;
-    let mut prev_was_sep = false;
-    while digits_found < NSN_DIGITS {
-        let prefix = input.get(..cursor)?;
-        let (offset, ch) = prefix.char_indices().next_back()?;
-        if ch.is_ascii_digit() {
-            digits_found += 1;
-            prev_was_sep = false;
-            cursor = offset;
-        } else if digits_found > 0
-            && !prev_was_sep
-            && (is_grouping_space(ch) || matches!(ch, '-' | '.'))
+    let mut all_segments_valid = true;
+    let mut cursor = chain_start;
+    let mut segments = 0usize;
+    loop {
+        let seg_start = cursor;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+            cursor += 1;
+        }
+        let seg_len = cursor - seg_start;
+        segments += 1;
+        if seg_len != NSN_DIGITS
+            || !bytes
+                .get(seg_start)
+                .is_some_and(|byte| matches!(*byte, b'6'..=b'9'))
         {
-            prev_was_sep = true;
-            cursor = offset;
+            all_segments_valid = false;
+        }
+        if has_hyphen_digit_after(bytes, cursor) {
+            cursor += 1;
         } else {
-            return None;
+            break;
         }
     }
-    Some(cursor)
+    let chain_end = cursor;
+
+    let valid = segments >= 2
+        && all_segments_valid
+        && has_valid_compact_chain_outer_left(input, chain_start, last_valid_phone_end)
+        && has_valid_compact_chain_outer_right(input, chain_end);
+
+    *cache = Some(CompactHyphenChain {
+        start: chain_start,
+        end: chain_end,
+        valid,
+    });
+    valid
+}
+
+fn has_valid_compact_chain_outer_left(
+    input: &str,
+    chain_start: usize,
+    last_valid_phone_end: Option<usize>,
+) -> bool {
+    let bytes = input.as_bytes();
+    if !has_valid_left_boundary(input, chain_start)
+        || has_attached_ext_prefix(input, chain_start)
+        || has_digit_comma_before(bytes, chain_start)
+        || has_preceding_dot_without_alpha(input, chain_start)
+    {
+        return false;
+    }
+    let min = prefix_lookback_start(input, chain_start);
+    if has_plus_prefix_within(input, min, chain_start) {
+        return false;
+    }
+    let preceded_by_complete_phone =
+        digit_before_number_separator(input, chain_start).is_some_and(|(sep, neighbor_end)| {
+            sep == PhoneSep::Space && last_valid_phone_end == Some(neighbor_end)
+        });
+    if preceded_by_complete_phone {
+        return true;
+    }
+    !has_international_prefix_within(input, min, chain_start)
+        && !has_disqualifying_prefix_within(input, min, chain_start)
+        && !has_foreign_round_wrapper_within(input, min, chain_start)
+}
+
+fn has_valid_compact_chain_outer_right(input: &str, chain_end: usize) -> bool {
+    let bytes = input.as_bytes();
+    has_valid_right_boundary(input, chain_end)
+        && !has_comma_digit_after(bytes, chain_end)
+        && !has_dot_digit_after(bytes, chain_end)
 }
 
 fn is_valid_spanish_phone_starting_at(input: &str, start: usize) -> bool {
@@ -776,119 +894,6 @@ fn is_valid_spanish_phone_starting_at(input: &str, start: usize) -> bool {
         return false;
     }
     if let Some((sep, _)) = number_separator_before_digit(input, raw.end)
-        && matches!(sep, PhoneSep::Hyphen | PhoneSep::Dot)
-    {
-        return false;
-    }
-    true
-}
-
-fn is_valid_spanish_phone_ending_at(input: &str, end: usize) -> bool {
-    let Some(nsn_start) = find_nsn_start_ending_at(input, end) else {
-        return false;
-    };
-    let Some(nsn) = parse_nsn(input, nsn_start) else {
-        return false;
-    };
-    if nsn.end != end
-        || !nsn
-            .digits
-            .first()
-            .is_some_and(|byte| matches!(*byte, b'6'..=b'9'))
-    {
-        return false;
-    }
-    if has_valid_prefixed_phone_ending_at(input, nsn_start, end) {
-        return true;
-    }
-    let bytes = input.as_bytes();
-    if !has_valid_left_boundary(input, nsn_start)
-        || has_digit_comma_before(bytes, nsn_start)
-        || has_preceding_dot_without_alpha(input, nsn_start)
-    {
-        return false;
-    }
-    if let Some((sep, _)) = digit_before_number_separator(input, nsn_start)
-        && matches!(sep, PhoneSep::Hyphen | PhoneSep::Dot)
-    {
-        return false;
-    }
-    let min = prefix_lookback_start(input, nsn_start);
-    !has_plus_prefix_within(input, min, nsn_start)
-        && !has_international_prefix_within(input, min, nsn_start)
-        && !has_disqualifying_prefix_within(input, min, nsn_start)
-        && !has_foreign_round_wrapper_within(input, min, nsn_start)
-}
-
-fn has_valid_prefixed_phone_ending_at(input: &str, nsn_start: usize, end: usize) -> bool {
-    let mut anchors = [Some(nsn_start), None];
-    if let Some((_, sep_start)) = prev_separator_before(input, nsn_start) {
-        anchors[1] = Some(sep_start);
-    }
-    for anchor in anchors.into_iter().flatten() {
-        let mut starts = [None; 4];
-        let mut count = 0usize;
-        if let Some(cand) = anchor.checked_sub(3)
-            && input.get(cand..anchor) == Some("+34")
-        {
-            starts[count] = Some(cand);
-            count += 1;
-        }
-        if let Some(cand) = anchor.checked_sub(5)
-            && input.get(cand..anchor) == Some("(+34)")
-        {
-            starts[count] = Some(cand);
-            count += 1;
-        }
-        if let Some(cand) = anchor.checked_sub(4)
-            && input.get(cand..anchor) == Some("0034")
-        {
-            starts[count] = Some(cand);
-            count += 1;
-        }
-        if let Some(d34_start) = anchor.checked_sub(2)
-            && input.get(d34_start..anchor) == Some("34")
-            && let Some((sep, sep_start)) = prev_separator_before(input, d34_start)
-            && matches!(sep, PhoneSep::Space | PhoneSep::Hyphen)
-            && let Some(cand) = sep_start.checked_sub(2)
-            && input.get(cand..sep_start) == Some("00")
-        {
-            starts[count] = Some(cand);
-            count += 1;
-        }
-
-        for cand_start in starts[..count].iter().flatten().copied() {
-            let Some(raw) = parse_raw_phone_at(input, cand_start) else {
-                continue;
-            };
-            if !raw.prefixed || raw.end != end || !raw.has_valid_leading() {
-                continue;
-            }
-            if is_valid_prefixed_outer_left(input, raw) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_valid_prefixed_outer_left(input: &str, raw: RawPhone) -> bool {
-    let bytes = input.as_bytes();
-    if !has_valid_left_boundary(input, raw.start) || has_digit_comma_before(bytes, raw.start) {
-        return false;
-    }
-    if raw.is_plus && raw.start.checked_sub(1).and_then(|index| bytes.get(index)) == Some(&b'+') {
-        return false;
-    }
-    let min = prefix_lookback_start(input, raw.start);
-    if has_plus_prefix_within(input, min, raw.start) {
-        return false;
-    }
-    let prefixed_start = bytes
-        .get(raw.start)
-        .is_some_and(|byte| matches!(*byte, b'+' | b'('));
-    if !prefixed_start
-        && let Some((sep, _)) = digit_before_number_separator(input, raw.start)
         && matches!(sep, PhoneSep::Hyphen | PhoneSep::Dot)
     {
         return false;
@@ -2520,9 +2525,260 @@ mod tests {
             .join("-");
         assert_eq!(find_spain_phone_candidates(&compact_chain).count(), 10_000);
 
+        let malformed_left = format!("123-{compact_chain}");
+        assert_eq!(find_spain_phone_candidates(&malformed_left).count(), 0);
+
+        let malformed_right = format!("{compact_chain}-12");
+        assert_eq!(find_spain_phone_candidates(&malformed_right).count(), 0);
+
         let grouped_chain = std::iter::repeat_n("612 345 678", 10_000)
             .collect::<Vec<_>>()
             .join(" ");
         assert_eq!(find_spain_phone_candidates(&grouped_chain).count(), 10_000);
+    }
+
+    #[test]
+    fn review_followup_phone_triples_and_four_phone_lists_are_recovered()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(SpainPhoneDetector).build()?;
+
+        for suffix in 0..1_000u32 {
+            let first = format!("612 345 {suffix:03}");
+            let input = format!("{first} 712 345 678 812 345 678");
+            assert_spans(
+                &input,
+                &[
+                    (0, 11, first.as_str()),
+                    (12, 23, "712 345 678"),
+                    (24, 35, "812 345 678"),
+                ],
+            );
+        }
+
+        let lists: &[(&str, &[ExpectedSpan<'_>])] = &[
+            (
+                "612 345 001 712 345 678 812 345 678 912 345 678",
+                &[
+                    (0, 11, "612 345 001"),
+                    (12, 23, "712 345 678"),
+                    (24, 35, "812 345 678"),
+                    (36, 47, "912 345 678"),
+                ],
+            ),
+            (
+                "612 345 009 712 345 000 812 345 002 912 345 003",
+                &[
+                    (0, 11, "612 345 009"),
+                    (12, 23, "712 345 000"),
+                    (24, 35, "812 345 002"),
+                    (36, 47, "912 345 003"),
+                ],
+            ),
+            (
+                "+34 612 345 001 712 345 678 812 345 678",
+                &[
+                    (0, 15, "+34 612 345 001"),
+                    (16, 27, "712 345 678"),
+                    (28, 39, "812 345 678"),
+                ],
+            ),
+            (
+                "0034 612 345 001 712 345 678 812 345 678",
+                &[
+                    (0, 16, "0034 612 345 001"),
+                    (17, 28, "712 345 678"),
+                    (29, 40, "812 345 678"),
+                ],
+            ),
+            (
+                "612 345 001\u{00A0}712 345 678\u{202F}812 345 678",
+                &[
+                    (0, 11, "612 345 001"),
+                    (13, 24, "712 345 678"),
+                    (27, 38, "812 345 678"),
+                ],
+            ),
+            (
+                "612345678 712345678 812345678 912345678",
+                &[
+                    (0, 9, "612345678"),
+                    (10, 19, "712345678"),
+                    (20, 29, "812345678"),
+                    (30, 39, "912345678"),
+                ],
+            ),
+        ];
+        for &(input, expected) in lists {
+            assert_spans(input, expected);
+        }
+
+        // Invalid leading or prefixed first phones still reject following grouped phones.
+        for rejected in [
+            "123 612 345 678 712 345 678",
+            "+33 612 345 678 712 345 678",
+            "512 345 678 712 345 678",
+            "ext.612 345 678 712 345 678",
+        ] {
+            assert_no_spans(rejected);
+        }
+
+        // Candidate budget exhaustion stops cleanly before emitting any triple phone.
+        let zero_budget = Scanner::builder()
+            .with_budget(ScanBudget::new(0, 10))
+            .register(SpainPhoneDetector)
+            .build()?;
+        let report = zero_budget.scan("612 345 001 712 345 678 812 345 678")?;
+        assert_eq!(
+            report.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(report.candidates_evaluated(), 0);
+        assert!(report.findings().is_empty());
+
+        let complete = scanner.scan("612 345 001 712 345 678 812 345 678")?;
+        assert_eq!(complete.candidates_evaluated(), 3);
+        assert_eq!(complete.findings().len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn review_followup_compact_hyphen_chains_reject_malformed_ends_and_preserve_valid_chains()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for rejected in [
+            "123-612345678-712345678",
+            "612345678-712345678-12",
+            "123-612345678-712345678-12",
+            "123-612345678-712345678-812345678",
+            "612345678-712345678-812345678-12",
+            "612345678-12-712345678",
+            "612345678-512345678-712345678",
+            "1612345678-612345678-712345678",
+            "612345678-712345678-6123456789",
+            "+33 612345678-712345678-812345678",
+            "ext.612345678-712345678",
+            "0.612345678-712345678-812345678",
+            "0,612345678-712345678-812345678",
+            "612345678-712345678-812345678.50",
+            "612345678-712345678-812345678,00",
+        ] {
+            assert_no_spans(rejected);
+        }
+
+        assert_spans(
+            "612345678-712345678 812345678-912345678",
+            &[
+                (0, 9, "612345678"),
+                (10, 19, "712345678"),
+                (20, 29, "812345678"),
+                (30, 39, "912345678"),
+            ],
+        );
+        assert_spans(
+            "text.612345678-712345678",
+            &[(5, 14, "612345678"), (15, 24, "712345678")],
+        );
+        assert_spans(
+            "ext. 612345678-712345678",
+            &[(5, 14, "612345678"), (15, 24, "712345678")],
+        );
+
+        let scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(0, 10))
+            .register(SpainPhoneDetector)
+            .build()?;
+        for rejected in ["123-612345678-712345678", "612345678-712345678-12"] {
+            let report = scanner.scan(rejected)?;
+            assert_eq!(report.status(), ScanStatus::Complete, "input={rejected:?}");
+            assert_eq!(report.candidates_evaluated(), 0, "input={rejected:?}");
+            assert!(report.findings().is_empty(), "input={rejected:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn review_followup_calendar_date_neighbors_enforce_gregorian_validity() {
+        for invalid_date in [
+            "2026-04-31",
+            "2026-06-31",
+            "2026-09-31",
+            "2026-11-31",
+            "2026-02-29",
+            "2024-02-30",
+            "1900-02-29",
+            "2100-02-29",
+        ] {
+            assert_no_spans(&format!("612 345 678 {invalid_date}"));
+            assert_no_spans(&format!("{invalid_date} 612 345 678"));
+        }
+
+        for valid_date in [
+            "2024-02-29",
+            "2000-02-29",
+            "2026-02-28",
+            "2026-04-30",
+            "2026-06-30",
+            "2026-09-30",
+            "2026-11-30",
+            "2026-01-31",
+            "2026-12-31",
+        ] {
+            let after = format!("612 345 678 {valid_date}");
+            assert_spans(&after, &[(0, 11, "612 345 678")]);
+            let before = format!("{valid_date} 612 345 678");
+            assert_spans(&before, &[(11, 22, "612 345 678")]);
+        }
+    }
+
+    #[test]
+    fn review_followup_attached_ext_labels_are_rejected_without_breaking_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for rejected in [
+            "ext.612345678",
+            "EXT.612345678",
+            "Ext.612.345.678",
+            "eXt.612 345 678",
+            "ext.612-345-678",
+            "ext.91 234 56 78",
+            "ext.0034612345678",
+            "ext.0034 612 345 678",
+            "ext.+34 612 345 678",
+            "ext.(+34) 612 345 678",
+            "Info: ext.612345678",
+            "(ext.612345678)",
+            "foo_ext.612345678",
+            "Café ext.612345678",
+            "😀ext.612345678",
+        ] {
+            assert_no_spans(rejected);
+        }
+
+        let preserved: &[(&str, &[ExpectedSpan<'_>])] = &[
+            ("Tel.612345678", &[(4, 13, "612345678")]),
+            ("Tel. 612345678", &[(5, 14, "612345678")]),
+            ("Tél.612345678", &[(5, 14, "612345678")]),
+            ("text.612345678", &[(5, 14, "612345678")]),
+            ("Text.612345678", &[(5, 14, "612345678")]),
+            ("myext.612345678", &[(6, 15, "612345678")]),
+            ("éext.612345678", &[(6, 15, "612345678")]),
+            ("1ext.612345678", &[(5, 14, "612345678")]),
+            ("ext. 612345678", &[(5, 14, "612345678")]),
+            ("ext.\t612345678", &[(5, 14, "612345678")]),
+            ("ext.\u{00A0}612345678", &[(6, 15, "612345678")]),
+            ("EXT. 612.345.678", &[(5, 16, "612.345.678")]),
+            ("612 345 678 ext.712345678", &[(0, 11, "612 345 678")]),
+        ];
+        for &(input, expected) in preserved {
+            assert_spans(input, expected);
+        }
+
+        let scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(0, 10))
+            .register(SpainPhoneDetector)
+            .build()?;
+        let report = scanner.scan("ext.612345678")?;
+        assert_eq!(report.status(), ScanStatus::Complete);
+        assert_eq!(report.candidates_evaluated(), 0);
+        assert!(report.findings().is_empty());
+        Ok(())
     }
 }
