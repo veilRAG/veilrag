@@ -223,7 +223,7 @@ crates/
 - [Architecture & Open-Core Workspace](docs/architecture.md)
 - [Security & Supply Chain Design (including planned controls)](docs/supply-chain-security.md)
 - [Compliance Mapping, Lineage Levels & Manifest Schema](docs/compliance-mapping.md)
-- [Spanish Identifier Coverage](docs/identifier-coverage.md)
+- [Identifier Coverage and Detector Boundaries](docs/identifier-coverage.md)
 - [Incremental Release Roadmap](docs/roadmap.md)
 
 ---
@@ -235,7 +235,10 @@ Local synthetic-corpus checks are executable with `cargo test -p veilrag-cli --l
 - **Evaluation versions and limits:** `evaluation-v1/` is frozen and historical. Issue #20 found that its all-negative `es_phone` and `payment_card` fixtures reuse development templates after removing the heading and normalizing digits, reducing independent false-positive evidence for those two detectors without changing the frozen labels or scores. `evaluation-v2/` replaces those two negatives with fresh phone and card pure negatives and carries over the other 16 files unchanged from evaluation-v1; it therefore adds independent false-positive evidence only for those two detectors, and its 18 hits come from the carried-over files. Both versions remain separate in reports.
 - **Synthetic corpus (`tests/corpus/`):** Per-detector fixtures (`card/`, `dni/`, `email/`, `iban/`, `nif/`, `phone/`), identifier and structured acceptance cases (`t08-identifiers/`, `t08-acceptance/`), the frozen `evaluation-v1/` and `evaluation-v2/` sets, and expected labels in `expected-results/` (strictly synthetic, never real personal data).
 - **Metrics planned per release:** throughput (MB/s), peak RAM, binary size, startup time, direct/transitive dependency count, precision/recall per detector, extraction coverage, partially analyzed ratio, and residual findings after sanitization.
+- **Identifier boundary conventions:** Grouped IBAN, payment-card, Spanish-phone and NUSS spans accept ASCII space, no-break space (`U+00A0`) and narrow no-break space (`U+202F`) as grouping spaces; grouped-card short-neighbor rules, IBAN trailing amounts and partial-overlap resolution, Spanish phone adjacent-token rules and the narrow compact-`1` payment-card eligibility heuristic are documented in [Identifier Coverage and Detector Boundaries](docs/identifier-coverage.md). The review regression contract resolves partially overlapping IBAN candidates to the valid extending raw span while preserving contained-suffix suppression; recovers slash-adjacent grouped cards and attached expiry orders across all 27 grouping-space combinations; reports complete phone triples and quadruples, rejects malformed hyphen continuations and calendar-invalid date neighbors, and rejects attached standalone `ext.` labels; and retains ambiguous Luhn-valid grouped cards except for the narrow standalone `Tel.` + compact phone + standalone five-digit postal-code exception (which emits the phone only: exit `0` with `--fail-on critical`, `1` with `--fail-on medium`).
 - **Known limitations:** Rich document extraction (`.pdf`, `.docx`, `.xlsx`, `.zip`) is planned for `v0.3.0`; image-only scanned PDFs are planned to be flagged as coverage gaps (no embedded OCR). Entity CIF follows the documented T08 compatibility control policy and personal `K/L/M` NIF covers the seven-ASCII-digit numeric subset only; early releases use deterministic validation/heuristics rather than ML-based NER (planned as optional local ONNX in `v3.0.0`); references to GDPR / EU AI Act are technical support indicators, not legal advice.
+
+The attached `ext.` phone rule was informed by the `evaluation-v2` voicemail fixture. See the [evaluation evidence note](docs/t09-task-report.md#detector-review-follow-up) for how that fixture is counted.
 
 ---
 
