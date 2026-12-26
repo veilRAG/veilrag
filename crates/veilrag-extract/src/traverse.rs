@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::fs::{
     DirectoryListing, EntryKind, FileSystem, StdFileSystem, extract_regular_file,
-    has_supported_extension,
+    has_supported_extension, root_metadata,
 };
 use crate::read::{ExtractionConfig, ExtractionOutcome, UnreadableReason};
 
@@ -308,10 +308,14 @@ impl TraversalReport {
 
 /// Traverses a root regular file or directory in stable sorted depth-first order.
 ///
-/// Root discovery errors are returned as [`RootError`] without storing paths or
-/// OS error strings. Symbolic links, Windows junctions/reparse points and
-/// non-regular entries are rejected before open. See the crate report for the
-/// documented concurrent path-replacement TOCTOU residual risk.
+/// Root discovery checks the final meaningful component of the supplied root
+/// spelling before trailing redundant separators or `.` components can hide a
+/// link/reparse point, then evaluates the original spelling so file-versus-
+/// directory path semantics remain unchanged. Root discovery errors are
+/// returned as [`RootError`] without storing paths or OS error strings.
+/// Symbolic links, Windows junctions/reparse points and non-regular entries
+/// are rejected before open. See the crate report for the documented concurrent
+/// path-replacement TOCTOU residual risk.
 ///
 /// `budget.max_directory_entries()` is one global cap on directory entries
 /// retained from listings across the entire recursive traversal. Each listing
@@ -387,9 +391,7 @@ fn traverse_with_fs<F: FileSystem, V: FnMut(ExtractionOutcome)>(
     budget: TraversalBudget,
     visit: &mut V,
 ) -> Result<(TraversalCounters, IncompletenessSignals), RootError> {
-    let metadata = fs
-        .symlink_metadata(root)
-        .map_err(|error| RootError::Io(error.kind()))?;
+    let metadata = root_metadata(fs, root).map_err(|error| RootError::Io(error.kind()))?;
 
     match metadata.kind {
         EntryKind::LinkOrReparse => Err(RootError::RejectedLink),
@@ -668,6 +670,7 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         nodes: BTreeMap<PathBuf, FakeNode>,
+        raw_metadata: BTreeMap<OsString, Result<EntryKind, ErrorKind>>,
         canonical: BTreeMap<PathBuf, PathBuf>,
         opened: Vec<PathBuf>,
         read_dirs: Vec<PathBuf>,
@@ -752,6 +755,13 @@ mod tests {
                 .insert(Self::path(path), FakeNode::Special);
         }
 
+        fn set_raw_metadata(&mut self, path: &Path, result: Result<EntryKind, ErrorKind>) {
+            self.state
+                .get_mut()
+                .raw_metadata
+                .insert(path.as_os_str().to_os_string(), result);
+        }
+
         fn set_canonical(&mut self, path: &str, canonical: &str) {
             self.state
                 .get_mut()
@@ -787,6 +797,12 @@ mod tests {
     impl FileSystem for FakeFs {
         fn symlink_metadata(&self, path: &Path) -> io::Result<EntryMetadata> {
             let state = self.state.borrow();
+            if let Some(result) = state.raw_metadata.get(path.as_os_str()) {
+                return match result {
+                    Ok(kind) => Ok(EntryMetadata { kind: *kind }),
+                    Err(kind) => Err((*kind).into()),
+                };
+            }
             let Some(node) = state.nodes.get(path) else {
                 return Err(ErrorKind::NotFound.into());
             };
@@ -1037,6 +1053,55 @@ mod tests {
         assert_eq!(fs.opened(), vec![FakeFs::path("root/inside.txt")]);
         assert_eq!(fs.read_dirs(), vec![FakeFs::path("root")]);
         assert_eq!(fs.canonicalized(), vec![FakeFs::path("root")]);
+        Ok(())
+    }
+
+    #[test]
+    fn t05_6_root_policy_checks_final_component_before_trailing_suffix()
+    -> Result<(), Box<dyn Error>> {
+        let separator = std::path::MAIN_SEPARATOR;
+        let link = Path::new("root_link");
+        let variants = [
+            PathBuf::from(format!("root_link{separator}")),
+            PathBuf::from(format!("root_link{separator}.")),
+            PathBuf::from(format!("root_link{separator}.{separator}")),
+            PathBuf::from(format!("root_link{separator}{separator}")),
+        ];
+        for variant in variants {
+            let mut fs = FakeFs::new();
+            fs.set_raw_metadata(link, Ok(EntryKind::LinkOrReparse));
+            // Simulate an OS metadata lookup that follows a terminal link when
+            // the supplied root spelling ends in redundant suffixes.
+            fs.set_raw_metadata(&variant, Ok(EntryKind::Directory));
+
+            assert_eq!(
+                traverse_root_with_fs(
+                    &fs,
+                    &variant,
+                    ExtractionConfig::default(),
+                    TraversalBudget::default(),
+                ),
+                Err(RootError::RejectedLink),
+                "variant={variant:?}"
+            );
+
+            let mut visited = Vec::new();
+            assert_eq!(
+                visit_root_with_fs(
+                    &fs,
+                    &variant,
+                    ExtractionConfig::default(),
+                    TraversalBudget::default(),
+                    |outcome| visited.push(outcome),
+                ),
+                Err(RootError::RejectedLink),
+                "visit variant={variant:?}"
+            );
+            assert!(visited.is_empty());
+            assert!(fs.opened().is_empty());
+            assert!(fs.read_dirs().is_empty());
+            assert!(fs.canonicalized().is_empty());
+        }
         Ok(())
     }
 
