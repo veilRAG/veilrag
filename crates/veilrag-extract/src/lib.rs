@@ -47,12 +47,18 @@
 
 mod buffer;
 mod fs;
+mod output;
 mod read;
 mod text;
 mod traverse;
 
 pub use buffer::SensitiveText;
 pub use fs::{extract_file, extract_file_with_evidence, platform_file_identity_supported};
+pub use output::{
+    ArtifactDestination, ArtifactOutputConfig, CommittedReceipt, CommittedState, OutputDirectory,
+    OutputDirectoryConfig, OutputPreflightError, OutputRuntimeError, OutputRuntimeErrorKind,
+    PreflightedOutputDir, PublishedOutput, StagedOutput,
+};
 pub use read::{
     DocumentEvidence, DocumentFormat, ExtractionConfig, ExtractionOutcome, InconsistencyReason,
     ReadConsistency, StructuredFormat, UnreadableReason, extract_reader,
