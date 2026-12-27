@@ -1,31 +1,37 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+mod sanitize;
 mod scan;
 mod status;
 mod summary;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use veilrag_core::Severity;
+use veilrag_core::sanitizer::Mode;
 
 use crate::scan::{ScanFailure, ScanOutcome};
 use crate::status::{Status, resolve};
 
-const GLOBAL_USAGE: &str = "Usage: veilrag <--version | --help | scan <path>>";
+const GLOBAL_USAGE: &str =
+    "Usage: veilrag <--version | --help | scan <path> | sanitize --output-dir <dir> <directory>>";
 const SCAN_USAGE: &str = "Usage: veilrag scan [--fail-on <level>] [--allow-incomplete] [--] <path>";
+const SANITIZE_USAGE: &str =
+    "Usage: veilrag sanitize [--mode mask|pseudonymize] --output-dir <dir> [--] <directory>";
 const HELP_TEXT: &str = "\
-Usage: veilrag <--version | --help | scan <path>>
+Usage: veilrag <--version | --help | scan <path> | sanitize --output-dir <dir> <directory>>
 
 Commands:
-  scan <path>   Scan a supported UTF-8 file or directory
-  --version     Print version information
-  --help        Show this help
+  scan <path>       Scan a supported UTF-8 file or directory
+  sanitize <dir>    Write verified sanitized copies to a fresh directory
+  --version         Print version information
+  --help            Show this help
 
-Use --help after scan for scan usage.
+Use --help after scan or sanitize for command usage.
 ";
 const SCAN_HELP_TEXT: &str = "\
 Usage: veilrag scan [--fail-on <level>] [--allow-incomplete] [--] <path>
@@ -36,6 +42,28 @@ Use --fail-on <level> or --fail-on=<level> to exit 1 when findings meet or
 exceed low, medium, high or critical (case-insensitive).
 Use --allow-incomplete to preserve warnings but return 0 or 1 instead of 3.
 Use -- before a path that starts with '-'.
+";
+const SANITIZE_HELP_TEXT: &str = "\
+Usage: veilrag sanitize [--mode mask|pseudonymize] --output-dir <dir> [--] <directory>
+
+Write verified sanitized copies from one stable source directory into a fresh,
+disjoint output directory without modifying the original files.
+Formats: .txt, .md, .csv, .json and dotenv (.env, *.env, .env.*).
+Modes:
+  mask          Replace actionable matches with [REDACTED] (default)
+  pseudonymize  Replace isolated actionable matches with per-document
+                [REDACTED_00001]-[REDACTED_99999] tokens
+Options:
+  --mode <mode>         Replacement mode: mask or pseudonymize
+  --output-dir <dir>    Fresh private destination directory (required)
+  -h, --help            Show this help
+
+Incomplete, unreadable, malformed, unsafe or unverified documents are withheld
+without publishing a copy (exit 3). Copies with advisory context findings may
+be published (exit 0) and require human review before downstream ingestion;
+without an inventory, a nonzero review count calls for reviewing the entire
+output batch. Supply a stable source directory.
+Use -- before a directory path that starts with '-'.
 ";
 const INVALID_ROOT_ERROR: &str = "Error: invalid scan root.";
 const INTERNAL_ERROR: &str = "Error: internal failure.";
@@ -50,12 +78,20 @@ enum Invocation {
         fail_on: Option<Severity>,
         allow_incomplete: bool,
     },
+    SanitizeHelp,
+    Sanitize {
+        source: PathBuf,
+        output_dir: PathBuf,
+        mode: Mode,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 enum ParseError {
     GlobalUsage,
     ScanUsage,
+    SanitizeUsage,
 }
 
 fn main() -> ExitCode {
@@ -78,8 +114,15 @@ where
             fail_on,
             allow_incomplete,
         }) => scan_command(&path, fail_on, allow_incomplete),
+        Ok(Invocation::SanitizeHelp) => emit_stdout(SANITIZE_HELP_TEXT),
+        Ok(Invocation::Sanitize {
+            source,
+            output_dir,
+            mode,
+        }) => sanitize_command(&source, &output_dir, mode),
         Err(ParseError::GlobalUsage) => write_stderr_exit(GLOBAL_USAGE, Status::Usage),
         Err(ParseError::ScanUsage) => write_stderr_exit(SCAN_USAGE, Status::Usage),
+        Err(ParseError::SanitizeUsage) => write_stderr_exit(SANITIZE_USAGE, Status::Usage),
     }
 }
 
@@ -107,6 +150,7 @@ where
             }
         }
         Some("scan") => parse_scan(args),
+        Some("sanitize") => parse_sanitize(args),
         _ => Err(ParseError::GlobalUsage),
     }
 }
@@ -200,6 +244,141 @@ fn set_scan_path(path: &mut Option<PathBuf>, arg: OsString) -> Result<(), ParseE
     }
     *path = Some(PathBuf::from(arg));
     Ok(())
+}
+
+fn parse_sanitize<I>(args: I) -> Result<Invocation, ParseError>
+where
+    I: Iterator<Item = OsString>,
+{
+    let mut args = args.peekable();
+    let Some(first) = args.peek() else {
+        return Err(ParseError::SanitizeUsage);
+    };
+    if matches!(first.to_str(), Some("--help" | "-h")) {
+        args.next();
+        return if args.next().is_none() {
+            Ok(Invocation::SanitizeHelp)
+        } else {
+            Err(ParseError::SanitizeUsage)
+        };
+    }
+
+    let mut source = None;
+    let mut output_dir = None;
+    let mut mode = None;
+    let mut literal_paths = false;
+
+    while let Some(arg) = args.next() {
+        if literal_paths {
+            set_sanitize_path(&mut source, arg)?;
+            continue;
+        }
+        if let Some(value) = strip_os_prefix(&arg, "--output-dir=") {
+            set_sanitize_output_dir(&mut output_dir, value)?;
+            continue;
+        }
+        let Some(text) = arg.to_str() else {
+            if arg.to_string_lossy().starts_with('-') {
+                return Err(ParseError::SanitizeUsage);
+            }
+            set_sanitize_path(&mut source, arg)?;
+            continue;
+        };
+        match text {
+            "--" => literal_paths = true,
+            "--output-dir" => {
+                let Some(dir) = args.next() else {
+                    return Err(ParseError::SanitizeUsage);
+                };
+                set_sanitize_output_dir(&mut output_dir, dir)?;
+            }
+            "--mode" => {
+                if mode.is_some() {
+                    return Err(ParseError::SanitizeUsage);
+                }
+                let Some(value) = args.next() else {
+                    return Err(ParseError::SanitizeUsage);
+                };
+                let Some(value) = value.to_str() else {
+                    return Err(ParseError::SanitizeUsage);
+                };
+                mode = Some(parse_sanitize_mode(value)?);
+            }
+            _ => {
+                if let Some(value) = text.strip_prefix("--mode=") {
+                    if mode.is_some() {
+                        return Err(ParseError::SanitizeUsage);
+                    }
+                    mode = Some(parse_sanitize_mode(value)?);
+                } else if text.starts_with('-') {
+                    return Err(ParseError::SanitizeUsage);
+                } else {
+                    set_sanitize_path(&mut source, arg)?;
+                }
+            }
+        }
+    }
+
+    let Some(source) = source else {
+        return Err(ParseError::SanitizeUsage);
+    };
+    let Some(output_dir) = output_dir else {
+        return Err(ParseError::SanitizeUsage);
+    };
+    Ok(Invocation::Sanitize {
+        source,
+        output_dir,
+        mode: mode.unwrap_or(Mode::Mask),
+    })
+}
+
+fn parse_sanitize_mode(value: &str) -> Result<Mode, ParseError> {
+    match value {
+        "mask" => Ok(Mode::Mask),
+        "pseudonymize" => Ok(Mode::Pseudonymize),
+        _ => Err(ParseError::SanitizeUsage),
+    }
+}
+
+fn set_sanitize_path(slot: &mut Option<PathBuf>, arg: OsString) -> Result<(), ParseError> {
+    if arg.as_os_str().is_empty() || slot.is_some() {
+        return Err(ParseError::SanitizeUsage);
+    }
+    *slot = Some(PathBuf::from(arg));
+    Ok(())
+}
+
+fn set_sanitize_output_dir(slot: &mut Option<PathBuf>, arg: OsString) -> Result<(), ParseError> {
+    if arg.as_os_str().is_empty() || slot.is_some() {
+        return Err(ParseError::SanitizeUsage);
+    }
+    *slot = Some(PathBuf::from(arg));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn strip_os_prefix(arg: &OsStr, prefix: &str) -> Option<OsString> {
+    use std::os::unix::ffi::OsStrExt;
+
+    arg.as_bytes()
+        .strip_prefix(prefix.as_bytes())
+        .map(|rest| OsStr::from_bytes(rest).to_os_string())
+}
+
+#[cfg(not(unix))]
+fn strip_os_prefix(arg: &OsStr, prefix: &str) -> Option<OsString> {
+    arg.to_str()
+        .and_then(|text| text.strip_prefix(prefix))
+        .map(OsString::from)
+}
+
+fn sanitize_command(source: &Path, output_dir: &Path, mode: Mode) -> ExitCode {
+    let status = {
+        let mut stdout = io::stdout().lock();
+        let mut stderr = io::stderr().lock();
+        sanitize::run_command(source, output_dir, mode, &mut stdout, &mut stderr)
+    };
+    ExitCode::from(status.code())
 }
 
 fn scan_command(path: &Path, fail_on: Option<Severity>, allow_incomplete: bool) -> ExitCode {
@@ -328,6 +507,7 @@ mod tests {
     use crate::status::Status;
     use veilrag_core::Severity;
     use veilrag_core::registry::BuiltinDetector;
+    use veilrag_core::sanitizer::Mode;
 
     fn parse_str(args: &[&str]) -> Result<Invocation, ParseError> {
         parse_args(args.iter().map(OsString::from))
@@ -608,6 +788,206 @@ mod tests {
         assert_eq!(
             parse_str(&["scan", "--", "-", "extra"]),
             Err(ParseError::ScanUsage)
+        );
+    }
+
+    #[test]
+    fn parses_sanitize_help_modes_and_option_positions() {
+        assert_eq!(
+            parse_str(&["sanitize", "--help"]),
+            Ok(Invocation::SanitizeHelp)
+        );
+        assert_eq!(parse_str(&["sanitize", "-h"]), Ok(Invocation::SanitizeHelp));
+
+        let expected_mask = Ok(Invocation::Sanitize {
+            source: PathBuf::from("src_dir"),
+            output_dir: PathBuf::from("out_dir"),
+            mode: Mode::Mask,
+        });
+        assert_eq!(
+            parse_str(&["sanitize", "--output-dir", "out_dir", "src_dir"]),
+            expected_mask
+        );
+        assert_eq!(
+            parse_str(&["sanitize", "src_dir", "--output-dir", "out_dir"]),
+            expected_mask
+        );
+        assert_eq!(
+            parse_str(&["sanitize", "--output-dir=out_dir", "src_dir"]),
+            expected_mask
+        );
+        assert_eq!(
+            parse_str(&["sanitize", "src_dir", "--output-dir=out_dir"]),
+            expected_mask
+        );
+        assert_eq!(
+            parse_str(&[
+                "sanitize",
+                "--mode",
+                "mask",
+                "--output-dir",
+                "out_dir",
+                "src_dir"
+            ]),
+            expected_mask
+        );
+        assert_eq!(
+            parse_str(&["sanitize", "src_dir", "--mode=mask", "--output-dir=out_dir"]),
+            expected_mask
+        );
+
+        let expected_pseudo = Ok(Invocation::Sanitize {
+            source: PathBuf::from("-dash_dir"),
+            output_dir: PathBuf::from("out_dir"),
+            mode: Mode::Pseudonymize,
+        });
+        assert_eq!(
+            parse_str(&[
+                "sanitize",
+                "--mode=pseudonymize",
+                "--output-dir",
+                "out_dir",
+                "--",
+                "-dash_dir"
+            ]),
+            expected_pseudo
+        );
+        assert_eq!(
+            parse_str(&[
+                "sanitize",
+                "--output-dir=out_dir",
+                "--mode",
+                "pseudonymize",
+                "--",
+                "-dash_dir"
+            ]),
+            expected_pseudo
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_sanitize_invocations_and_unsupported_flags() {
+        let cases: &[&[&str]] = &[
+            &["sanitize"],
+            &["sanitize", "src"],
+            &["sanitize", "--output-dir", "out"],
+            &["sanitize", "--output-dir", "", "src"],
+            &["sanitize", "--output-dir=", "src"],
+            &["sanitize", "--output-dir", "out", ""],
+            &["sanitize", "--output-dir", "out", "--", ""],
+            &["sanitize", "--output-dir", "a", "--output-dir", "b", "src"],
+            &["sanitize", "--output-dir=a", "--output-dir=b", "src"],
+            &[
+                "sanitize",
+                "--mode",
+                "mask",
+                "--mode",
+                "mask",
+                "--output-dir",
+                "out",
+                "src",
+            ],
+            &[
+                "sanitize",
+                "--mode=mask",
+                "--mode=pseudonymize",
+                "--output-dir",
+                "out",
+                "src",
+            ],
+            &[
+                "sanitize",
+                "--mode",
+                "unknown",
+                "--output-dir",
+                "out",
+                "src",
+            ],
+            &["sanitize", "--mode=MASK", "--output-dir", "out", "src"],
+            &["sanitize", "--mode=", "--output-dir", "out", "src"],
+            &["sanitize", "--mode", "", "--output-dir", "out", "src"],
+            &["sanitize", "--mode"],
+            &["sanitize", "--output-dir", "out", "src", "extra"],
+            &["sanitize", "--output-dir", "out", "--", "src", "extra"],
+            &["sanitize", "--help", "extra"],
+            &["sanitize", "--output-dir", "out", "src", "--help"],
+            &[
+                "sanitize",
+                "--allow-incomplete",
+                "--output-dir",
+                "out",
+                "src",
+            ],
+            &[
+                "sanitize",
+                "--fail-on",
+                "high",
+                "--output-dir",
+                "out",
+                "src",
+            ],
+            &["sanitize", "--fail-on=high", "--output-dir", "out", "src"],
+            &[
+                "sanitize",
+                "--manifest",
+                "m.json",
+                "--output-dir",
+                "out",
+                "src",
+            ],
+            &[
+                "sanitize",
+                "--target-ai",
+                "rag-v1",
+                "--output-dir",
+                "out",
+                "src",
+            ],
+            &["sanitize", "--redact-paths", "--output-dir", "out", "src"],
+            &["sanitize", "--unknown", "--output-dir", "out", "src"],
+            &["sanitize", "-dash", "--output-dir", "out"],
+        ];
+        for case in cases {
+            assert_eq!(
+                parse_str(case),
+                Err(ParseError::SanitizeUsage),
+                "case={case:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_non_unicode_os_native_paths_for_sanitize() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let raw_src = OsStr::from_bytes(b"src_\xff_dir").to_os_string();
+        let raw_out = OsStr::from_bytes(b"out_\xfe_dir").to_os_string();
+        let mut inline_out = b"--output-dir=".to_vec();
+        inline_out.extend_from_slice(b"out_\xfe_dir");
+        let inline_out = OsStr::from_bytes(&inline_out).to_os_string();
+
+        assert_eq!(
+            parse_args([
+                OsString::from("sanitize"),
+                OsString::from("--output-dir"),
+                raw_out.clone(),
+                raw_src.clone(),
+            ]),
+            Ok(Invocation::Sanitize {
+                source: PathBuf::from(&raw_src),
+                output_dir: PathBuf::from(&raw_out),
+                mode: Mode::Mask,
+            })
+        );
+        assert_eq!(
+            parse_args([OsString::from("sanitize"), inline_out, raw_src.clone()]),
+            Ok(Invocation::Sanitize {
+                source: PathBuf::from(&raw_src),
+                output_dir: PathBuf::from(&raw_out),
+                mode: Mode::Mask,
+            })
         );
     }
 
