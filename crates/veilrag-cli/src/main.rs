@@ -327,6 +327,7 @@ mod tests {
     use crate::scan::{IncompleteReasons, ScanOutcome, Summary};
     use crate::status::Status;
     use veilrag_core::Severity;
+    use veilrag_core::registry::BuiltinDetector;
 
     fn parse_str(args: &[&str]) -> Result<Invocation, ParseError> {
         parse_args(args.iter().map(OsString::from))
@@ -611,13 +612,14 @@ mod tests {
     }
 
     fn complete_outcome() -> ScanOutcome {
+        let mut summary = Summary {
+            discovered: 1,
+            analyzed: 1,
+            ..Summary::default()
+        };
+        summary.findings.set(BuiltinDetector::Dni, 1);
         ScanOutcome {
-            summary: Summary {
-                discovered: 1,
-                analyzed: 1,
-                dni: 1,
-                ..Summary::default()
-            },
+            summary,
             reasons: IncompleteReasons::default(),
             max_severity: Some(Severity::High),
         }
@@ -680,6 +682,48 @@ mod tests {
         assert!(rendered.contains("Files discovered: 1\n"));
         assert!(rendered.contains("Files analyzed: 1\n"));
         assert!(rendered.contains("DNI: 1\n"));
+        assert!(rendered.contains("Status: COMPLETE\n"));
+        assert!(stderr.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn advisory_only_complete_outcome_writes_summary_without_extra_stderr_warning()
+    -> Result<(), Box<dyn Error>> {
+        let mut summary = Summary {
+            discovered: 1,
+            analyzed: 1,
+            advisory_review: 1,
+            ..Summary::default()
+        };
+        summary.findings.set(BuiltinDetector::ContextEmployment, 1);
+        let outcome = ScanOutcome {
+            summary,
+            reasons: IncompleteReasons::default(),
+            max_severity: Some(Severity::Low),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let result = emit_outcome(&outcome, &mut stdout, &mut stderr);
+
+        assert!(result.is_ok());
+        assert_eq!(
+            output_status(&result, &outcome, None, false),
+            Status::Success
+        );
+        assert_eq!(
+            output_status(&result, &outcome, Some(Severity::Low), false),
+            Status::Threshold
+        );
+        assert_eq!(
+            output_status(&result, &outcome, Some(Severity::Medium), false),
+            Status::Success
+        );
+        let rendered = String::from_utf8(stdout)?;
+        assert!(rendered.contains("Files requiring advisory review: 1\n"));
+        assert!(rendered.contains("Employment context: 1\n"));
+        assert!(rendered.contains("Total findings: 1\n"));
         assert!(rendered.contains("Status: COMPLETE\n"));
         assert!(stderr.is_empty());
         Ok(())
