@@ -396,7 +396,7 @@ fn sanitize_rejects_an_unreadable_source_before_creating_output() -> Result<(), 
     temp.write("src/a.txt", b"ordinary\n")?;
     let dst = temp.join("dst");
     let permissions = fs::metadata(&src)?.permissions();
-    fs::set_permissions(&src, fs::Permissions::from_mode(0))?;
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o000))?;
     let access = fs::read_dir(&src);
     let out = if access.is_err() {
         Some(run_veilrag(
