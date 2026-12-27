@@ -1,6 +1,6 @@
 # Implementation assignments
 
-Use this reference with [AGENTS.md](../AGENTS.md) and the [release checklist](v0.1.0-checklist.md).
+Use this reference with [AGENTS.md](../AGENTS.md), the [v0.1.0 release checklist](v0.1.0-checklist.md) and the [proposed v0.2.0 release checklist](v0.2.0-checklist.md).
 
 ## Models and risk
 
@@ -94,6 +94,21 @@ Each entry is a subtask suffix. Ranges are inclusive. T00 is the shared testing 
 | T10 | 1 | 2, 4-5, 8 | 3, 6-7 | — | 2 | 8 |
 
 The last columns describe the highest-risk single implementation component under the current policy. They are estimates, not historical execution counts. For a full task, count shared roles once. Reuse compatible agents across subtasks while retaining all required candidates per component.
+
+## v0.2.0 subtask risk and candidate limits
+
+Each entry is a subtask suffix from the [proposed v0.2.0 checklist](v0.2.0-checklist.md). Ranges are inclusive. `T11.1` is planning only (`0` implementation candidates); `T18.3` command-only checks add zero implementations.
+
+| Task | Low | Medium | High | Critical | Most candidates per component | Delegated roles for that component alone |
+|---|---|---|---|---|---|---|
+| T11 | — | 2 | — | — | 1 | 6 |
+| T12 | — | — | — | 1-3 | 3 | 9 |
+| T13 | — | — | 1-3 | — | 2 | 8 |
+| T14 | — | — | 1 | 2 | 3 | 9 |
+| T15 | — | — | — | 1-3 | 3 | 9 |
+| T16 | — | — | 1 | 2-4 | 3 | 9 |
+| T17 | — | — | — | 1-2 | 3 | 9 |
+| T18 | — | 1, 3 | 2 | — | 2 | 8 |
 
 ## Planning authority before dispatch
 

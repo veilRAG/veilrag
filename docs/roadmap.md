@@ -17,6 +17,9 @@ See the [implementation checklist](v0.1.0-checklist.md) for individual tasks, ac
 - Initial reproducible synthetic corpus (`tests/corpus/`) and CI (`cargo test`, `clippy`, `cargo-deny`, `cargo-audit`).
 
 ### `v0.2.0` — Secrets, Pre-RAG Sanitization & Manifest Verification
+
+See the [proposed implementation checklist](v0.2.0-checklist.md) for individual tasks (`T11–T18`), proposed contract decisions, acceptance criteria and the first vertical demo.
+
 - Technical secret detectors (API keys, JWTs, PEM keys, connection strings) + Shannon entropy scoring + GDPR Art. 9 contextual heuristics.
 - `veilrag sanitize ./documents --output-dir ./sanitized` for deterministic Pre-RAG masking & pseudonymization.
 - Full SHA-256 JSON manifests (*Level 1: Declared Lineage*) with independent `manifest_schema_version` and separation between content findings and file paths/metadata (plus path-redaction options).

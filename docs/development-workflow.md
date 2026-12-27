@@ -1,6 +1,6 @@
 # Development workflow
 
-Use this procedure for each implementation task in the [release checklist](v0.1.0-checklist.md). The coordinator owns integration and the final decision for each acceptance criterion. Use the [task template](task-template.md) for the plan, handoffs and closing record.
+Use this procedure for each implementation task in the active release checklist ([v0.1.0](v0.1.0-checklist.md) or [v0.2.0](v0.2.0-checklist.md)). The coordinator owns integration and the final decision for each acceptance criterion. Use the [task template](task-template.md) for the plan, handoffs and closing record.
 
 ## 1. Plan and assess risks
 
