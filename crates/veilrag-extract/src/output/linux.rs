@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use super::OutputPreflightError;
 use super::backend::{
-    DirEntryKind, EntryStat, FileIdentity, OutputBackend, PlatformContext, StageFile, WalkError,
+    CreatedStage, CreationError, DirEntryKind, EntryStat, FileIdentity, OutputBackend,
+    PlatformContext, StageFile, WalkError,
 };
 use super::path::{protected_root_probe_path, validate_single_os_name};
 
@@ -266,6 +267,10 @@ impl OutputBackend for LinuxOutputBackend {
         Self::verify_anchored_handle(dir)
     }
 
+    fn dir_identity(&self, dir: &AnchoredDir) -> FileIdentity {
+        dir.identity()
+    }
+
     fn dir_stat(&self, dir: &AnchoredDir) -> io::Result<EntryStat> {
         dir.file.metadata().map(|meta| stat_from_metadata(&meta))
     }
@@ -346,10 +351,35 @@ impl OutputBackend for LinuxOutputBackend {
         fs::symlink_metadata(&path).map(|meta| stat_from_metadata(&meta))
     }
 
-    fn create_private_dir_in_dir(&self, parent: &AnchoredDir, name: &OsStr) -> io::Result<()> {
-        Self::verify_anchored_handle(parent)?;
-        let path = parent.anchored_child_path(name)?;
-        DirBuilder::new().mode(PRIVATE_DIR_MODE).create(&path)
+    fn create_private_dir_in_dir(
+        &self,
+        parent: &AnchoredDir,
+        name: &OsStr,
+    ) -> Result<FileIdentity, CreationError> {
+        Self::verify_anchored_handle(parent).map_err(CreationError::from)?;
+        let path = parent
+            .anchored_child_path(name)
+            .map_err(CreationError::from)?;
+        DirBuilder::new()
+            .mode(PRIVATE_DIR_MODE)
+            .create(&path)
+            .map_err(CreationError::from)?;
+
+        // The directory now exists exclusively. Immediately anchor it to
+        // capture the created identity; if verification fails, ownership
+        // cannot be established without risking a replacement, so report the
+        // unresolved cleanup obligation instead of unlinking by name.
+        let opened = match Self::open_dir_no_follow(&path, parent.proc_dev) {
+            Ok(opened) => opened,
+            Err(err) => {
+                return Err(CreationError::created_unverified(
+                    walk_error_to_io(err).kind(),
+                ));
+            }
+        };
+        let identity = opened.identity;
+        drop(opened);
+        Ok(identity)
     }
 
     fn remove_dir_in_dir(
@@ -373,16 +403,40 @@ impl OutputBackend for LinuxOutputBackend {
         &self,
         dir: &AnchoredDir,
         name: &OsStr,
-    ) -> io::Result<Box<dyn StageFile>> {
-        Self::verify_anchored_handle(dir)?;
-        let path = dir.anchored_child_path(name)?;
+    ) -> Result<CreatedStage, CreationError> {
+        Self::verify_anchored_handle(dir).map_err(CreationError::from)?;
+        let path = dir.anchored_child_path(name).map_err(CreationError::from)?;
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(PRIVATE_FILE_MODE)
             .custom_flags(O_NOFOLLOW | O_CLOEXEC)
-            .open(&path)?;
-        Ok(Box::new(LinuxStageFile { file }))
+            .open(&path)
+            .map_err(CreationError::from)?;
+
+        // The staging file now exists exclusively. Capture its handle identity
+        // before returning it; without a verified identity, leave the entry
+        // untouched rather than unlinking a possible replacement and report the
+        // unresolved cleanup obligation.
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(err) => {
+                let kind = err.kind();
+                drop(file);
+                return Err(CreationError::created_unverified(kind));
+            }
+        };
+        if !meta.is_file() {
+            drop(file);
+            return Err(CreationError::created_unverified(ErrorKind::InvalidData));
+        }
+        Ok(CreatedStage {
+            file: Box::new(LinuxStageFile { file }),
+            identity: FileIdentity {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            },
+        })
     }
 
     fn hard_link_in_dir(

@@ -2547,8 +2547,8 @@ mod tests {
             fs.add_scripted_file(
                 "SYNTH_PARENT/root/3_io_err.txt",
                 FileScript {
-                    path_metadata: VecDeque::from([Ok(m3)]),
-                    handle_metadata: VecDeque::from([Ok(m3)]),
+                    path_metadata: VecDeque::from([Ok(m3), Ok(m3)]),
+                    handle_metadata: VecDeque::from([Ok(m3), Ok(m3)]),
                     chunks: VecDeque::from([
                         Ok(b"ab".to_vec()),
                         Err(ErrorKind::PermissionDenied.into()),

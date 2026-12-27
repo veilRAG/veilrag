@@ -1,3 +1,19 @@
+#![cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
+
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -14,8 +30,8 @@ use sha2::{Digest, Sha256};
 use crate::buffer::{DropObserver, GrowthObserver, ResetObserver};
 
 use super::backend::{
-    AnchoredDir, EntryStat, FileIdentity, OutputBackend, PlatformContext, StageFile,
-    SystemOutputBackend, WalkError,
+    AnchoredDir, CreatedStage, CreationError, EntryStat, FileIdentity, OutputBackend,
+    PlatformContext, StageFile, SystemOutputBackend, WalkError,
 };
 use super::{
     ArtifactDestination, ArtifactOutputConfig, CommittedState, OutputDirectory,
@@ -70,8 +86,19 @@ impl Drop for TempTree {
 struct FaultPlan {
     unsupported_platform: bool,
     dir_create_error: Option<ErrorKind>,
+    dir_open_child_error: Option<WalkError>,
+    dir_stat_error: Option<ErrorKind>,
+    canonical_path_error: Option<ErrorKind>,
+    canonical_path_fail_on_call: Option<usize>,
+    canonical_path_calls: usize,
+    dir_identity_override: Option<FileIdentity>,
+    ancestor_identities_extra: Option<FileIdentity>,
+    remove_dir_error: Option<ErrorKind>,
+    swap_created_dir_on_open: bool,
     dir_stat_override_mode: Option<u32>,
+    stage_stat_error: Option<ErrorKind>,
     stage_stat_override_mode: Option<u32>,
+    replace_stage_after_create: bool,
     write_fail_after_bytes: Option<(usize, ErrorKind)>,
     write_interrupted_once: bool,
     flush_error: Option<ErrorKind>,
@@ -143,12 +170,17 @@ impl StageFile for FaultInjectingStageFile {
     }
 
     fn stat(&self) -> io::Result<EntryStat> {
+        let (stat_error, override_mode) = {
+            let guard = self
+                .plan
+                .lock()
+                .map_err(|_| io::Error::from(ErrorKind::Other))?;
+            (guard.stage_stat_error, guard.stage_stat_override_mode)
+        };
+        if let Some(kind) = stat_error {
+            return Err(kind.into());
+        }
         let mut stat = self.inner.stat()?;
-        let override_mode = self
-            .plan
-            .lock()
-            .map_err(|_| io::Error::from(ErrorKind::Other))?
-            .stage_stat_override_mode;
         if let Some(mode) = override_mode {
             stat.mode = (stat.mode & !0o7777) | (mode & 0o7777);
         }
@@ -194,6 +226,31 @@ impl OutputBackend for FaultInjectingBackend {
     }
 
     fn open_child_dir(&self, parent: &AnchoredDir, name: &OsStr) -> Result<AnchoredDir, WalkError> {
+        let (error, swap) = {
+            let mut guard = self
+                .plan
+                .lock()
+                .map_err(|_| WalkError::Io(ErrorKind::Other))?;
+            (
+                guard.dir_open_child_error,
+                std::mem::take(&mut guard.swap_created_dir_on_open),
+            )
+        };
+        if swap {
+            let parent_path = self
+                .inner
+                .canonical_dir_path(parent)
+                .map_err(|err| WalkError::Io(err.kind()))?;
+            let created_path = parent_path.join(name);
+            let mut moved_name = name.to_os_string();
+            moved_name.push("-moved");
+            let moved_path = parent_path.join(moved_name);
+            fs::rename(&created_path, &moved_path).map_err(|err| WalkError::Io(err.kind()))?;
+            fs::create_dir(&created_path).map_err(|err| WalkError::Io(err.kind()))?;
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
         self.inner.open_child_dir(parent, name)
     }
 
@@ -201,13 +258,26 @@ impl OutputBackend for FaultInjectingBackend {
         self.inner.verify_dir_anchor(dir)
     }
 
-    fn dir_stat(&self, dir: &AnchoredDir) -> io::Result<EntryStat> {
-        let mut stat = self.inner.dir_stat(dir)?;
-        let override_mode = self
-            .plan
+    fn dir_identity(&self, dir: &AnchoredDir) -> FileIdentity {
+        self.plan
             .lock()
-            .map_err(|_| io::Error::from(ErrorKind::Other))?
-            .dir_stat_override_mode;
+            .ok()
+            .and_then(|guard| guard.dir_identity_override)
+            .unwrap_or_else(|| self.inner.dir_identity(dir))
+    }
+
+    fn dir_stat(&self, dir: &AnchoredDir) -> io::Result<EntryStat> {
+        let (stat_error, override_mode) = {
+            let guard = self
+                .plan
+                .lock()
+                .map_err(|_| io::Error::from(ErrorKind::Other))?;
+            (guard.dir_stat_error, guard.dir_stat_override_mode)
+        };
+        if let Some(kind) = stat_error {
+            return Err(kind.into());
+        }
+        let mut stat = self.inner.dir_stat(dir)?;
         if let Some(mode) = override_mode {
             stat.mode = (stat.mode & !0o7777) | (mode & 0o7777);
         }
@@ -227,11 +297,41 @@ impl OutputBackend for FaultInjectingBackend {
     }
 
     fn canonical_dir_path(&self, dir: &AnchoredDir) -> io::Result<PathBuf> {
+        let should_fail = {
+            let mut guard = self
+                .plan
+                .lock()
+                .map_err(|_| io::Error::from(ErrorKind::Other))?;
+            guard.canonical_path_calls += 1;
+            let call = guard.canonical_path_calls;
+            guard.canonical_path_error.is_some()
+                && guard
+                    .canonical_path_fail_on_call
+                    .is_none_or(|target| target == call)
+        };
+        if should_fail {
+            let kind = self
+                .plan
+                .lock()
+                .map_err(|_| io::Error::from(ErrorKind::Other))?
+                .canonical_path_error
+                .unwrap_or(ErrorKind::Other);
+            return Err(kind.into());
+        }
         self.inner.canonical_dir_path(dir)
     }
 
     fn ancestor_identities(&self, dir: &AnchoredDir) -> io::Result<BTreeSet<FileIdentity>> {
-        self.inner.ancestor_identities(dir)
+        let mut identities = self.inner.ancestor_identities(dir)?;
+        let extra = self
+            .plan
+            .lock()
+            .map_err(|_| io::Error::from(ErrorKind::Other))?
+            .ancestor_identities_extra;
+        if let Some(identity) = extra {
+            identities.insert(identity);
+        }
+        Ok(identities)
     }
 
     fn inspect_protected_root(
@@ -245,14 +345,18 @@ impl OutputBackend for FaultInjectingBackend {
         self.inner.symlink_stat_in_dir(dir, name)
     }
 
-    fn create_private_dir_in_dir(&self, parent: &AnchoredDir, name: &OsStr) -> io::Result<()> {
+    fn create_private_dir_in_dir(
+        &self,
+        parent: &AnchoredDir,
+        name: &OsStr,
+    ) -> Result<FileIdentity, CreationError> {
         let err = self
             .plan
             .lock()
-            .map_err(|_| io::Error::from(ErrorKind::Other))?
+            .map_err(|_| CreationError::not_created(ErrorKind::Other))?
             .dir_create_error;
         if let Some(kind) = err {
-            return Err(io::Error::from(kind));
+            return Err(CreationError::not_created(kind));
         }
         self.inner.create_private_dir_in_dir(parent, name)
     }
@@ -263,6 +367,14 @@ impl OutputBackend for FaultInjectingBackend {
         name: &OsStr,
         expected: FileIdentity,
     ) -> io::Result<()> {
+        let error = self
+            .plan
+            .lock()
+            .map_err(|_| io::Error::from(ErrorKind::Other))?
+            .remove_dir_error;
+        if let Some(kind) = error {
+            return Err(kind.into());
+        }
         self.inner.remove_dir_in_dir(parent, name, expected)
     }
 
@@ -270,21 +382,38 @@ impl OutputBackend for FaultInjectingBackend {
         &self,
         dir: &AnchoredDir,
         name: &OsStr,
-    ) -> io::Result<Box<dyn StageFile>> {
-        {
+    ) -> Result<CreatedStage, CreationError> {
+        let replace = {
             let mut guard = self
                 .plan
                 .lock()
-                .map_err(|_| io::Error::from(ErrorKind::Other))?;
+                .map_err(|_| CreationError::not_created(ErrorKind::Other))?;
             guard.stage_create_calls += 1;
+            std::mem::take(&mut guard.replace_stage_after_create)
+        };
+        let CreatedStage {
+            file: inner_file,
+            identity,
+        } = self.inner.create_private_stage_file(dir, name)?;
+        if replace {
+            self.inner
+                .unlink_file_in_dir(dir, name, identity)
+                .map_err(|err| CreationError::created_unverified(err.kind()))?;
+            let replacement = self
+                .inner
+                .create_private_stage_file(dir, name)
+                .map_err(|err| CreationError::created_unverified(err.kind))?;
+            drop(replacement.file);
         }
-        let inner = self.inner.create_private_stage_file(dir, name)?;
-        Ok(Box::new(FaultInjectingStageFile {
-            inner,
-            plan: Arc::clone(&self.plan),
-            written: 0,
-            interrupted_used: false,
-        }))
+        Ok(CreatedStage {
+            file: Box::new(FaultInjectingStageFile {
+                inner: inner_file,
+                plan: Arc::clone(&self.plan),
+                written: 0,
+                interrupted_used: false,
+            }),
+            identity,
+        })
     }
 
     fn hard_link_in_dir(
@@ -970,5 +1099,348 @@ fn t12_3_abort_cleanup_failure_still_wipes_memory_and_reports_operational_failur
     let obs = obs.borrow();
     assert!(obs.resets.iter().any(|&(len, zeroed)| len == 26 && zeroed));
     assert!(obs.drops.iter().all(|&(_, zeroed)| zeroed));
+    Ok(())
+}
+
+#[test]
+fn t12_3_directory_creation_early_failures_remove_owned_directory() -> Result<(), Box<dyn Error>> {
+    let cases = [
+        (
+            "child_open_permission",
+            FaultPlan {
+                dir_open_child_error: Some(WalkError::PermissionDenied),
+                ..FaultPlan::default()
+            },
+            OutputRuntimeErrorKind::DirectoryCreateFailed(ErrorKind::PermissionDenied),
+        ),
+        (
+            "child_open_missing",
+            FaultPlan {
+                dir_open_child_error: Some(WalkError::NotFound),
+                ..FaultPlan::default()
+            },
+            OutputRuntimeErrorKind::DestinationChanged,
+        ),
+        (
+            "dir_stat_error",
+            FaultPlan {
+                dir_stat_error: Some(ErrorKind::Other),
+                ..FaultPlan::default()
+            },
+            OutputRuntimeErrorKind::AnchorUnavailable,
+        ),
+        (
+            "canonical_path_error",
+            FaultPlan {
+                canonical_path_error: Some(ErrorKind::Other),
+                canonical_path_fail_on_call: Some(2),
+                ..FaultPlan::default()
+            },
+            OutputRuntimeErrorKind::AnchorUnavailable,
+        ),
+    ];
+
+    for (case, plan, expected_kind) in cases {
+        let tree = TempTree::new()?;
+        let src = tree.create_dir("src")?;
+        let out_dir = tree.path("out");
+        let (backend, _) = FaultInjectingBackend::new(plan);
+        let preflight = OutputDirectory::preflight_with_backend(
+            backend,
+            &out_dir,
+            &[src.as_path()],
+            OutputDirectoryConfig::default(),
+        )?;
+        let err = match preflight.create() {
+            Ok(_) => return Err(format!("case={case}: expected create failure").into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.exit_code(), 4, "case={case}");
+        assert_eq!(err.kind(), expected_kind, "case={case}");
+        assert_eq!(err.cleanup_error(), None, "case={case}");
+        assert!(!err.is_committed(), "case={case}");
+        assert!(!out_dir.exists(), "case={case}");
+        assert_eq!(
+            list_entry_names(&tree.root)?,
+            vec!["src".to_string()],
+            "case={case}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn t12_3_directory_creation_cleanup_failure_and_replacement_are_reported_without_unlinking()
+-> Result<(), Box<dyn Error>> {
+    // Cleanup failure leaves the owned empty 0700 directory and reports the
+    // secondary cleanup error with the primary creation failure.
+    let tree = TempTree::new()?;
+    let src = tree.create_dir("src")?;
+    let out_dir = tree.path("out");
+    let (backend, _) = FaultInjectingBackend::new(FaultPlan {
+        dir_open_child_error: Some(WalkError::PermissionDenied),
+        remove_dir_error: Some(ErrorKind::PermissionDenied),
+        ..FaultPlan::default()
+    });
+    let preflight = OutputDirectory::preflight_with_backend(
+        backend,
+        &out_dir,
+        &[src.as_path()],
+        OutputDirectoryConfig::default(),
+    )?;
+    let err = match preflight.create() {
+        Ok(_) => return Err("expected directory create failure".into()),
+        Err(err) => err,
+    };
+    assert_eq!(err.exit_code(), 4);
+    assert_eq!(
+        err.kind(),
+        OutputRuntimeErrorKind::DirectoryCreateFailed(ErrorKind::PermissionDenied)
+    );
+    assert_eq!(err.cleanup_error(), Some(ErrorKind::PermissionDenied));
+    assert!(!err.is_committed());
+    assert!(out_dir.is_dir());
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::symlink_metadata(&out_dir)?.mode() & 0o7777, 0o700);
+    }
+    assert_eq!(
+        list_entry_names(&tree.root)?,
+        vec!["out".to_string(), "src".to_string()]
+    );
+
+    // A replacement directory swapped in before open verification is never
+    // unlinked during cleanup, and the unresolved ownership is reported.
+    for (case, open_error, expected_kind) in [
+        (
+            "swap_open_ok",
+            None,
+            OutputRuntimeErrorKind::DestinationChanged,
+        ),
+        (
+            "swap_open_error",
+            Some(WalkError::PermissionDenied),
+            OutputRuntimeErrorKind::DirectoryCreateFailed(ErrorKind::PermissionDenied),
+        ),
+    ] {
+        let tree = TempTree::new()?;
+        let src = tree.create_dir("src")?;
+        let out_dir = tree.path("out");
+        let moved_dir = tree.path("out-moved");
+        let (backend, _) = FaultInjectingBackend::new(FaultPlan {
+            swap_created_dir_on_open: true,
+            dir_open_child_error: open_error,
+            ..FaultPlan::default()
+        });
+        let preflight = OutputDirectory::preflight_with_backend(
+            backend,
+            &out_dir,
+            &[src.as_path()],
+            OutputDirectoryConfig::default(),
+        )?;
+        let err = match preflight.create() {
+            Ok(_) => return Err(format!("case={case}: expected create failure").into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.exit_code(), 4, "case={case}");
+        assert_eq!(err.kind(), expected_kind, "case={case}");
+        assert_eq!(err.cleanup_error(), Some(ErrorKind::Other), "case={case}");
+        assert!(!err.is_committed(), "case={case}");
+        assert!(out_dir.is_dir(), "case={case}: replacement must remain");
+        assert!(moved_dir.is_dir(), "case={case}: moved original remains");
+        assert_eq!(
+            list_entry_names(&tree.root)?,
+            vec![
+                "out".to_string(),
+                "out-moved".to_string(),
+                "src".to_string()
+            ],
+            "case={case}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn t12_3_initial_stage_stat_failure_cleans_owned_temp_or_reports_unverified_cleanup()
+-> Result<(), Box<dyn Error>> {
+    // Initial stat failure still removes the owned 0600 staging file.
+    let tree = TempTree::new()?;
+    let src = tree.create_dir("src")?;
+    let out_dir = tree.path("out");
+    let (backend, plan) = FaultInjectingBackend::new(FaultPlan {
+        stage_stat_error: Some(ErrorKind::PermissionDenied),
+        ..FaultPlan::default()
+    });
+    let mut dir = OutputDirectory::preflight_with_backend(
+        backend,
+        &out_dir,
+        &[src.as_path()],
+        OutputDirectoryConfig::default(),
+    )?
+    .create()?;
+    let err = match dir.begin_stage("00001.txt") {
+        Ok(_) => return Err("expected initial stage stat failure".into()),
+        Err(err) => err,
+    };
+    assert_eq!(err.exit_code(), 4);
+    assert_eq!(
+        err.kind(),
+        OutputRuntimeErrorKind::StageCreateFailed(ErrorKind::PermissionDenied)
+    );
+    assert_eq!(err.cleanup_error(), None);
+    assert!(!err.is_committed());
+    assert!(list_entry_names(&out_dir)?.is_empty());
+    assert!(!out_dir.join("00001.txt").exists());
+    let guard = plan.lock().map_err(|_| "lock poisoned")?;
+    assert_eq!(guard.unlink_calls, 1);
+    drop(guard);
+
+    // Cleanup failure leaves only the empty 0600 temp and reports the secondary
+    // cleanup error.
+    let tree = TempTree::new()?;
+    let src = tree.create_dir("src")?;
+    let out_dir = tree.path("out");
+    let (backend, _) = FaultInjectingBackend::new(FaultPlan {
+        stage_stat_error: Some(ErrorKind::PermissionDenied),
+        unlink_error: Some(ErrorKind::PermissionDenied),
+        ..FaultPlan::default()
+    });
+    let mut dir = OutputDirectory::preflight_with_backend(
+        backend,
+        &out_dir,
+        &[src.as_path()],
+        OutputDirectoryConfig::default(),
+    )?
+    .create()?;
+    let err = match dir.begin_stage("00001.txt") {
+        Ok(_) => return Err("expected initial stage stat failure".into()),
+        Err(err) => err,
+    };
+    assert_eq!(err.exit_code(), 4);
+    assert_eq!(
+        err.kind(),
+        OutputRuntimeErrorKind::StageCreateFailed(ErrorKind::PermissionDenied)
+    );
+    assert_eq!(err.cleanup_error(), Some(ErrorKind::PermissionDenied));
+    let entries = list_entry_names(&out_dir)?;
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].starts_with(".veilrag-stage-"));
+    let temp_path = out_dir.join(&entries[0]);
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(&temp_path)?;
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(meta.len(), 0);
+    }
+
+    // A replacement staging entry is never unlinked by identity-based cleanup.
+    let tree = TempTree::new()?;
+    let src = tree.create_dir("src")?;
+    let out_dir = tree.path("out");
+    let (backend, _) = FaultInjectingBackend::new(FaultPlan {
+        stage_stat_error: Some(ErrorKind::PermissionDenied),
+        replace_stage_after_create: true,
+        ..FaultPlan::default()
+    });
+    let mut dir = OutputDirectory::preflight_with_backend(
+        backend,
+        &out_dir,
+        &[src.as_path()],
+        OutputDirectoryConfig::default(),
+    )?
+    .create()?;
+    let err = match dir.begin_stage("00001.txt") {
+        Ok(_) => return Err("expected initial stage stat failure".into()),
+        Err(err) => err,
+    };
+    assert_eq!(err.exit_code(), 4);
+    assert_eq!(
+        err.kind(),
+        OutputRuntimeErrorKind::StageCreateFailed(ErrorKind::PermissionDenied)
+    );
+    assert_eq!(err.cleanup_error(), Some(ErrorKind::Other));
+    let entries = list_entry_names(&out_dir)?;
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].starts_with(".veilrag-stage-"));
+    assert!(out_dir.join(&entries[0]).is_file());
+    assert!(!out_dir.join("00001.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn t12_3_destination_disjointness_checks_anchored_identity_aliases() -> Result<(), Box<dyn Error>> {
+    // Two different canonical parent paths that resolve to the same directory
+    // identity collide when planning the same final entry name, while distinct
+    // sibling names remain allowed.
+    let tree = TempTree::new()?;
+    let src = tree.create_dir("src")?;
+    let parent_a = tree.create_dir("parent_a")?;
+    let parent_b = tree.create_dir("parent_b")?;
+    let synthetic_parent = FileIdentity {
+        dev: 99,
+        ino: 9_999,
+    };
+    let (backend, _) = FaultInjectingBackend::new(FaultPlan {
+        dir_identity_override: Some(synthetic_parent),
+        ..FaultPlan::default()
+    });
+    let preflight_dir = OutputDirectory::preflight_with_backend(
+        backend.clone(),
+        &parent_a.join("out"),
+        &[src.as_path()],
+        OutputDirectoryConfig::default(),
+    )?;
+    let alias_collision = ArtifactDestination::preflight_with_backend(
+        backend.clone(),
+        &parent_b.join("out"),
+        &[src.as_path()],
+        ArtifactOutputConfig::default(),
+    )?;
+    assert_eq!(
+        alias_collision.ensure_disjoint_from_preflighted_dir(&preflight_dir),
+        Err(OutputPreflightError::OverlappingDestination)
+    );
+    let sibling_artifact = ArtifactDestination::preflight_with_backend(
+        backend,
+        &parent_b.join("manifest.json"),
+        &[src.as_path()],
+        ArtifactOutputConfig::default(),
+    )?;
+    assert_eq!(
+        sibling_artifact.ensure_disjoint_from_preflighted_dir(&preflight_dir),
+        Ok(())
+    );
+
+    // An artifact whose parent ancestry contains the created output directory
+    // identity is rejected even when canonical paths differ.
+    let tree = TempTree::new()?;
+    let src = tree.create_dir("src")?;
+    let out_dir_path = tree.path("out");
+    let other_parent = tree.create_dir("other_parent")?;
+    let (backend, plan) = FaultInjectingBackend::new(FaultPlan::default());
+    let out_dir = OutputDirectory::preflight_with_backend(
+        backend.clone(),
+        &out_dir_path,
+        &[src.as_path()],
+        OutputDirectoryConfig::default(),
+    )?
+    .create()?;
+    let output_identity = out_dir.dir.identity();
+    let artifact = ArtifactDestination::preflight_with_backend(
+        backend,
+        &other_parent.join("manifest.json"),
+        &[src.as_path()],
+        ArtifactOutputConfig::default(),
+    )?;
+    assert_eq!(artifact.ensure_disjoint_from_output_dir(&out_dir), Ok(()));
+    {
+        let mut guard = plan.lock().map_err(|_| "lock poisoned")?;
+        guard.ancestor_identities_extra = Some(output_identity);
+    }
+    assert_eq!(
+        artifact.ensure_disjoint_from_output_dir(&out_dir),
+        Err(OutputPreflightError::OverlappingDestination)
+    );
     Ok(())
 }

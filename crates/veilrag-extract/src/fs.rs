@@ -554,6 +554,20 @@ fn inconsistent_outcome(kind: EntryKind, reason: InconsistencyReason) -> Extract
     }
 }
 
+#[derive(Clone, Copy)]
+enum BoundedReadState {
+    Complete,
+    Truncated,
+    IoError(ErrorKind),
+}
+
+fn partial_read_length_mismatch(bytes_read: usize, expected_len: u64) -> bool {
+    match u64::try_from(bytes_read) {
+        Ok(read) => read > expected_len,
+        Err(_) => true,
+    }
+}
+
 pub(crate) fn extract_regular_file_with_evidence<F: FileSystem>(
     fs: &F,
     path: &Path,
@@ -612,34 +626,23 @@ pub(crate) fn extract_regular_file_with_evidence<F: FileSystem>(
         }
     };
 
-    let (outcome, bytes_read, sha256) =
+    let (outcome, bytes_read, sha256, read_state) =
         match extract_bounded_with_digest(&mut *file, config, format.structured_format()) {
-            BoundedReadResult::IoError { kind, bytes_read } => {
-                return DocumentEvidence::new(
-                    Some(format),
-                    ExtractionOutcome::Unreadable(UnreadableReason::Io(kind)),
-                    bytes_read,
-                    ReadConsistency::IoError(kind),
-                    None,
-                );
-            }
+            BoundedReadResult::IoError { kind, bytes_read } => (
+                ExtractionOutcome::Unreadable(UnreadableReason::Io(kind)),
+                bytes_read,
+                None,
+                BoundedReadState::IoError(kind),
+            ),
             BoundedReadResult::Truncated {
                 outcome,
                 bytes_read,
-            } => {
-                return DocumentEvidence::new(
-                    Some(format),
-                    outcome,
-                    bytes_read,
-                    ReadConsistency::Truncated,
-                    None,
-                );
-            }
+            } => (outcome, bytes_read, None, BoundedReadState::Truncated),
             BoundedReadResult::Complete {
                 outcome,
                 bytes_read,
                 sha256,
-            } => (outcome, bytes_read, sha256),
+            } => (outcome, bytes_read, sha256, BoundedReadState::Complete),
         };
 
     let post_handle = match file.metadata() {
@@ -705,34 +708,76 @@ pub(crate) fn extract_regular_file_with_evidence<F: FileSystem>(
         }
     };
 
-    if u64::try_from(bytes_read).ok() != Some(pre_handle.len) {
-        drop(outcome);
-        return DocumentEvidence::new(
-            Some(format),
-            ExtractionOutcome::Unreadable(UnreadableReason::Io(ErrorKind::InvalidData)),
-            bytes_read,
-            ReadConsistency::Inconsistent(InconsistencyReason::LengthMismatch),
-            None,
-        );
-    }
+    match read_state {
+        BoundedReadState::Complete => {
+            if u64::try_from(bytes_read).ok() != Some(pre_handle.len) {
+                drop(outcome);
+                return DocumentEvidence::new(
+                    Some(format),
+                    ExtractionOutcome::Unreadable(UnreadableReason::Io(ErrorKind::InvalidData)),
+                    bytes_read,
+                    ReadConsistency::Inconsistent(InconsistencyReason::LengthMismatch),
+                    None,
+                );
+            }
 
-    if !(pre_identity_available && handle_identity_available && post_identity_available) {
-        return DocumentEvidence::new(
-            Some(format),
-            outcome,
-            bytes_read,
-            ReadConsistency::PlatformIdentityUnavailable,
-            None,
-        );
-    }
+            if !(pre_identity_available && handle_identity_available && post_identity_available) {
+                return DocumentEvidence::new(
+                    Some(format),
+                    outcome,
+                    bytes_read,
+                    ReadConsistency::PlatformIdentityUnavailable,
+                    None,
+                );
+            }
 
-    DocumentEvidence::new(
-        Some(format),
-        outcome,
-        bytes_read,
-        ReadConsistency::Consistent,
-        sha256,
-    )
+            DocumentEvidence::new(
+                Some(format),
+                outcome,
+                bytes_read,
+                ReadConsistency::Consistent,
+                sha256,
+            )
+        }
+        BoundedReadState::Truncated => {
+            if partial_read_length_mismatch(bytes_read, pre_handle.len) {
+                drop(outcome);
+                return DocumentEvidence::new(
+                    Some(format),
+                    ExtractionOutcome::Unreadable(UnreadableReason::Io(ErrorKind::InvalidData)),
+                    bytes_read,
+                    ReadConsistency::Inconsistent(InconsistencyReason::LengthMismatch),
+                    None,
+                );
+            }
+            DocumentEvidence::new(
+                Some(format),
+                outcome,
+                bytes_read,
+                ReadConsistency::Truncated,
+                None,
+            )
+        }
+        BoundedReadState::IoError(kind) => {
+            if partial_read_length_mismatch(bytes_read, pre_handle.len) {
+                drop(outcome);
+                return DocumentEvidence::new(
+                    Some(format),
+                    ExtractionOutcome::Unreadable(UnreadableReason::Io(ErrorKind::InvalidData)),
+                    bytes_read,
+                    ReadConsistency::Inconsistent(InconsistencyReason::LengthMismatch),
+                    None,
+                );
+            }
+            DocumentEvidence::new(
+                Some(format),
+                outcome,
+                bytes_read,
+                ReadConsistency::IoError(kind),
+                None,
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1417,8 +1462,8 @@ mod tests {
             // Truncated read stops at cap + 1 and never emits a digest.
             let over_meta = meta(EntryKind::File, 12, Some(77), 100, 0);
             let over_fs = ScriptedEvidenceFs::new(
-                vec![Ok(over_meta)],
-                vec![Ok(over_meta)],
+                vec![Ok(over_meta), Ok(over_meta)],
+                vec![Ok(over_meta), Ok(over_meta)],
                 vec![ChunkStep::Data(b"123456789012".to_vec())],
             );
             let over = extract_file_with_evidence_and_fs(
@@ -1643,10 +1688,10 @@ mod tests {
             );
             assert_eq!(res.sha256(), None);
 
-            // Mid-read I/O error yields IoError and no digest.
+            // Mid-read I/O error yields IoError and no digest after post-read checks.
             let io_err = ScriptedEvidenceFs::new(
-                vec![Ok(base)],
-                vec![Ok(base)],
+                vec![Ok(base), Ok(base)],
+                vec![Ok(base), Ok(base)],
                 vec![
                     ChunkStep::Data(b"ab".to_vec()),
                     ChunkStep::Error(ErrorKind::BrokenPipe),
@@ -1663,6 +1708,158 @@ mod tests {
                 ReadConsistency::IoError(ErrorKind::BrokenPipe)
             );
             assert_eq!(res.sha256(), None);
+            assert_eq!(
+                res.outcome(),
+                &ExtractionOutcome::Unreadable(UnreadableReason::Io(ErrorKind::BrokenPipe))
+            );
+        }
+
+        #[test]
+        fn t12_1_truncated_and_io_error_reads_still_verify_post_read_metadata()
+        -> Result<(), Box<dyn Error>> {
+            let over = meta(EntryKind::File, 12, Some(77), 100, 0);
+            let post_handle_drift = meta(EntryKind::File, 12, Some(77), 101, 0);
+            let post_path_swap = meta(EntryKind::File, 12, Some(78), 100, 0);
+
+            // Stable structured truncation preserves partial prefix findings while
+            // still performing post-read handle and path checks, with no digest.
+            let stable_truncation = ScriptedEvidenceFs::new(
+                vec![Ok(over), Ok(over)],
+                vec![Ok(over), Ok(over)],
+                vec![ChunkStep::Data(b"{\"a\":123456789}".to_vec())],
+            );
+            let evidence = extract_file_with_evidence_and_fs(
+                &stable_truncation,
+                Path::new("doc.json"),
+                ExtractionConfig::new(4),
+            );
+            assert_eq!(stable_truncation.open_calls(), 1);
+            assert_eq!(stable_truncation.read_calls(), 1);
+            assert_eq!(stable_truncation.delivered_bytes(), 5);
+            assert_eq!(evidence.format(), Some(DocumentFormat::Json));
+            assert_eq!(evidence.bytes_read(), 5);
+            assert_eq!(evidence.read_consistency(), ReadConsistency::Truncated);
+            assert_eq!(evidence.sha256(), None);
+            assert!(matches!(
+                evidence.outcome(),
+                ExtractionOutcome::StructuredPrefix {
+                    format: crate::read::StructuredFormat::Json,
+                    limit: 4,
+                    bytes_read: 5,
+                    ..
+                }
+            ));
+
+            // Truncated read whose handle metadata changes is inconsistent and
+            // drops partial text instead of presenting it as a stable truncation.
+            let truncated_handle_drift = ScriptedEvidenceFs::new(
+                vec![Ok(over), Ok(over)],
+                vec![Ok(over), Ok(post_handle_drift)],
+                vec![ChunkStep::Data(b"{\"a\":123456789}".to_vec())],
+            );
+            let evidence = extract_file_with_evidence_and_fs(
+                &truncated_handle_drift,
+                Path::new("doc.json"),
+                ExtractionConfig::new(4),
+            );
+            assert_eq!(
+                evidence.read_consistency(),
+                ReadConsistency::Inconsistent(InconsistencyReason::MetadataChanged)
+            );
+            assert_eq!(evidence.sha256(), None);
+            assert!(evidence.outcome().text().is_none());
+
+            // Truncated read whose path is swapped is inconsistent and carries no
+            // prefix or digest.
+            let truncated_path_swap = ScriptedEvidenceFs::new(
+                vec![Ok(over), Ok(post_path_swap)],
+                vec![Ok(over), Ok(over)],
+                vec![ChunkStep::Data(b"{\"a\":123456789}".to_vec())],
+            );
+            let evidence = extract_file_with_evidence_and_fs(
+                &truncated_path_swap,
+                Path::new("doc.json"),
+                ExtractionConfig::new(4),
+            );
+            assert_eq!(
+                evidence.read_consistency(),
+                ReadConsistency::Inconsistent(InconsistencyReason::IdentityChanged)
+            );
+            assert_eq!(evidence.sha256(), None);
+            assert!(evidence.outcome().text().is_none());
+
+            // Post-read metadata errors on a truncated read report VerificationIo
+            // and no digest.
+            let truncated_handle_io = ScriptedEvidenceFs::new(
+                vec![Ok(over), Ok(over)],
+                vec![Ok(over), Err(ErrorKind::PermissionDenied)],
+                vec![ChunkStep::Data(b"{\"a\":123456789}".to_vec())],
+            );
+            let evidence = extract_file_with_evidence_and_fs(
+                &truncated_handle_io,
+                Path::new("doc.json"),
+                ExtractionConfig::new(4),
+            );
+            assert_eq!(
+                evidence.read_consistency(),
+                ReadConsistency::Inconsistent(InconsistencyReason::VerificationIo(
+                    ErrorKind::PermissionDenied
+                ))
+            );
+            assert_eq!(evidence.sha256(), None);
+            assert_eq!(
+                evidence.outcome(),
+                &ExtractionOutcome::Unreadable(UnreadableReason::Io(ErrorKind::PermissionDenied))
+            );
+
+            // Failed read with stable post-read metadata stays an IoError with no
+            // digest and no retained partial text.
+            let base = meta(EntryKind::File, 4, Some(10), 100, 0);
+            let stable_io = ScriptedEvidenceFs::new(
+                vec![Ok(base), Ok(base)],
+                vec![Ok(base), Ok(base)],
+                vec![
+                    ChunkStep::Data(b"ab".to_vec()),
+                    ChunkStep::Error(ErrorKind::BrokenPipe),
+                ],
+            );
+            let evidence = extract_file_with_evidence_and_fs(
+                &stable_io,
+                Path::new("failed.json"),
+                ExtractionConfig::default(),
+            );
+            assert_eq!(evidence.bytes_read(), 2);
+            assert_eq!(
+                evidence.read_consistency(),
+                ReadConsistency::IoError(ErrorKind::BrokenPipe)
+            );
+            assert_eq!(evidence.sha256(), None);
+            assert_eq!(
+                evidence.outcome(),
+                &ExtractionOutcome::Unreadable(UnreadableReason::Io(ErrorKind::BrokenPipe))
+            );
+
+            // Failed read whose post-read path metadata changes is inconsistent.
+            let post_path_meta_drift = meta(EntryKind::File, 4, Some(10), 101, 0);
+            let io_path_drift = ScriptedEvidenceFs::new(
+                vec![Ok(base), Ok(post_path_meta_drift)],
+                vec![Ok(base), Ok(base)],
+                vec![
+                    ChunkStep::Data(b"ab".to_vec()),
+                    ChunkStep::Error(ErrorKind::BrokenPipe),
+                ],
+            );
+            let evidence = extract_file_with_evidence_and_fs(
+                &io_path_drift,
+                Path::new("failed.txt"),
+                ExtractionConfig::default(),
+            );
+            assert_eq!(
+                evidence.read_consistency(),
+                ReadConsistency::Inconsistent(InconsistencyReason::MetadataChanged)
+            );
+            assert_eq!(evidence.sha256(), None);
+            Ok(())
         }
 
         #[test]

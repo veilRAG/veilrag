@@ -4,27 +4,136 @@
 mod common;
 
 use std::error::Error;
-use std::fs;
-use std::path::Path;
 
 use common::TestDir;
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+)))]
+use veilrag_extract::{
+    ArtifactDestination, ArtifactOutputConfig, OutputDirectory, OutputDirectoryConfig,
+    OutputPreflightError,
+};
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
+use std::fs;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
+use std::path::Path;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
 use veilrag_extract::{
     ArtifactDestination, ArtifactOutputConfig, CommittedState, OutputDirectory,
     OutputDirectoryConfig, OutputPreflightError, OutputRuntimeErrorKind,
 };
 
-#[cfg(unix)]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
 fn entry_mode(path: &Path) -> Result<u32, Box<dyn Error>> {
     use std::os::unix::fs::MetadataExt;
     Ok(fs::symlink_metadata(path)?.mode() & 0o7777)
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
 fn entry_nlink(path: &Path) -> Result<u64, Box<dyn Error>> {
     use std::os::unix::fs::MetadataExt;
     Ok(fs::symlink_metadata(path)?.nlink())
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
 fn dir_entries(dir: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -34,7 +143,63 @@ fn dir_entries(dir: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     Ok(names)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+)))]
+#[test]
+fn t12_3_unsupported_platform_preflight_returns_2_without_writes() -> Result<(), Box<dyn Error>> {
+    let tree = TestDir::new()?;
+    let src = tree.create_dir("src")?;
+    let out_dir = tree.path("out_dir");
+    let out_file = tree.path("report.json");
+
+    let dir_err =
+        OutputDirectory::preflight(&out_dir, &[src.as_path()], OutputDirectoryConfig::default())
+            .err();
+    assert_eq!(dir_err, Some(OutputPreflightError::UnsupportedPlatform));
+    assert_eq!(OutputPreflightError::UnsupportedPlatform.exit_code(), 2);
+
+    let file_err = ArtifactDestination::preflight(
+        &out_file,
+        &[src.as_path()],
+        ArtifactOutputConfig::default(),
+    )
+    .err();
+    assert_eq!(file_err, Some(OutputPreflightError::UnsupportedPlatform));
+    assert_eq!(OutputPreflightError::UnsupportedPlatform.exit_code(), 2);
+
+    assert!(!out_dir.exists());
+    assert!(!out_file.exists());
+    Ok(())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
 #[test]
 fn t12_3_disjoint_fresh_destinations_enforce_0700_dir_and_0600_files_at_creation()
 -> Result<(), Box<dyn Error>> {
@@ -112,7 +277,21 @@ fn t12_3_disjoint_fresh_destinations_enforce_0700_dir_and_0600_files_at_creation
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
 #[test]
 fn t12_3_preflight_rejects_prior_entries_overlapping_trees_and_invalid_paths()
 -> Result<(), Box<dyn Error>> {
@@ -284,7 +463,21 @@ fn t12_3_preflight_rejects_prior_entries_overlapping_trees_and_invalid_paths()
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
 #[test]
 fn t12_3_preflight_rejects_symlinks_dangling_links_and_source_aliases() -> Result<(), Box<dyn Error>>
 {
@@ -383,7 +576,21 @@ fn t12_3_preflight_rejects_symlinks_dangling_links_and_source_aliases() -> Resul
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
 #[test]
 fn t12_3_changed_destinations_after_preflight_preserve_preexisting_data_and_clean_stage()
 -> Result<(), Box<dyn Error>> {
@@ -588,7 +795,21 @@ fn t12_3_changed_destinations_after_preflight_preserve_preexisting_data_and_clea
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
 #[test]
 fn t12_3_abort_abandoned_stages_and_boundary_limits_clean_up_reliably() -> Result<(), Box<dyn Error>>
 {
@@ -687,7 +908,21 @@ fn t12_3_abort_abandoned_stages_and_boundary_limits_clean_up_reliably() -> Resul
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
 #[test]
 fn t12_3_debug_and_display_never_disclose_paths_filenames_or_staged_markers()
 -> Result<(), Box<dyn Error>> {

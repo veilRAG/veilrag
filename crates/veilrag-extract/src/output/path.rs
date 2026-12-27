@@ -1,5 +1,5 @@
 use std::ffi::{OsStr, OsString};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use super::OutputPreflightError;
 
@@ -105,6 +105,21 @@ pub(crate) fn validate_child_file_name(name: &str) -> Result<OsString, ()> {
 
 /// Validates that a single OS component contains no separators, NUL bytes,
 /// or dot-directory names.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
 pub(crate) fn validate_single_os_name(name: &OsStr) -> Result<(), ()> {
     let bytes = name.as_encoded_bytes();
     if bytes.is_empty() || bytes == b"." || bytes == b".." {
@@ -125,8 +140,22 @@ pub(crate) fn paths_overlap(left: &Path, right: &Path) -> bool {
 /// Removes trailing redundant separators and trailing `.` segments from a
 /// protected root path so `symlink_metadata` inspects a terminal symlink
 /// instead of dereferencing it through a trailing `/` or `/.`.
-#[cfg(unix)]
-pub(crate) fn protected_root_probe_path(path: &Path) -> Option<PathBuf> {
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
+pub(crate) fn protected_root_probe_path(path: &Path) -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
     let bytes = path.as_os_str().as_bytes();
@@ -160,13 +189,10 @@ pub(crate) fn protected_root_probe_path(path: &Path) -> Option<PathBuf> {
     if end == bytes.len() {
         None
     } else {
-        Some(PathBuf::from(OsString::from_vec(bytes[..end].to_vec())))
+        Some(std::path::PathBuf::from(OsString::from_vec(
+            bytes[..end].to_vec(),
+        )))
     }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn protected_root_probe_path(_path: &Path) -> Option<PathBuf> {
-    None
 }
 
 fn validate_raw_component(part: &OsStr) -> Result<(), OutputPreflightError> {

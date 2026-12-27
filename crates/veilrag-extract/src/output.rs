@@ -50,12 +50,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 
 use crate::buffer::SensitiveBuffer;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
 use crate::buffer::{DropObserver, GrowthObserver, ResetObserver};
 
 use backend::{
-    AnchoredDir, DirEntryKind, FileIdentity, OutputBackend, StageFile, SystemOutputBackend,
-    WalkError,
+    AnchoredDir, CreatedStage, DirEntryKind, FileIdentity, OutputBackend, StageFile,
+    SystemOutputBackend, WalkError,
 };
 use path::{
     DestinationKind, STAGE_FILE_PREFIX, parse_destination_path, paths_overlap,
@@ -506,6 +521,7 @@ pub struct PreflightedOutputDir {
     backend: Arc<dyn OutputBackend>,
     expected_uid: u32,
     parent_dir: AnchoredDir,
+    parent_identity: FileIdentity,
     canonical_parent_path: PathBuf,
     dir_name: OsString,
     planned_canonical_path: PathBuf,
@@ -532,7 +548,9 @@ impl PreflightedOutputDir {
         if paths_overlap(
             &self.planned_canonical_path,
             &artifact.planned_canonical_path,
-        ) {
+        ) || (self.parent_identity == artifact.parent_identity
+            && self.dir_name == artifact.file_name)
+        {
             return Err(OutputPreflightError::OverlappingDestination);
         }
         Ok(())
@@ -550,38 +568,64 @@ impl PreflightedOutputDir {
             false,
         )?;
 
-        if let Err(err) = self
+        let created_id = match self
             .backend
             .create_private_dir_in_dir(&self.parent_dir, &self.dir_name)
         {
-            if err.kind() == ErrorKind::AlreadyExists {
-                return Err(OutputRuntimeError::uncommitted(
+            Ok(identity) => identity,
+            Err(err) if err.kind == ErrorKind::AlreadyExists => {
+                return Err(OutputRuntimeError::uncommitted_with_cleanup(
                     OutputRuntimeErrorKind::DestinationChanged,
+                    err.cleanup_error,
                 ));
             }
-            return Err(OutputRuntimeError::uncommitted(
-                OutputRuntimeErrorKind::DirectoryCreateFailed(err.kind()),
-            ));
-        }
+            Err(err) => {
+                return Err(OutputRuntimeError::uncommitted_with_cleanup(
+                    OutputRuntimeErrorKind::DirectoryCreateFailed(err.kind),
+                    err.cleanup_error,
+                ));
+            }
+        };
 
         let dir_handle = match self
             .backend
             .open_child_dir(&self.parent_dir, &self.dir_name)
         {
-            Ok(handle) => handle,
-            Err(WalkError::RejectedLink | WalkError::NotADirectory | WalkError::NotFound) => {
-                return Err(OutputRuntimeError::uncommitted(
-                    OutputRuntimeErrorKind::DestinationChanged,
-                ));
+            Ok(handle) => {
+                if handle.identity() != created_id {
+                    drop(handle);
+                    let cleanup_error = cleanup_created_dir(
+                        self.backend.as_ref(),
+                        &self.parent_dir,
+                        &self.dir_name,
+                        created_id,
+                    );
+                    return Err(OutputRuntimeError::uncommitted_with_cleanup(
+                        OutputRuntimeErrorKind::DestinationChanged,
+                        cleanup_error,
+                    ));
+                }
+                handle
             }
-            Err(WalkError::PermissionDenied) => {
-                return Err(OutputRuntimeError::uncommitted(
-                    OutputRuntimeErrorKind::DirectoryCreateFailed(ErrorKind::PermissionDenied),
-                ));
-            }
-            Err(WalkError::Io(kind)) => {
-                return Err(OutputRuntimeError::uncommitted(
-                    OutputRuntimeErrorKind::DirectoryCreateFailed(kind),
+            Err(walk_error) => {
+                let kind = match walk_error {
+                    WalkError::RejectedLink | WalkError::NotADirectory | WalkError::NotFound => {
+                        OutputRuntimeErrorKind::DestinationChanged
+                    }
+                    WalkError::PermissionDenied => {
+                        OutputRuntimeErrorKind::DirectoryCreateFailed(ErrorKind::PermissionDenied)
+                    }
+                    WalkError::Io(kind) => OutputRuntimeErrorKind::DirectoryCreateFailed(kind),
+                };
+                let cleanup_error = cleanup_created_dir(
+                    self.backend.as_ref(),
+                    &self.parent_dir,
+                    &self.dir_name,
+                    created_id,
+                );
+                return Err(OutputRuntimeError::uncommitted_with_cleanup(
+                    kind,
+                    cleanup_error,
                 ));
             }
         };
@@ -589,23 +633,44 @@ impl PreflightedOutputDir {
         let dir_stat = match self.backend.dir_stat(&dir_handle) {
             Ok(stat) => stat,
             Err(_) => {
-                return Err(OutputRuntimeError::uncommitted(
+                drop(dir_handle);
+                let cleanup_error = cleanup_created_dir(
+                    self.backend.as_ref(),
+                    &self.parent_dir,
+                    &self.dir_name,
+                    created_id,
+                );
+                return Err(OutputRuntimeError::uncommitted_with_cleanup(
                     OutputRuntimeErrorKind::AnchorUnavailable,
+                    cleanup_error,
                 ));
             }
         };
 
-        if dir_stat.kind != DirEntryKind::Directory
-            || dir_stat.uid != self.expected_uid
+        if dir_stat.kind != DirEntryKind::Directory || dir_stat.identity != created_id {
+            drop(dir_handle);
+            let cleanup_error = cleanup_created_dir(
+                self.backend.as_ref(),
+                &self.parent_dir,
+                &self.dir_name,
+                created_id,
+            );
+            return Err(OutputRuntimeError::uncommitted_with_cleanup(
+                OutputRuntimeErrorKind::DestinationChanged,
+                cleanup_error,
+            ));
+        }
+
+        if dir_stat.uid != self.expected_uid
             || (dir_stat.mode & MODE_BITS_MASK) != REQUIRED_DIR_MODE
         {
-            let created_id = dir_stat.identity;
             drop(dir_handle);
-            let cleanup_error = self
-                .backend
-                .remove_dir_in_dir(&self.parent_dir, &self.dir_name, created_id)
-                .err()
-                .map(|err| err.kind());
+            let cleanup_error = cleanup_created_dir(
+                self.backend.as_ref(),
+                &self.parent_dir,
+                &self.dir_name,
+                created_id,
+            );
             return Err(OutputRuntimeError::uncommitted_with_cleanup(
                 OutputRuntimeErrorKind::PermissionEnforcementFailed,
                 cleanup_error,
@@ -615,19 +680,27 @@ impl PreflightedOutputDir {
         let canonical_dir_path = match self.backend.canonical_dir_path(&dir_handle) {
             Ok(path) => path,
             Err(_) => {
-                return Err(OutputRuntimeError::uncommitted(
+                drop(dir_handle);
+                let cleanup_error = cleanup_created_dir(
+                    self.backend.as_ref(),
+                    &self.parent_dir,
+                    &self.dir_name,
+                    created_id,
+                );
+                return Err(OutputRuntimeError::uncommitted_with_cleanup(
                     OutputRuntimeErrorKind::AnchorUnavailable,
+                    cleanup_error,
                 ));
             }
         };
         if canonical_dir_path != self.planned_canonical_path {
-            let created_id = dir_stat.identity;
             drop(dir_handle);
-            let cleanup_error = self
-                .backend
-                .remove_dir_in_dir(&self.parent_dir, &self.dir_name, created_id)
-                .err()
-                .map(|err| err.kind());
+            let cleanup_error = cleanup_created_dir(
+                self.backend.as_ref(),
+                &self.parent_dir,
+                &self.dir_name,
+                created_id,
+            );
             return Err(OutputRuntimeError::uncommitted_with_cleanup(
                 OutputRuntimeErrorKind::DestinationChanged,
                 cleanup_error,
@@ -635,16 +708,16 @@ impl PreflightedOutputDir {
         }
 
         // Best-effort sync of the parent directory so the new directory entry
-        // is durable; if syncing fails here we still have an empty directory we
-        // created, so surface a runtime failure cleanly.
+        // is durable; if syncing fails here we still own the empty directory we
+        // created and must remove it before reporting the runtime failure.
         if let Err(err) = self.backend.sync_dir(&self.parent_dir) {
-            let created_id = dir_stat.identity;
             drop(dir_handle);
-            let cleanup_error = self
-                .backend
-                .remove_dir_in_dir(&self.parent_dir, &self.dir_name, created_id)
-                .err()
-                .map(|err| err.kind());
+            let cleanup_error = cleanup_created_dir(
+                self.backend.as_ref(),
+                &self.parent_dir,
+                &self.dir_name,
+                created_id,
+            );
             return Err(OutputRuntimeError::uncommitted_with_cleanup(
                 OutputRuntimeErrorKind::FlushFailed(err.kind()),
                 cleanup_error,
@@ -713,6 +786,7 @@ impl OutputDirectory {
             backend,
             expected_uid: preflight.expected_uid,
             parent_dir: preflight.parent_dir,
+            parent_identity: preflight.parent_identity,
             canonical_parent_path: preflight.canonical_parent_path,
             dir_name: preflight.final_name,
             planned_canonical_path: preflight.planned_canonical_path,
@@ -792,6 +866,7 @@ pub struct ArtifactDestination {
     backend: Arc<dyn OutputBackend>,
     expected_uid: u32,
     parent_dir: AnchoredDir,
+    parent_identity: FileIdentity,
     canonical_parent_path: PathBuf,
     file_name: OsString,
     planned_canonical_path: PathBuf,
@@ -838,6 +913,7 @@ impl ArtifactDestination {
             backend,
             expected_uid: preflight.expected_uid,
             parent_dir: preflight.parent_dir,
+            parent_identity: preflight.parent_identity,
             canonical_parent_path: preflight.canonical_parent_path,
             file_name: preflight.final_name,
             planned_canonical_path: preflight.planned_canonical_path,
@@ -862,6 +938,13 @@ impl ArtifactDestination {
         dir: &OutputDirectory,
     ) -> Result<(), OutputPreflightError> {
         if paths_overlap(&self.planned_canonical_path, &dir.canonical_dir_path) {
+            return Err(OutputPreflightError::OverlappingDestination);
+        }
+        let ancestors = self
+            .backend
+            .ancestor_identities(&self.parent_dir)
+            .map_err(|err| OutputPreflightError::Io(err.kind()))?;
+        if ancestors.contains(&dir.dir.identity()) {
             return Err(OutputPreflightError::OverlappingDestination);
         }
         Ok(())
@@ -1026,7 +1109,22 @@ impl StagedOutput<'_> {
         self.staging_memory.len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64",
+        )
+    ))]
     pub(crate) fn set_staging_observers(
         &mut self,
         drop_observer: Option<DropObserver>,
@@ -1259,6 +1357,7 @@ impl Drop for StagedOutput<'_> {
 struct PreflightResult {
     expected_uid: u32,
     parent_dir: AnchoredDir,
+    parent_identity: FileIdentity,
     canonical_parent_path: PathBuf,
     final_name: OsString,
     planned_canonical_path: PathBuf,
@@ -1296,6 +1395,7 @@ fn preflight_destination(
         })?;
 
     let planned_canonical_path = canonical_parent_path.join(&parts.final_name);
+    let parent_identity = backend.dir_identity(&parent_dir);
 
     let parent_ancestors =
         backend
@@ -1332,6 +1432,7 @@ fn preflight_destination(
     Ok(PreflightResult {
         expected_uid: platform.expected_uid,
         parent_dir,
+        parent_identity,
         canonical_parent_path,
         final_name: parts.final_name,
         planned_canonical_path,
@@ -1409,6 +1510,18 @@ fn canonical_absolute_components(path: &Path) -> Option<Vec<OsString>> {
     Some(parts)
 }
 
+fn cleanup_created_dir(
+    backend: &dyn OutputBackend,
+    parent_dir: &AnchoredDir,
+    dir_name: &OsString,
+    created_id: FileIdentity,
+) -> Option<ErrorKind> {
+    backend
+        .remove_dir_in_dir(parent_dir, dir_name, created_id)
+        .err()
+        .map(|err| err.kind())
+}
+
 fn ensure_target_absent(
     backend: &dyn OutputBackend,
     dir: &AnchoredDir,
@@ -1442,36 +1555,55 @@ fn create_verified_stage_file(
     for attempt in 0..MAX_STAGE_NAME_ATTEMPTS {
         let stage_name =
             OsString::from(format!("{STAGE_FILE_PREFIX}{pid}-{sequence}-{attempt}.tmp"));
-        let file = match backend.create_private_stage_file(dir, &stage_name) {
-            Ok(file) => file,
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(OutputRuntimeError::uncommitted(
-                    OutputRuntimeErrorKind::StageCreateFailed(err.kind()),
-                ));
-            }
-        };
+        let CreatedStage { file, identity } =
+            match backend.create_private_stage_file(dir, &stage_name) {
+                Ok(stage) => stage,
+                Err(err) if err.kind == ErrorKind::AlreadyExists && err.cleanup_error.is_none() => {
+                    continue;
+                }
+                Err(err) => {
+                    return Err(OutputRuntimeError::uncommitted_with_cleanup(
+                        OutputRuntimeErrorKind::StageCreateFailed(err.kind),
+                        err.cleanup_error,
+                    ));
+                }
+            };
 
         let stat = match file.stat() {
             Ok(stat) => stat,
             Err(err) => {
                 drop(file);
-                return Err(OutputRuntimeError::uncommitted(
+                let cleanup_error = backend
+                    .unlink_file_in_dir(dir, &stage_name, identity)
+                    .err()
+                    .map(|cleanup| cleanup.kind());
+                return Err(OutputRuntimeError::uncommitted_with_cleanup(
                     OutputRuntimeErrorKind::StageCreateFailed(err.kind()),
+                    cleanup_error,
                 ));
             }
         };
 
         if stat.kind != DirEntryKind::File
-            || stat.uid != expected_uid
-            || (stat.mode & MODE_BITS_MASK) != REQUIRED_FILE_MODE
+            || stat.identity != identity
             || stat.nlink != 1
             || stat.len != 0
         {
-            let created_id = stat.identity;
             drop(file);
             let cleanup_error = backend
-                .unlink_file_in_dir(dir, &stage_name, created_id)
+                .unlink_file_in_dir(dir, &stage_name, identity)
+                .err()
+                .map(|err| err.kind());
+            return Err(OutputRuntimeError::uncommitted_with_cleanup(
+                OutputRuntimeErrorKind::DestinationChanged,
+                cleanup_error,
+            ));
+        }
+
+        if stat.uid != expected_uid || (stat.mode & MODE_BITS_MASK) != REQUIRED_FILE_MODE {
+            drop(file);
+            let cleanup_error = backend
+                .unlink_file_in_dir(dir, &stage_name, identity)
                 .err()
                 .map(|err| err.kind());
             return Err(OutputRuntimeError::uncommitted_with_cleanup(
@@ -1483,7 +1615,7 @@ fn create_verified_stage_file(
         return Ok(CreatedStageFile {
             stage_name,
             file,
-            identity: stat.identity,
+            identity,
         });
     }
 
