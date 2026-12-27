@@ -51,7 +51,9 @@ Build the pre-release binary with `cargo build --workspace --locked`. The `veilr
 
 Structured files are processed field by field. If a syntax error or structured resource limit interrupts a file, findings from earlier fully validated fields are retained, the provisional field is discarded, the file counts as requiring review rather than analyzed, and the scan is marked incomplete. Other files continue. An incomplete scan prints the summary to stdout, emits one static `Warning: incomplete scan - <reason>.` line per active reason to stderr, and exits `3` unless `--allow-incomplete` is passed; that flag suppresses only exit `3`, preserving warnings and leaving argument/root errors (`2`) and internal/output errors (`4`) intact. Exit status precedence is `4 > 2 > 3 > 1 > 0`.
 
-Output is privacy-safe: stdout contains only summary counts and `Status` (`COMPLETE` or `INCOMPLETE`), while stderr contains only fixed warnings and diagnostics. Neither stream prints raw identifiers, matched text or scanned paths. `CIF`, `NIF` and `NUSS` summary rows appear only when their count is nonzero; the other finding rows remain present, including zero counts.
+Output is privacy-safe: stdout contains only summary counts and `Status` (`COMPLETE` or `INCOMPLETE`), while stderr contains only fixed warnings and diagnostics. Neither stream prints raw identifiers, matched text or scanned paths. `CIF`, `NIF`, `NUSS`, technical-secret and advisory-context rows appear only when their count is nonzero.
+
+Technical-secret detectors recognize bounded syntax patterns without validating credentials. Bilingual context labels produce low-severity advisory findings that count toward `--fail-on low`. When any file has a retained advisory finding, `Files requiring advisory review` reports the number of affected files. `Files requiring review` continues to count files with incomplete coverage. See the [detector rules](docs/v0.2.0-contract.md#initial-coverage-and-evidence-limits).
 
 ### Planned v0.2.0 artifacts and review
 

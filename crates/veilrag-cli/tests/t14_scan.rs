@@ -327,6 +327,27 @@ fn t14_2_cli_result_and_candidate_limits_with_advisory_retention() -> Result<(),
         assert_bytes_unchanged(&format!("res_{size}"), &path, &bytes)?;
     }
 
+    for size in [99_999, 100_000, 100_001] {
+        let bytes = "salary\n".repeat(size).into_bytes();
+        let path = temp.write(&format!("{PARENT_MARKER}/bare_{size}.txt"), &bytes)?;
+        let incomplete = size > 100_000;
+        let expected_stdout = format!(
+            "{}Total findings: 0\nStatus: {}\n",
+            legacy_header(1, usize::from(!incomplete), usize::from(incomplete), 0),
+            if incomplete { "INCOMPLETE" } else { "COMPLETE" },
+        );
+        let expected_stderr = if incomplete {
+            "Warning: incomplete scan - candidate budget exhausted.\n"
+        } else {
+            ""
+        };
+        let output = scan(&path, &[])?;
+        assert_eq!(output.code, Some(if incomplete { 3 } else { 0 }));
+        assert_eq!(output.stdout, expected_stdout);
+        assert_eq!(output.stderr, expected_stderr);
+        assert_bytes_unchanged(&format!("bare_{size}"), &path, &bytes)?;
+    }
+
     // 2. Default 100,000 candidate limit boundary using suppressed advisory lines
     //    (each "salary: none\n" charges 1 candidate and emits 0 findings), paired with
     //    one matched biometric line (`context_biometric` runs before `context_employment`

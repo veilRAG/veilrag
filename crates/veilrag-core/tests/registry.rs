@@ -4,15 +4,11 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 
-use veilrag_core::detectors::common::OpenAiDetector;
 use veilrag_core::policy::is_advisory;
 use veilrag_core::registry::{
-    BUILTIN_DETECTOR_COUNT, BuiltinDetector, builtin_metadata, builtin_scanner, is_builtin,
-    register_builtins,
+    BUILTIN_DETECTOR_COUNT, BuiltinDetector, builtin_scanner, is_builtin,
 };
-use veilrag_core::{
-    DetectorId, IncompleteReason, RegistrationError, ScanBudget, ScanStatus, Scanner, Severity,
-};
+use veilrag_core::{DetectorId, IncompleteReason, ScanBudget, ScanStatus, Severity};
 
 #[test]
 fn registry_metadata_matches_scanner_detectors_and_policy_without_drift()
@@ -21,7 +17,6 @@ fn registry_metadata_matches_scanner_detectors_and_policy_without_drift()
     let scanner_meta: Vec<_> = scanner.detectors().collect();
     assert_eq!(scanner_meta.len(), 22);
     assert_eq!(scanner_meta.len(), BUILTIN_DETECTOR_COUNT);
-    assert_eq!(scanner_meta.as_slice(), builtin_metadata());
 
     let mut advisory_ids = Vec::new();
     let mut secret_ids = Vec::new();
@@ -265,15 +260,4 @@ fn registry_shares_cumulative_candidate_and_result_budgets_across_detectors_and_
     assert_eq!(cand_session.candidates_evaluated(), 2);
 
     Ok(())
-}
-
-#[test]
-fn register_builtins_detects_duplicate_secret_detector() {
-    let duplicate = register_builtins(Scanner::builder())
-        .register(OpenAiDetector)
-        .build();
-    assert_eq!(
-        duplicate.err(),
-        Some(RegistrationError::DuplicateDetector(OpenAiDetector::ID))
-    );
 }

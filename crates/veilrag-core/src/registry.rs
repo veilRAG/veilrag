@@ -21,7 +21,7 @@ use crate::detectors::spain::{
 };
 use crate::finding::{DetectorId, Severity};
 use crate::policy;
-use crate::scanner::{DetectorMetadata, RegistrationError, ScanBudget, Scanner, ScannerBuilder};
+use crate::scanner::{RegistrationError, ScanBudget, Scanner, ScannerBuilder};
 
 /// Canonical enumeration of every built-in detector in [`DetectorId`] order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -142,11 +142,6 @@ impl BuiltinDetector {
         }
     }
 
-    /// Returns the detector's read-only [`DetectorMetadata`].
-    pub const fn metadata(self) -> DetectorMetadata {
-        DetectorMetadata::new(self.id(), self.severity())
-    }
-
     /// Returns `true` if this detector produces advisory contextual findings.
     pub const fn is_advisory(self) -> bool {
         policy::is_advisory(self.id())
@@ -194,32 +189,13 @@ impl BuiltinDetector {
     }
 }
 
-/// Canonical metadata table for all 22 built-in detectors in [`DetectorId`] order.
-pub const BUILTIN_METADATA: [DetectorMetadata; BUILTIN_DETECTOR_COUNT] = build_builtin_metadata();
-
-const fn build_builtin_metadata() -> [DetectorMetadata; BUILTIN_DETECTOR_COUNT] {
-    let mut table = [BuiltinDetector::ALL[0].metadata(); BUILTIN_DETECTOR_COUNT];
-    let mut index = 0usize;
-    while index < BUILTIN_DETECTOR_COUNT {
-        table[index] = BuiltinDetector::ALL[index].metadata();
-        index += 1;
-    }
-    table
-}
-
-/// Returns the canonical slice of built-in [`DetectorMetadata`] in [`DetectorId`] order.
-pub const fn builtin_metadata() -> &'static [DetectorMetadata] {
-    &BUILTIN_METADATA
-}
-
 /// Returns `true` if `id` belongs to the canonical built-in detector registry.
 pub const fn is_builtin(id: DetectorId) -> bool {
     BuiltinDetector::from_id(id).is_some()
 }
 
 /// Registers every canonical built-in detector onto `builder` once.
-#[must_use]
-pub fn register_builtins(mut builder: ScannerBuilder) -> ScannerBuilder {
+fn register_builtins(mut builder: ScannerBuilder) -> ScannerBuilder {
     for detector in BuiltinDetector::ALL {
         builder = builder.register_boxed(detector.boxed());
     }
@@ -321,10 +297,9 @@ mod tests {
     use std::error::Error;
 
     use super::{
-        BUILTIN_DETECTOR_COUNT, BuiltinDetector, builtin_metadata, builtin_scanner, is_builtin,
-        register_builtins,
+        BUILTIN_DETECTOR_COUNT, BuiltinDetector, builtin_scanner, is_builtin, register_builtins,
     };
-    use crate::detectors::spain::DniDetector;
+    use crate::detectors::{common::OpenAiDetector, spain::DniDetector};
     use crate::finding::{DetectorId, Severity};
     use crate::scanner::{RegistrationError, ScanBudget, Scanner};
 
@@ -364,11 +339,6 @@ mod tests {
         assert_eq!(expected.len(), BUILTIN_DETECTOR_COUNT);
         assert_eq!(actual, expected);
 
-        let from_metadata: Vec<(&str, Severity)> = builtin_metadata()
-            .iter()
-            .map(|meta| (meta.id().as_str(), meta.severity()))
-            .collect();
-        assert_eq!(from_metadata, expected);
         Ok(())
     }
 
@@ -378,8 +348,6 @@ mod tests {
             assert_eq!(detector.index(), slot);
             assert_eq!(BuiltinDetector::from_id(detector.id()), Some(detector));
             assert!(is_builtin(detector.id()));
-            assert_eq!(detector.metadata().id(), detector.id());
-            assert_eq!(detector.metadata().severity(), detector.severity());
             assert_eq!(
                 detector.is_advisory(),
                 crate::policy::is_advisory(detector.id())
@@ -409,6 +377,13 @@ mod tests {
         assert_eq!(
             result.err(),
             Some(RegistrationError::DuplicateDetector(DniDetector::ID))
+        );
+        let duplicate_secret = register_builtins(Scanner::builder())
+            .register(OpenAiDetector)
+            .build();
+        assert_eq!(
+            duplicate_secret.err(),
+            Some(RegistrationError::DuplicateDetector(OpenAiDetector::ID))
         );
     }
 
