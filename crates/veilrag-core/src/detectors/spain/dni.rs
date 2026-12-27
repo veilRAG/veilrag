@@ -2,12 +2,12 @@
 
 use crate::detector::{Detector, ScanContext, ScanStop};
 use crate::detectors::spain::{
-    AlnumRunStarts, has_valid_right_boundary, mod23_letter, parse_ascii_digits,
+    AlnumRunStarts, es_vat_prefix_len, has_valid_right_boundary, mod23_letter, parse_ascii_digits,
 };
 use crate::finding::{DetectorId, Severity};
 use crate::span::Span;
 
-/// Detector for Spanish DNI identifiers (`[0-9]{8}-?[A-Za-z]`) validated with mod-23.
+/// Detector for Spanish DNI identifiers (`(?:[Ee][Ss])?[0-9]{8}-?[A-Za-z]`) validated with mod-23.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DniDetector;
 
@@ -55,9 +55,9 @@ pub fn dni_check_letter(digits: &str) -> Option<char> {
 
 /// Lazily locates all boundary-valid syntactic DNI candidates in `input`.
 ///
-/// Candidates match `[0-9]{8}-?[A-Za-z]` bounded on both sides by non-alphanumeric
-/// Unicode characters (or string edges). Check-letter validation is intentionally
-/// not performed so callers can inspect syntactic candidates directly.
+/// Candidates match `(?:[Ee][Ss])?[0-9]{8}-?[A-Za-z]` bounded on both sides by
+/// non-alphanumeric Unicode characters (or string edges). Check-letter validation
+/// is intentionally not performed so callers can inspect syntactic candidates directly.
 pub fn find_dni_candidates(input: &str) -> impl Iterator<Item = Span> + '_ {
     iter_dni_candidates(input)
         .filter_map(|candidate| Span::new(input, candidate.start, candidate.end).ok())
@@ -77,15 +77,20 @@ fn iter_dni_candidates(input: &str) -> impl Iterator<Item = DniCandidate> + '_ {
 
 fn match_dni_at(input: &str, start: usize) -> Option<DniCandidate> {
     let rest = input.as_bytes().get(start..)?;
-    let number = parse_ascii_digits(rest.get(..8)?)?;
-    let (letter_idx, letter) = match *rest.get(8)? {
-        b'-' => (9, *rest.get(9)?),
-        byte => (8, byte),
-    };
+    let mut cursor = es_vat_prefix_len(rest);
+    let digits_end = cursor.checked_add(8)?;
+    let number = parse_ascii_digits(rest.get(cursor..digits_end)?)?;
+    cursor = digits_end;
+
+    if *rest.get(cursor)? == b'-' {
+        cursor += 1;
+    }
+
+    let letter = *rest.get(cursor)?;
     if !letter.is_ascii_alphabetic() {
         return None;
     }
-    let end = start + letter_idx + 1;
+    let end = start.checked_add(cursor)?.checked_add(1)?;
     if !has_valid_right_boundary(input, end) {
         return None;
     }
@@ -288,6 +293,90 @@ mod tests {
         assert!(!detector_debug.contains(marker));
         assert!(!report_debug.contains(marker));
         assert!(!report_alt_debug.contains(marker));
+        Ok(())
+    }
+
+    #[test]
+    fn dni_detector_supports_attached_es_vat_prefix_and_rejects_invalid_variants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(DniDetector).build()?;
+
+        let valid_cases = [
+            ("ES12345678Z", 0, 11, "ES12345678Z"),
+            ("es12345678z", 0, 11, "es12345678z"),
+            ("Es00123456S", 0, 11, "Es00123456S"),
+            ("eS00000000t", 0, 11, "eS00000000t"),
+            ("ES12345678-Z", 0, 12, "ES12345678-Z"),
+            ("es00123456-s", 0, 12, "es00123456-s"),
+            ("(ES12345678Z)", 1, 12, "ES12345678Z"),
+            ("Café ES12345678Z €", 6, 17, "ES12345678Z"),
+            ("cafe\u{0301}ES12345678Z", 6, 17, "ES12345678Z"),
+            ("ES12345678Z\u{0301}", 0, 11, "ES12345678Z"),
+            // Separated ES must NOT be absorbed.
+            ("ES 12345678Z", 3, 12, "12345678Z"),
+            ("ES-12345678Z", 3, 12, "12345678Z"),
+            ("es 12345678-Z", 3, 13, "12345678-Z"),
+        ];
+        for (input, start, end, slice) in valid_cases {
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "input={input:?}");
+            assert_eq!(report.findings().len(), 1, "input={input:?}");
+            let span = report.findings()[0].span();
+            assert_eq!((span.start(), span.end()), (start, end), "input={input:?}");
+            assert_eq!(span.slice(input), Some(slice), "input={input:?}");
+        }
+
+        // Rejected boundary/prefix/separator/IBAN negatives (zero candidates).
+        for negative in [
+            "XES12345678Z",
+            "ESES12345678Z",
+            "FR12345678Z",
+            "éES12345678Z",
+            "caféES12345678Z",
+            "ES12345678Zé",
+            "ES12345678Z0",
+            "ES12345678ZA",
+            "0ES12345678Z",
+            "١ES12345678Z",
+            "\u{0415}S12345678Z",
+            "ES12345678--Z",
+            "ES12345678-",
+            "ES12345678",
+            "ES9121000418450200051332",
+        ] {
+            assert_eq!(
+                find_dni_candidates(negative).count(),
+                0,
+                "unexpected candidate in {negative:?}"
+            );
+            let report = scanner.scan(negative)?;
+            assert_eq!(report.candidates_evaluated(), 0, "negative={negative:?}");
+            assert!(report.findings().is_empty(), "negative={negative:?}");
+        }
+
+        // Invalid checksums / excluded letters with ES prefix charge candidate budget and emit nothing.
+        let invalid = scanner.scan("ES12345678A ES12345678I ES12345678O ES12345678U")?;
+        assert!(invalid.is_complete());
+        assert_eq!(invalid.candidates_evaluated(), 4);
+        assert!(invalid.findings().is_empty());
+
+        // Fused chain: trailing `E` of `12345678-E` is attached to `S`, so only `ES12345678Z` matches.
+        let fused = scanner.scan("12345678-ES12345678Z")?;
+        assert_eq!(fused.candidates_evaluated(), 1);
+        assert_eq!(fused.findings().len(), 1);
+        assert_eq!(fused.findings()[0].span().as_range(), 9..20);
+
+        let budget_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(2, 10))
+            .register(DniDetector)
+            .build()?;
+        let limited = budget_scanner.scan("ES12345678A ES12345678B ES12345678Z")?;
+        assert_eq!(
+            limited.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(limited.candidates_evaluated(), 2);
+        assert!(limited.findings().is_empty());
         Ok(())
     }
 }

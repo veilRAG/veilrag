@@ -14,7 +14,7 @@
 //! validating a control character so the scanner budgets bound all work early.
 
 use crate::detector::{Detector, ScanContext, ScanStop};
-use crate::detectors::spain::{AlnumRunStarts, has_valid_right_boundary};
+use crate::detectors::spain::{AlnumRunStarts, es_vat_prefix_len, has_valid_right_boundary};
 use crate::finding::{DetectorId, Severity};
 use crate::span::Span;
 
@@ -141,11 +141,12 @@ fn control_value_bytes(bytes: &[u8]) -> Option<u8> {
 
 /// Lazily locates all boundary-valid syntactic entity CIF candidates in `input`.
 ///
-/// A candidate is an entity prefix, optional ASCII hyphen, seven ASCII digits,
-/// optional ASCII hyphen and one ASCII alphanumeric control character, bounded on
-/// both sides by non-alphanumeric Unicode characters (or string edges). Prefix
-/// and control case are ASCII-insensitive. Control-value and policy validation is
-/// intentionally not performed so callers can inspect syntactic candidates.
+/// A candidate is an optional attached ASCII `ES` VAT prefix, an entity prefix,
+/// optional ASCII hyphen, seven ASCII digits, optional ASCII hyphen and one ASCII
+/// alphanumeric control character, bounded on both sides by non-alphanumeric
+/// Unicode characters (or string edges). Prefix and control case are
+/// ASCII-insensitive. Control-value and policy validation is intentionally not
+/// performed so callers can inspect syntactic candidates.
 pub fn find_cif_candidates(input: &str) -> impl Iterator<Item = Span> + '_ {
     iter_cif_candidates(input)
         .filter_map(|candidate| Span::new(input, candidate.start, candidate.end).ok())
@@ -180,15 +181,17 @@ fn iter_cif_candidates(input: &str) -> impl Iterator<Item = CifCandidate> + '_ {
 
 fn match_cif_at(input: &str, start: usize) -> Option<CifCandidate> {
     let rest = input.as_bytes().get(start..)?;
-    let policy = entity_control_policy(*rest.first()?)?;
+    let mut cursor = es_vat_prefix_len(rest);
+    let policy = entity_control_policy(*rest.get(cursor)?)?;
 
-    let mut cursor = 1usize;
+    cursor += 1;
     if *rest.get(cursor)? == b'-' {
         cursor += 1;
     }
 
-    let expected = control_value_bytes(rest.get(cursor..cursor + BODY_DIGITS)?)?;
-    cursor += BODY_DIGITS;
+    let digits_end = cursor.checked_add(BODY_DIGITS)?;
+    let expected = control_value_bytes(rest.get(cursor..digits_end)?)?;
+    cursor = digits_end;
 
     if *rest.get(cursor)? == b'-' {
         cursor += 1;
@@ -199,7 +202,7 @@ fn match_cif_at(input: &str, start: usize) -> Option<CifCandidate> {
         return None;
     }
 
-    let end = start + cursor + 1;
+    let end = start.checked_add(cursor)?.checked_add(1)?;
     if !has_valid_right_boundary(input, end) {
         return None;
     }
@@ -505,6 +508,106 @@ mod tests {
         assert!(!format!("{CifDetector:?}").contains(marker));
         assert!(!format!("{report:?}").contains(marker));
         assert!(!format!("{report:#?}").contains(marker));
+        Ok(())
+    }
+
+    #[test]
+    fn cif_detector_supports_attached_es_vat_prefix_and_rejects_invalid_variants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(CifDetector).build()?;
+
+        // Attached ES prefix (all ASCII case combinations, E/S prefixes, hyphens, leading zeros).
+        let valid_cases = [
+            ("ESA12345674", 0, 11, "ESA12345674"),
+            ("esN1234567D", 0, 11, "esN1234567D"),
+            ("EsC12345674", 0, 11, "EsC12345674"),
+            ("eSC1234567D", 0, 11, "eSC1234567D"),
+            ("ESE12345674", 0, 11, "ESE12345674"),
+            ("ESS1234567D", 0, 11, "ESS1234567D"),
+            ("ESA-1234567-4", 0, 13, "ESA-1234567-4"),
+            ("ESA-12345674", 0, 12, "ESA-12345674"),
+            ("ESA1234567-4", 0, 12, "ESA1234567-4"),
+            ("esE-1234567-4", 0, 13, "esE-1234567-4"),
+            ("EsS-1234567-D", 0, 13, "EsS-1234567-D"),
+            ("ESC0000000J", 0, 11, "ESC0000000J"),
+            ("ESA00000000", 0, 11, "ESA00000000"),
+            ("(ESA12345674)", 1, 12, "ESA12345674"),
+            ("Café esA12345674 €", 6, 17, "esA12345674"),
+            ("cafe\u{0301}ESA12345674", 6, 17, "ESA12345674"),
+            ("ESA12345674\u{0301}", 0, 11, "ESA12345674"),
+            // Separated ES must NOT be absorbed.
+            ("ES A12345674", 3, 12, "A12345674"),
+            ("ES-A12345674", 3, 12, "A12345674"),
+            ("es A-1234567-4", 3, 14, "A-1234567-4"),
+        ];
+        for (input, start, end, slice) in valid_cases {
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "input={input:?}");
+            assert_eq!(report.findings().len(), 1, "input={input:?}");
+            let span = report.findings()[0].span();
+            assert_eq!((span.start(), span.end()), (start, end), "input={input:?}");
+            assert_eq!(span.slice(input), Some(slice), "input={input:?}");
+        }
+
+        // Rejected boundary/prefix/separator/IBAN negatives (zero candidates).
+        for negative in [
+            "XESA12345674",
+            "ESESA12345674",
+            "FRA12345674",
+            "éESA12345674",
+            "caféESA12345674",
+            "ESA12345674é",
+            "ESA12345674X",
+            "ESA123456740",
+            "0ESA12345674",
+            "١ESA12345674",
+            "\u{0415}SA12345674",
+            "ES-1234567-4",
+            "ES9121000418450200051332",
+        ] {
+            assert_eq!(
+                find_cif_candidates(negative).count(),
+                0,
+                "unexpected candidate in {negative:?}"
+            );
+            let report = scanner.scan(negative)?;
+            assert_eq!(report.candidates_evaluated(), 0, "negative={negative:?}");
+            assert!(report.findings().is_empty(), "negative={negative:?}");
+        }
+
+        // Invalid checksum or control type with ES prefix is evaluated as candidate and rejected.
+        let bad_control = scanner.scan("ESA1234567D ESN12345674 ESC12345675 ESC1234567E")?;
+        assert!(bad_control.is_complete());
+        assert_eq!(bad_control.candidates_evaluated(), 4);
+        assert!(bad_control.findings().is_empty());
+
+        // Greedy overlap, chain recovery, fused chain, and candidate budget with ES prefix.
+        let overlap = scanner.scan("ESC-1234567-D-1234567-4")?;
+        assert_eq!(overlap.candidates_evaluated(), 1);
+        assert_eq!(overlap.findings().len(), 1);
+        assert_eq!(overlap.findings()[0].span().as_range(), 0..13);
+
+        let recover = scanner.scan("ESA-1234567-D-1234567-4")?;
+        assert_eq!(recover.candidates_evaluated(), 2);
+        assert_eq!(recover.findings().len(), 1);
+        assert_eq!(recover.findings()[0].span().as_range(), 12..23);
+
+        let fused = scanner.scan("C-1234567-ESA12345674")?;
+        assert_eq!(fused.candidates_evaluated(), 1);
+        assert_eq!(fused.findings().len(), 1);
+        assert_eq!(fused.findings()[0].span().as_range(), 10..21);
+
+        let budget_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(2, 10))
+            .register(CifDetector)
+            .build()?;
+        let limited = budget_scanner.scan("ESA1234567D ESN12345674 ESA12345674")?;
+        assert_eq!(
+            limited.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(limited.candidates_evaluated(), 2);
+        assert!(limited.findings().is_empty());
         Ok(())
     }
 }

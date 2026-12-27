@@ -22,6 +22,7 @@ const LEGACY_VERSION: &str = "0.1.0-dev";
 
 const EXPECTED_MANIFESTS: &[&str] = &[
     "common.json",
+    "detector-enhancements.json",
     "development-v1.json",
     "dni.json",
     "evaluation-v1.json",
@@ -245,6 +246,7 @@ fn expected_version_for_manifest(manifest_name: &str) -> Option<&'static str> {
         EVALUATION_V2_MANIFEST => Some(EVALUATION_V2_VERSION),
         DEVELOPMENT_MANIFEST => Some(DEVELOPMENT_VERSION),
         "common.json"
+        | "detector-enhancements.json"
         | "dni.json"
         | "nif.json"
         | "t08-acceptance.json"

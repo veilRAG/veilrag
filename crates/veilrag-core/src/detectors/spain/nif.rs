@@ -2,12 +2,12 @@
 
 use crate::detector::{Detector, ScanContext, ScanStop};
 use crate::detectors::spain::{
-    AlnumRunStarts, has_valid_right_boundary, mod23_letter, parse_ascii_digits,
+    AlnumRunStarts, es_vat_prefix_len, has_valid_right_boundary, mod23_letter, parse_ascii_digits,
 };
 use crate::finding::{DetectorId, Severity};
 use crate::span::Span;
 
-/// Detector for Spanish personal NIF identifiers (`[KLMklm]-?[0-9]{7}-?[A-Za-z]`)
+/// Detector for Spanish personal NIF identifiers (`(?:[Ee][Ss])?[KLMklm]-?[0-9]{7}-?[A-Za-z]`)
 /// validated with the personal mod-23 check letter.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NifDetector;
@@ -70,7 +70,7 @@ pub fn nif_check_letter(prefix_and_digits: &str) -> Option<char> {
 
 /// Lazily locates all boundary-valid syntactic personal NIF K/L/M candidates in `input`.
 ///
-/// Candidates match `[KLMklm]-?[0-9]{7}-?[A-Za-z]` bounded on both sides by
+/// Candidates match `(?:[Ee][Ss])?[KLMklm]-?[0-9]{7}-?[A-Za-z]` bounded on both sides by
 /// non-alphanumeric Unicode characters (or string edges). Check-letter validation
 /// is intentionally not performed so callers can inspect syntactic candidates directly.
 ///
@@ -97,11 +97,12 @@ fn iter_nif_candidates(input: &str) -> impl Iterator<Item = NifCandidate> + '_ {
 
 fn match_nif_at(input: &str, start: usize) -> Option<NifCandidate> {
     let rest = input.as_bytes().get(start..)?;
-    if !nif_prefix_byte(*rest.first()?) {
+    let mut cursor = es_vat_prefix_len(rest);
+    if !nif_prefix_byte(*rest.get(cursor)?) {
         return None;
     }
 
-    let mut cursor = 1usize;
+    cursor += 1;
     if *rest.get(cursor)? == b'-' {
         cursor += 1;
     }
@@ -484,6 +485,100 @@ mod tests {
             assert!(!format!("{finding:?}").contains(marker));
             assert!(!format!("{finding:#?}").contains(marker));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn nif_detector_supports_attached_es_vat_prefix_and_rejects_invalid_variants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(NifDetector).build()?;
+
+        let valid_cases = [
+            ("ESK1234567L", 0, 11, "ESK1234567L"),
+            ("esL1234567l", 0, 11, "esL1234567l"),
+            ("EsM1234567L", 0, 11, "EsM1234567L"),
+            ("eSK1234567L", 0, 11, "eSK1234567L"),
+            ("ESK-1234567-L", 0, 13, "ESK-1234567-L"),
+            ("esL-1234567L", 0, 12, "esL-1234567L"),
+            ("EsM1234567-l", 0, 12, "EsM1234567-l"),
+            ("ESK0000000T", 0, 11, "ESK0000000T"),
+            ("ESL0000123P", 0, 11, "ESL0000123P"),
+            ("ESM0000123P", 0, 11, "ESM0000123P"),
+            ("(eSK1234567L)", 1, 12, "eSK1234567L"),
+            ("Café eSK1234567L €", 6, 17, "eSK1234567L"),
+            ("cafe\u{0301}ESK1234567L", 6, 17, "ESK1234567L"),
+            ("ESK1234567L\u{0301}", 0, 11, "ESK1234567L"),
+            // Separated ES must NOT be absorbed.
+            ("ES K1234567L", 3, 12, "K1234567L"),
+            ("ES-K1234567L", 3, 12, "K1234567L"),
+            ("es M-1234567-L", 3, 14, "M-1234567-L"),
+        ];
+        for (input, start, end, slice) in valid_cases {
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "input={input:?}");
+            assert_eq!(report.findings().len(), 1, "input={input:?}");
+            let span = report.findings()[0].span();
+            assert_eq!((span.start(), span.end()), (start, end), "input={input:?}");
+            assert_eq!(span.slice(input), Some(slice), "input={input:?}");
+        }
+
+        // Rejected boundary/prefix/separator/IBAN negatives (zero candidates).
+        for negative in [
+            "XESK1234567L",
+            "ESESK1234567L",
+            "FRK1234567L",
+            "éESK1234567L",
+            "caféESK1234567L",
+            "ESK1234567Lé",
+            "ESK1234567L0",
+            "ESK1234567LA",
+            "١ESK1234567L",
+            "\u{0415}SK1234567L",
+            "ES9121000418450200051332",
+        ] {
+            assert_eq!(
+                find_nif_candidates(negative).count(),
+                0,
+                "unexpected candidate in {negative:?}"
+            );
+            let report = scanner.scan(negative)?;
+            assert_eq!(report.candidates_evaluated(), 0, "negative={negative:?}");
+            assert!(report.findings().is_empty(), "negative={negative:?}");
+        }
+
+        // Invalid checksum with ES prefix charges candidate budget and emits nothing.
+        let invalid = scanner.scan("ESK1234567T ESL1234567A ESM1234567E")?;
+        assert!(invalid.is_complete());
+        assert_eq!(invalid.candidates_evaluated(), 3);
+        assert!(invalid.findings().is_empty());
+
+        // Greedy overlap, chain recovery, fused chain, and candidate budget with ES prefix.
+        let overlap = scanner.scan("ESK-1234567-L-1234567-L")?;
+        assert_eq!(overlap.candidates_evaluated(), 1);
+        assert_eq!(overlap.findings().len(), 1);
+        assert_eq!(overlap.findings()[0].span().as_range(), 0..13);
+
+        let recover = scanner.scan("ESK-1234567-K-1234567-L")?;
+        assert_eq!(recover.candidates_evaluated(), 2);
+        assert_eq!(recover.findings().len(), 1);
+        assert_eq!(recover.findings()[0].span().as_range(), 12..23);
+
+        let fused = scanner.scan("K-1234567-ESK1234567L")?;
+        assert_eq!(fused.candidates_evaluated(), 1);
+        assert_eq!(fused.findings().len(), 1);
+        assert_eq!(fused.findings()[0].span().as_range(), 10..21);
+
+        let budget_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(2, 10))
+            .register(NifDetector)
+            .build()?;
+        let limited = budget_scanner.scan("ESK1234567T ESL1234567A ESM1234567L")?;
+        assert_eq!(
+            limited.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(limited.candidates_evaluated(), 2);
+        assert!(limited.findings().is_empty());
         Ok(())
     }
 }

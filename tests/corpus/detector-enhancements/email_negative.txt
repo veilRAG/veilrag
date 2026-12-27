@@ -1,0 +1,9 @@
+alice@example.comé
+alice@example.é
+mªjose@example.org
+alíce@example.com
+usuario١٢٣@example.org
+cliente@dominio١.example.org
+cliente@example.١٢٣
+user１２３@example.org
+user@example.１２３

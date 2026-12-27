@@ -1,0 +1,201 @@
+{
+  "corpus_version": "0.1.0-dev",
+  "fixtures": [
+    {
+      "id": "issue_39_phone_positive",
+      "path": "tests/corpus/detector-enhancements/phone_positive.txt",
+      "format": "txt",
+      "provenance": "synthetic:issue-39-es-phone-positive",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "es_phone",
+          "start": 0,
+          "end": 11
+        },
+        {
+          "detector": "es_phone",
+          "start": 12,
+          "end": 26
+        },
+        {
+          "detector": "es_phone",
+          "start": 27,
+          "end": 41
+        },
+        {
+          "detector": "es_phone",
+          "start": 46,
+          "end": 57
+        },
+        {
+          "detector": "es_phone",
+          "start": 72,
+          "end": 83
+        },
+        {
+          "detector": "es_phone",
+          "start": 84,
+          "end": 98
+        },
+        {
+          "detector": "es_phone",
+          "start": 99,
+          "end": 112
+        },
+        {
+          "detector": "es_phone",
+          "start": 113,
+          "end": 127
+        },
+        {
+          "detector": "es_phone",
+          "start": 128,
+          "end": 141
+        }
+      ]
+    },
+    {
+      "id": "issue_39_phone_negative",
+      "path": "tests/corpus/detector-enhancements/phone_negative.txt",
+      "format": "txt",
+      "provenance": "synthetic:issue-39-es-phone-negative",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "issue_40_vat_positive",
+      "path": "tests/corpus/detector-enhancements/vat_positive.txt",
+      "format": "txt",
+      "provenance": "synthetic:issue-40-es-vat-prefix-positive",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "cif",
+          "start": 0,
+          "end": 11
+        },
+        {
+          "detector": "dni",
+          "start": 12,
+          "end": 23
+        },
+        {
+          "detector": "nie",
+          "start": 24,
+          "end": 35
+        },
+        {
+          "detector": "nif",
+          "start": 36,
+          "end": 47
+        },
+        {
+          "detector": "cif",
+          "start": 48,
+          "end": 61
+        },
+        {
+          "detector": "dni",
+          "start": 62,
+          "end": 74
+        },
+        {
+          "detector": "nie",
+          "start": 75,
+          "end": 88
+        },
+        {
+          "detector": "nif",
+          "start": 89,
+          "end": 102
+        },
+        {
+          "detector": "dni",
+          "start": 106,
+          "end": 115
+        },
+        {
+          "detector": "dni",
+          "start": 119,
+          "end": 128
+        }
+      ]
+    },
+    {
+      "id": "issue_40_vat_negative",
+      "path": "tests/corpus/detector-enhancements/vat_negative.txt",
+      "format": "txt",
+      "provenance": "synthetic:issue-40-es-vat-prefix-negative",
+      "expected_completeness": "complete",
+      "findings": []
+    },
+    {
+      "id": "issue_41_email_positive",
+      "path": "tests/corpus/detector-enhancements/email_positive.txt",
+      "format": "txt",
+      "provenance": "synthetic:issue-41-unicode-email-positive",
+      "expected_completeness": "complete",
+      "findings": [
+        {
+          "detector": "email",
+          "start": 0,
+          "end": 17
+        },
+        {
+          "detector": "email",
+          "start": 18,
+          "end": 40
+        },
+        {
+          "detector": "email",
+          "start": 41,
+          "end": 61
+        },
+        {
+          "detector": "email",
+          "start": 62,
+          "end": 84
+        },
+        {
+          "detector": "email",
+          "start": 85,
+          "end": 107
+        },
+        {
+          "detector": "email",
+          "start": 108,
+          "end": 125
+        },
+        {
+          "detector": "email",
+          "start": 126,
+          "end": 167
+        },
+        {
+          "detector": "email",
+          "start": 168,
+          "end": 189
+        },
+        {
+          "detector": "email",
+          "start": 190,
+          "end": 207
+        },
+        {
+          "detector": "email",
+          "start": 210,
+          "end": 227
+        }
+      ]
+    },
+    {
+      "id": "issue_41_email_negative",
+      "path": "tests/corpus/detector-enhancements/email_negative.txt",
+      "format": "txt",
+      "provenance": "synthetic:issue-41-unicode-email-negative",
+      "expected_completeness": "complete",
+      "findings": []
+    }
+  ]
+}

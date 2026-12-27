@@ -2,12 +2,12 @@
 
 use crate::detector::{Detector, ScanContext, ScanStop};
 use crate::detectors::spain::{
-    AlnumRunStarts, has_valid_right_boundary, mod23_letter, parse_ascii_digits,
+    AlnumRunStarts, es_vat_prefix_len, has_valid_right_boundary, mod23_letter, parse_ascii_digits,
 };
 use crate::finding::{DetectorId, Severity};
 use crate::span::Span;
 
-/// Detector for Spanish NIE identifiers (`[XYZxyz]-?[0-9]{7}-?[A-Za-z]`) validated with mod-23.
+/// Detector for Spanish NIE identifiers (`(?:[Ee][Ss])?[XYZxyz]-?[0-9]{7}-?[A-Za-z]`) validated with mod-23.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NieDetector;
 
@@ -84,7 +84,7 @@ pub fn nie_check_letter(prefix_and_digits: &str) -> Option<char> {
 
 /// Lazily locates all boundary-valid syntactic NIE candidates in `input`.
 ///
-/// Candidates match `[XYZxyz]-?[0-9]{7}-?[A-Za-z]` bounded on both sides by
+/// Candidates match `(?:[Ee][Ss])?[XYZxyz]-?[0-9]{7}-?[A-Za-z]` bounded on both sides by
 /// non-alphanumeric Unicode characters (or string edges). Check-letter validation
 /// is intentionally not performed so callers can inspect syntactic candidates directly.
 ///
@@ -111,15 +111,17 @@ fn iter_nie_candidates(input: &str) -> impl Iterator<Item = NieCandidate> + '_ {
 
 fn match_nie_at(input: &str, start: usize) -> Option<NieCandidate> {
     let rest = input.as_bytes().get(start..)?;
-    let prefix_digit = nie_prefix_digit(*rest.first()?)?;
+    let mut cursor = es_vat_prefix_len(rest);
+    let prefix_digit = nie_prefix_digit(*rest.get(cursor)?)?;
 
-    let mut cursor = 1usize;
+    cursor += 1;
     if *rest.get(cursor)? == b'-' {
         cursor += 1;
     }
 
-    let tail = parse_ascii_digits(rest.get(cursor..cursor + 7)?)?;
-    cursor += 7;
+    let digits_end = cursor.checked_add(7)?;
+    let tail = parse_ascii_digits(rest.get(cursor..digits_end)?)?;
+    cursor = digits_end;
 
     if *rest.get(cursor)? == b'-' {
         cursor += 1;
@@ -130,7 +132,7 @@ fn match_nie_at(input: &str, start: usize) -> Option<NieCandidate> {
         return None;
     }
 
-    let end = start + cursor + 1;
+    let end = start.checked_add(cursor)?.checked_add(1)?;
     if !has_valid_right_boundary(input, end) {
         return None;
     }
@@ -390,6 +392,101 @@ mod tests {
         assert!(!format!("{NieDetector:?}").contains(marker));
         assert!(!format!("{privacy_report:?}").contains(marker));
         assert!(!format!("{privacy_report:#?}").contains(marker));
+        Ok(())
+    }
+
+    #[test]
+    fn nie_detector_supports_attached_es_vat_prefix_and_rejects_invalid_variants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(NieDetector).build()?;
+
+        let valid_cases = [
+            ("ESX1234567L", 0, 11, "ESX1234567L"),
+            ("esX1234567L", 0, 11, "esX1234567L"),
+            ("EsY1234567X", 0, 11, "EsY1234567X"),
+            ("eSZ1234567R", 0, 11, "eSZ1234567R"),
+            ("ESX-1234567-L", 0, 13, "ESX-1234567-L"),
+            ("esY-1234567x", 0, 12, "esY-1234567x"),
+            ("EsZ1234567-r", 0, 12, "EsZ1234567-r"),
+            ("ESX0000000T", 0, 11, "ESX0000000T"),
+            ("ESY0000000Z", 0, 11, "ESY0000000Z"),
+            ("ESZ0000000M", 0, 11, "ESZ0000000M"),
+            ("(esX1234567L)", 1, 12, "esX1234567L"),
+            ("Café esX1234567L €", 6, 17, "esX1234567L"),
+            ("cafe\u{0301}ESX1234567L", 6, 17, "ESX1234567L"),
+            ("ESX1234567L\u{0301}", 0, 11, "ESX1234567L"),
+            // Separated ES must NOT be absorbed.
+            ("ES X1234567L", 3, 12, "X1234567L"),
+            ("ES-X1234567L", 3, 12, "X1234567L"),
+            ("es X-1234567-L", 3, 14, "X-1234567-L"),
+        ];
+        for (input, start, end, slice) in valid_cases {
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "input={input:?}");
+            assert_eq!(report.findings().len(), 1, "input={input:?}");
+            let span = report.findings()[0].span();
+            assert_eq!((span.start(), span.end()), (start, end), "input={input:?}");
+            assert_eq!(span.slice(input), Some(slice), "input={input:?}");
+        }
+
+        // Rejected boundary/prefix/separator/IBAN negatives (zero candidates).
+        for negative in [
+            "XESX1234567L",
+            "ESESX1234567L",
+            "FRX1234567L",
+            "éESX1234567L",
+            "caféESX1234567L",
+            "ESX1234567Ló",
+            "ESX1234567L0",
+            "ESX1234567LA",
+            "ESX12345678Z",
+            "١ESX1234567L",
+            "\u{0415}SX1234567L",
+            "ES9121000418450200051332",
+        ] {
+            assert_eq!(
+                find_nie_candidates(negative).count(),
+                0,
+                "unexpected candidate in {negative:?}"
+            );
+            let report = scanner.scan(negative)?;
+            assert_eq!(report.candidates_evaluated(), 0, "negative={negative:?}");
+            assert!(report.findings().is_empty(), "negative={negative:?}");
+        }
+
+        // Invalid checksum with ES prefix charges candidate budget and emits nothing.
+        let invalid = scanner.scan("ESX1234567A ESY1234567I ESZ1234567O")?;
+        assert!(invalid.is_complete());
+        assert_eq!(invalid.candidates_evaluated(), 3);
+        assert!(invalid.findings().is_empty());
+
+        // Greedy overlap, chain recovery, fused chain, and candidate budget with ES prefix.
+        let overlap = scanner.scan("ESY-1234567-X-1234567-L")?;
+        assert_eq!(overlap.candidates_evaluated(), 1);
+        assert_eq!(overlap.findings().len(), 1);
+        assert_eq!(overlap.findings()[0].span().as_range(), 0..13);
+
+        let recover = scanner.scan("ESX-1234567-X-1234567-L")?;
+        assert_eq!(recover.candidates_evaluated(), 2);
+        assert_eq!(recover.findings().len(), 1);
+        assert_eq!(recover.findings()[0].span().as_range(), 12..23);
+
+        let fused = scanner.scan("X-1234567-ESX1234567L")?;
+        assert_eq!(fused.candidates_evaluated(), 1);
+        assert_eq!(fused.findings().len(), 1);
+        assert_eq!(fused.findings()[0].span().as_range(), 10..21);
+
+        let budget_scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(2, 10))
+            .register(NieDetector)
+            .build()?;
+        let limited = budget_scanner.scan("ESX1234567A ESY1234567A ESZ1234567R")?;
+        assert_eq!(
+            limited.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(limited.candidates_evaluated(), 2);
+        assert!(limited.findings().is_empty());
         Ok(())
     }
 }

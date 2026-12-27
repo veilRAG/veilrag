@@ -38,15 +38,12 @@ fn apostrophes_preserve_the_full_local_part() -> Result<(), Box<dyn Error>> {
         ("'test@example.org'", 0, 17),
         ("Café 'test@example.org.", 6, 23),
         ("\"test'unit@example.org\"", 1, 22),
+        ("café'test@example.org", 0, 22),
     ] {
         assert_email_spans(&scanner, input, &[(start, end)])?;
     }
 
-    for input in [
-        "café'test@example.org",
-        "\u{200B}'test@example.org",
-        "test@ex'ample.org",
-    ] {
+    for input in ["\u{200B}'test@example.org", "test@ex'ample.org"] {
         assert_email_spans(&scanner, input, &[])?;
     }
     Ok(())
