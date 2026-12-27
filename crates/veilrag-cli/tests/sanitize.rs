@@ -388,6 +388,48 @@ fn sanitize_reports_advisory_review_once_per_copy_and_masks_secrets() -> Result<
 
 #[cfg(target_os = "linux")]
 #[test]
+fn sanitize_rejects_an_unreadable_source_before_creating_output() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new("sanitize-unreadable-source")?;
+    let src = temp.create_dir("src")?;
+    temp.write("src/a.txt", b"ordinary\n")?;
+    let dst = temp.join("dst");
+    let permissions = fs::metadata(&src)?.permissions();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0))?;
+    let access = fs::read_dir(&src);
+    let out = if access.is_err() {
+        Some(run_veilrag(
+            [
+                OsStr::new("sanitize"),
+                src.as_os_str(),
+                OsStr::new("--output-dir"),
+                dst.as_os_str(),
+            ],
+            None,
+        ))
+    } else {
+        None
+    };
+    fs::set_permissions(&src, permissions)?;
+
+    // Privileged test users can read the directory despite its mode.
+    if let Some(out) = out {
+        assert_eq!(
+            access.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+        let out = out?;
+        assert_eq!(out.code, Some(2));
+        assert!(out.stdout.is_empty());
+        assert!(!out.stderr.is_empty());
+        assert!(!dst.exists());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn sanitize_preflight_rejects_bad_roots_overlaps_links_and_preserves_existing_dest()
 -> Result<(), Box<dyn Error>> {
     use std::os::unix::fs::symlink;
