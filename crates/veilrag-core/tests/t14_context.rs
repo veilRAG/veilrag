@@ -81,9 +81,11 @@ fn restricted_case_folding_accepts_contracted_variants_and_rejects_uncontracted(
 
     let accepted: &[(&str, &str)] = &[
         ("context_health", "DIAGNOSIS"),
+        ("context_health", "dIaGnOsIs"),
         ("context_health", "Medical Condition"),
         ("context_health", "DIAGNÓSTICO"),
         ("context_health", "CONDICIÓN MÉDICA"),
+        ("context_health", "CoNdIcIóN MéDiCa"),
         ("context_union", "Union Membership"),
         ("context_union", "TRADE UNION MEMBERSHIP"),
         ("context_union", "AFILIACIÓN SINDICAL"),
@@ -126,6 +128,7 @@ fn restricted_case_folding_accepts_contracted_variants_and_rejects_uncontracted(
         "plantilla biometrica: v1",
         "identificador biometrico: bio-1",
         "nomina: 2000",
+        "nòmina: example",
         "medical  condition: asma",
         "medical\tcondition: asma",
         "medical\u{00A0}condition: asma",
@@ -272,6 +275,18 @@ fn bare_labels_and_right_boundaries_charge_immediately_and_propagate_budget_stop
     assert_eq!(report.candidates_evaluated(), 2);
     assert_eq!(report.findings().len(), 1);
     assert_eq!(report.findings()[0].span().as_range(), 0..6);
+
+    let mut session = one_result.scan_session();
+    assert_eq!(session.scan_segment("salary: example")?.findings().len(), 1);
+    for input in ["payroll: example", "salary: example"] {
+        let report = session.scan_segment(input)?;
+        assert_eq!(
+            report.status(),
+            ScanStatus::Incomplete(IncompleteReason::ResultBudgetExhausted)
+        );
+        assert_eq!(report.candidates_evaluated(), 2);
+        assert!(report.findings().is_empty());
+    }
 
     Ok(())
 }
@@ -480,7 +495,7 @@ note: diagnosis: asthma
 # medical condition: diabetes
 - salary: 50000
 discussion about union membership: informal
-  salary: 50000
+  salary: diagnosis: example
 location: Madrid
 ";
     let report = scanner.scan(prose)?;
