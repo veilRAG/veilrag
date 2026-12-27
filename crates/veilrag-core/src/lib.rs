@@ -6,6 +6,8 @@
 mod detector;
 pub mod detectors;
 mod finding;
+pub mod policy;
+pub mod registry;
 mod scanner;
 mod span;
 

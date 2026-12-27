@@ -4,9 +4,9 @@ use core::fmt;
 use std::ops::Range;
 use std::path::Path;
 
-use veilrag_core::detectors::common::{EmailDetector, IbanDetector, PaymentCardDetector};
-use veilrag_core::detectors::spain::{
-    CifDetector, DniDetector, NieDetector, NifDetector, NussDetector, SpainPhoneDetector,
+use veilrag_core::policy::is_advisory;
+use veilrag_core::registry::{
+    BUILTIN_DETECTOR_COUNT, BuiltinDetector, builtin_scanner, is_builtin,
 };
 use veilrag_core::{DetectorId, IncompleteReason, ScanBudget, ScanStatus, Scanner, Severity, Span};
 use veilrag_extract::{
@@ -22,37 +22,62 @@ pub(crate) use evidence::{
     SourceEvidence,
 };
 
+/// Per-detector finding counts indexed directly by [`BuiltinDetector`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DetectorCounts {
+    counts: [usize; BUILTIN_DETECTOR_COUNT],
+}
+
+impl Default for DetectorCounts {
+    fn default() -> Self {
+        Self {
+            counts: [0; BUILTIN_DETECTOR_COUNT],
+        }
+    }
+}
+
+impl DetectorCounts {
+    pub(crate) const fn get(&self, detector: BuiltinDetector) -> usize {
+        self.counts[detector.index()]
+    }
+
+    pub(crate) fn increment(&mut self, detector: BuiltinDetector) -> Result<(), ScanFailure> {
+        let slot = &mut self.counts[detector.index()];
+        let next = slot.checked_add(1).ok_or(ScanFailure::Internal)?;
+        *slot = next;
+        Ok(())
+    }
+
+    pub(crate) fn total(&self) -> u128 {
+        self.counts.iter().map(|&count| count as u128).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set(&mut self, detector: BuiltinDetector, count: usize) {
+        self.counts[detector.index()] = count;
+    }
+}
+
 /// Counts shown in the English scan summary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub(crate) discovered: usize,
     pub(crate) analyzed: usize,
+    pub(crate) advisory_review: usize,
     pub(crate) unreadable: usize,
     pub(crate) unsupported: usize,
     pub(crate) truncated: usize,
-    pub(crate) dni: usize,
-    pub(crate) email: usize,
-    pub(crate) es_phone: usize,
-    pub(crate) iban: usize,
-    pub(crate) nie: usize,
-    pub(crate) payment_card: usize,
-    pub(crate) cif: usize,
-    pub(crate) nif: usize,
-    pub(crate) nuss: usize,
+    pub(crate) findings: DetectorCounts,
     pub(crate) incomplete: bool,
 }
 
 impl Summary {
-    pub(crate) const fn total_findings(&self) -> u128 {
-        self.dni as u128
-            + self.email as u128
-            + self.es_phone as u128
-            + self.iban as u128
-            + self.nie as u128
-            + self.payment_card as u128
-            + self.cif as u128
-            + self.nif as u128
-            + self.nuss as u128
+    pub(crate) const fn detector_count(&self, detector: BuiltinDetector) -> usize {
+        self.findings.get(detector)
+    }
+
+    pub(crate) fn total_findings(&self) -> u128 {
+        self.findings.total()
     }
 }
 
@@ -266,19 +291,7 @@ pub(crate) fn scan_status(
 }
 
 fn build_scanner(budget: ScanBudget) -> Result<Scanner, ScanFailure> {
-    Scanner::builder()
-        .with_budget(budget)
-        .register(DniDetector)
-        .register(NieDetector)
-        .register(SpainPhoneDetector)
-        .register(EmailDetector)
-        .register(IbanDetector)
-        .register(PaymentCardDetector)
-        .register(CifDetector)
-        .register(NifDetector)
-        .register(NussDetector)
-        .build()
-        .map_err(|_| ScanFailure::Internal)
+    builtin_scanner(budget).map_err(|_| ScanFailure::Internal)
 }
 
 /// Scans one local file or directory with the standard limits using the legacy
@@ -488,6 +501,7 @@ impl BatchAccumulator {
             .documents_delivered
             .checked_add(1)
             .ok_or(ScanFailure::Internal)?;
+        let mut has_advisory = false;
         for finding in findings {
             record_finding(
                 &mut self.summary,
@@ -495,8 +509,16 @@ impl BatchAccumulator {
                 finding.detector_id(),
                 finding.severity(),
             )?;
+            has_advisory |= is_advisory(finding.detector_id());
             self.total_findings = self
                 .total_findings
+                .checked_add(1)
+                .ok_or(ScanFailure::Internal)?;
+        }
+        if has_advisory {
+            self.summary.advisory_review = self
+                .summary
+                .advisory_review
                 .checked_add(1)
                 .ok_or(ScanFailure::Internal)?;
         }
@@ -540,6 +562,9 @@ impl BatchAccumulator {
         if self.summary.analyzed != self.complete_documents {
             return Err(ScanFailure::Internal);
         }
+        if self.summary.advisory_review > self.summary.discovered {
+            return Err(ScanFailure::Internal);
+        }
         if self.summary.total_findings() != self.total_findings {
             return Err(ScanFailure::Internal);
         }
@@ -572,7 +597,7 @@ fn scan_extraction_outcome(
             }
             let mut findings = Vec::with_capacity(report.findings().len());
             for finding in report.findings() {
-                if !is_known_detector_id(finding.detector_id()) {
+                if !is_builtin(finding.detector_id()) {
                     return Err(ScanFailure::Internal);
                 }
                 let span = finding
@@ -699,9 +724,19 @@ where
                     return Err(StructuredError::ConsumerStopped);
                 }
             };
+            // Reject unrecognized detector IDs before span mapping so internal
+            // registry errors (status 4) always take precedence over invalid
+            // mapping incompleteness (status 3).
+            segment_findings.clear();
+            for finding in report.findings() {
+                if !is_builtin(finding.detector_id()) {
+                    segment_findings.clear();
+                    internal_failure = Some(ScanFailure::Internal);
+                    return Err(StructuredError::ConsumerStopped);
+                }
+            }
             // Validate the complete field mapping before making any of its
             // findings visible, so an invalid atom discards the whole field.
-            segment_findings.clear();
             for finding in report.findings() {
                 let Some(original) = segment.map_range(finding.span().as_range()) else {
                     segment_findings.clear();
@@ -716,13 +751,6 @@ where
                     span,
                     finding.severity(),
                 ));
-            }
-            for finding in &segment_findings {
-                if !is_known_detector_id(finding.detector_id()) {
-                    segment_findings.clear();
-                    internal_failure = Some(ScanFailure::Internal);
-                    return Err(StructuredError::ConsumerStopped);
-                }
             }
             let Some(next_len) = findings.len().checked_add(segment_findings.len()) else {
                 segment_findings.clear();
@@ -783,33 +811,14 @@ where
     })
 }
 
-fn is_known_detector_id(detector_id: DetectorId) -> bool {
-    matches!(
-        detector_id.as_str(),
-        "dni" | "email" | "es_phone" | "iban" | "nie" | "payment_card" | "cif" | "nif" | "nuss"
-    )
-}
-
 fn record_finding(
     summary: &mut Summary,
     max_severity: &mut Option<Severity>,
     detector_id: DetectorId,
     severity: Severity,
 ) -> Result<(), ScanFailure> {
-    let field = match detector_id.as_str() {
-        "dni" => &mut summary.dni,
-        "email" => &mut summary.email,
-        "es_phone" => &mut summary.es_phone,
-        "iban" => &mut summary.iban,
-        "nie" => &mut summary.nie,
-        "payment_card" => &mut summary.payment_card,
-        "cif" => &mut summary.cif,
-        "nif" => &mut summary.nif,
-        "nuss" => &mut summary.nuss,
-        _ => return Err(ScanFailure::Internal),
-    };
-    let next = field.checked_add(1).ok_or(ScanFailure::Internal)?;
-    *field = next;
+    let detector = BuiltinDetector::from_id(detector_id).ok_or(ScanFailure::Internal)?;
+    summary.findings.increment(detector)?;
     *max_severity = Some(match *max_severity {
         Some(current) => current.max(severity),
         None => severity,
@@ -826,11 +835,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        IncompleteReasons, ScanFailure, ScanOutcome, SegmentView, Summary, build_scanner,
-        record_finding, scan_root_with_scanner, scan_structured_with,
+        BatchAccumulator, DocumentFinding, DocumentScanStatus, IncompleteReasons, ScanFailure,
+        ScanOutcome, SegmentView, Summary, build_scanner, record_finding, scan_root_with_scanner,
+        scan_structured_with,
     };
+    use veilrag_core::registry::{BUILTIN_DETECTOR_COUNT, BuiltinDetector};
     use veilrag_core::{
-        Detector, DetectorId, ScanBudget, ScanContext, ScanStop, Scanner, Severity,
+        Detector, DetectorId, ScanBudget, ScanContext, ScanStop, Scanner, Severity, Span,
     };
     use veilrag_extract::{ExtractionConfig, StructuredError, StructuredLimit, TraversalBudget};
 
@@ -938,6 +949,11 @@ mod tests {
             ids,
             vec![
                 "cif",
+                "context_biometric",
+                "context_employment",
+                "context_genetic",
+                "context_health",
+                "context_union",
                 "dni",
                 "email",
                 "es_phone",
@@ -946,6 +962,14 @@ mod tests {
                 "nif",
                 "nuss",
                 "payment_card",
+                "secret_anthropic",
+                "secret_aws_access_key_id",
+                "secret_connection_string",
+                "secret_github",
+                "secret_jwt",
+                "secret_openai",
+                "secret_pem_private_key",
+                "secret_stripe",
             ]
         );
         Ok(())
@@ -964,6 +988,11 @@ mod tests {
             detectors,
             vec![
                 ("cif", Severity::Medium),
+                ("context_biometric", Severity::Low),
+                ("context_employment", Severity::Low),
+                ("context_genetic", Severity::Low),
+                ("context_health", Severity::Low),
+                ("context_union", Severity::Low),
                 ("dni", Severity::High),
                 ("email", Severity::Medium),
                 ("es_phone", Severity::Medium),
@@ -972,9 +1001,17 @@ mod tests {
                 ("nif", Severity::High),
                 ("nuss", Severity::High),
                 ("payment_card", Severity::Critical),
+                ("secret_anthropic", Severity::Critical),
+                ("secret_aws_access_key_id", Severity::High),
+                ("secret_connection_string", Severity::Critical),
+                ("secret_github", Severity::Critical),
+                ("secret_jwt", Severity::High),
+                ("secret_openai", Severity::Critical),
+                ("secret_pem_private_key", Severity::Critical),
+                ("secret_stripe", Severity::Critical),
             ]
         );
-        assert_eq!(detectors.len(), 9);
+        assert_eq!(detectors.len(), BUILTIN_DETECTOR_COUNT);
         Ok(())
     }
 
@@ -1060,7 +1097,7 @@ mod tests {
 
         assert_eq!(outcome.summary.discovered, 1);
         assert_eq!(outcome.summary.analyzed, 0);
-        assert_eq!(outcome.summary.dni, 1);
+        assert_eq!(outcome.summary.detector_count(BuiltinDetector::Dni), 1);
         assert_eq!(outcome.max_severity, Some(Severity::High));
         assert!(!outcome.meets_threshold(None));
         assert!(outcome.meets_threshold(Some(Severity::Low)));
@@ -1085,7 +1122,7 @@ mod tests {
 
         assert_eq!(outcome.summary.discovered, 1);
         assert_eq!(outcome.summary.analyzed, 0);
-        assert_eq!(outcome.summary.dni, 1);
+        assert_eq!(outcome.summary.detector_count(BuiltinDetector::Dni), 1);
         assert_eq!(outcome.max_severity, Some(Severity::High));
         assert!(!outcome.meets_threshold(None));
         assert!(outcome.meets_threshold(Some(Severity::Low)));
@@ -1276,7 +1313,7 @@ mod tests {
         assert_eq!(outcome.summary.unsupported, 1);
         assert_eq!(outcome.summary.unreadable, 0);
         assert_eq!(outcome.summary.truncated, 0);
-        assert_eq!(outcome.summary.dni, 1);
+        assert_eq!(outcome.summary.detector_count(BuiltinDetector::Dni), 1);
         assert_eq!(outcome.max_severity, Some(Severity::High));
         assert!(outcome.meets_threshold(Some(Severity::High)));
         assert!(!outcome.meets_threshold(Some(Severity::Critical)));
@@ -1299,7 +1336,10 @@ mod tests {
 
         let email_outcome = run_with_scanner(&email, &scanner)?;
         assert!(!email_outcome.summary.incomplete);
-        assert_eq!(email_outcome.summary.email, 1);
+        assert_eq!(
+            email_outcome.summary.detector_count(BuiltinDetector::Email),
+            1
+        );
         assert_eq!(email_outcome.max_severity, Some(Severity::Medium));
         assert!(!email_outcome.meets_threshold(None));
         assert!(email_outcome.meets_threshold(Some(Severity::Low)));
@@ -1313,9 +1353,18 @@ mod tests {
         mixed.write("c-critical.txt", b"IBAN: ES91 2100 0418 4502 0005 1332")?;
         let mixed_outcome = run_with_scanner(mixed.path(), &scanner)?;
         assert!(!mixed_outcome.summary.incomplete);
-        assert_eq!(mixed_outcome.summary.email, 1);
-        assert_eq!(mixed_outcome.summary.dni, 1);
-        assert_eq!(mixed_outcome.summary.iban, 1);
+        assert_eq!(
+            mixed_outcome.summary.detector_count(BuiltinDetector::Email),
+            1
+        );
+        assert_eq!(
+            mixed_outcome.summary.detector_count(BuiltinDetector::Dni),
+            1
+        );
+        assert_eq!(
+            mixed_outcome.summary.detector_count(BuiltinDetector::Iban),
+            1
+        );
         assert_eq!(mixed_outcome.max_severity, Some(Severity::Critical));
         assert!(!mixed_outcome.meets_threshold(None));
         for threshold in [
@@ -1380,7 +1429,7 @@ mod tests {
 
         let result = run_with_scanner(&file, &scanner);
 
-        assert_eq!(result, Err(ScanFailure::Internal));
+        assert_eq!(result.err(), Some(ScanFailure::Internal));
         Ok(())
     }
 
@@ -1398,16 +1447,14 @@ mod tests {
 
         let result = run_with_scanner(&file, &scanner);
 
-        assert_eq!(result, Err(ScanFailure::Internal));
+        assert_eq!(result.err(), Some(ScanFailure::Internal));
         Ok(())
     }
 
     #[test]
     fn checked_addition_overflow_is_internal_failure() -> Result<(), Box<dyn Error>> {
-        let mut summary = Summary {
-            dni: usize::MAX,
-            ..Summary::default()
-        };
+        let mut summary = Summary::default();
+        summary.findings.set(BuiltinDetector::Dni, usize::MAX);
         let mut max_severity = Some(Severity::Low);
 
         let result = record_finding(
@@ -1417,9 +1464,116 @@ mod tests {
             Severity::High,
         );
 
-        assert_eq!(result, Err(ScanFailure::Internal));
-        assert_eq!(summary.dni, usize::MAX);
+        assert_eq!(result.err(), Some(ScanFailure::Internal));
+        assert_eq!(summary.detector_count(BuiltinDetector::Dni), usize::MAX);
         assert_eq!(max_severity, Some(Severity::Low));
+
+        // Overflow on a T14 advisory detector count or per-document advisory_review counter
+        // also maps cleanly to ScanFailure::Internal (status 4).
+        let mut adv_summary = Summary::default();
+        adv_summary
+            .findings
+            .set(BuiltinDetector::ContextHealth, usize::MAX);
+        let mut adv_max = None;
+        let adv_result = record_finding(
+            &mut adv_summary,
+            &mut adv_max,
+            DetectorId::new("context_health")?,
+            Severity::Low,
+        );
+        assert_eq!(adv_result, Err(ScanFailure::Internal));
+        assert_eq!(adv_max, None);
+
+        let mut acc = BatchAccumulator::default();
+        acc.summary.advisory_review = usize::MAX;
+        let source = "salary: sample";
+        let finding = DocumentFinding::new(
+            BuiltinDetector::ContextEmployment.id(),
+            Span::new(source, 0, 6)?,
+            Severity::Low,
+        );
+        let acc_result = acc.aggregate_document(
+            DocumentScanStatus::Complete,
+            IncompleteReasons::default(),
+            &[finding],
+            true,
+        );
+        assert_eq!(acc_result, Err(ScanFailure::Internal));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_detector_id_in_structured_scan_overrides_invalid_mapping_with_internal()
+    -> Result<(), Box<dyn Error>> {
+        let scanner = Scanner::builder()
+            .register(FixedDetector {
+                id: DetectorId::new("unknown_structured")?,
+                bad_span: false,
+                severity: Severity::High,
+            })
+            .build()?;
+
+        // Even when mapping would return None (invalid mapping -> status 3),
+        // unrecognized detector ID must return ScanFailure::Internal (status 4).
+        let result = scan_structured_with(&scanner, "abc", false, |_, _, consumer| {
+            consumer(&StubSegment {
+                decoded: "abc",
+                source_start: usize::MAX,
+            })
+        });
+        assert_eq!(result.err(), Some(ScanFailure::Internal));
+        Ok(())
+    }
+
+    #[test]
+    fn advisory_review_counts_once_per_document_including_incomplete_and_low_threshold()
+    -> Result<(), Box<dyn Error>> {
+        let tree = TempTree::new("advisory-batch")?;
+        tree.write(
+            "01_multi_advisory.txt",
+            b"salary: synthetic\npayroll: synthetic\ndiagnosis: synthetic\n",
+        )?;
+        tree.write(
+            "02_incomplete_advisory.json",
+            br#"{"a":"salary: synthetic","b":"diagnosis: synthetic","broken":"#,
+        )?;
+        tree.write("03_secret_only.txt", b"AKIAABCDEFGHIJKLMNOP\n")?;
+        let scanner = build_scanner(ScanBudget::default())?;
+
+        let outcome = run_with_scanner(tree.path(), &scanner)?;
+        assert_eq!(outcome.summary.discovered, 3);
+        assert_eq!(outcome.summary.analyzed, 2);
+        assert_eq!(outcome.summary.advisory_review, 2);
+        assert_eq!(
+            outcome
+                .summary
+                .detector_count(BuiltinDetector::ContextEmployment),
+            3
+        );
+        assert_eq!(
+            outcome
+                .summary
+                .detector_count(BuiltinDetector::ContextHealth),
+            2
+        );
+        assert_eq!(
+            outcome
+                .summary
+                .detector_count(BuiltinDetector::SecretAwsAccessKeyId),
+            1
+        );
+        assert_eq!(outcome.summary.total_findings(), 6);
+        assert!(outcome.summary.incomplete);
+        assert_eq!(outcome.max_severity, Some(Severity::High));
+
+        // Advisory-only single file sets max_severity = Low and meets only Low threshold.
+        let adv_only = tree.write("04_advisory_only.txt", b"salario = ejemplo\n")?;
+        let adv_outcome = run_with_scanner(&adv_only, &scanner)?;
+        assert!(!adv_outcome.summary.incomplete);
+        assert_eq!(adv_outcome.summary.advisory_review, 1);
+        assert_eq!(adv_outcome.max_severity, Some(Severity::Low));
+        assert!(adv_outcome.meets_threshold(Some(Severity::Low)));
+        assert!(!adv_outcome.meets_threshold(Some(Severity::Medium)));
         Ok(())
     }
 }
