@@ -182,3 +182,16 @@ Operators should scan stable directories not writable by untrusted concurrent ac
 | T00.10 Definition of Done (documentation change) | Links, task IDs and consistency with documented contract verified during T10.3 | Relative file links and referenced test identifiers checked locally; no code/behavior change |
 
 **Maintenance.** Revisit this model whenever a new format extractor, detector class, file-system policy, privilege boundary, network feature, dependency, dashboard component or release workflow is added. In particular, create binding threat entries before enabling `v0.2.0` report/manifest path metadata, `v0.3.0` archives/OOXML/PDF, `v0.4.0` worker isolation or `v0.5.0` web UI features, and update the observed/planned split as T10.4–T10.8 evidence lands.
+
+## 10. Planned v0.2.0 trust boundaries and controls
+
+The [T11.1 contract](docs/v0.2.0-contract.md) defines these pending controls before the corresponding commands and artifacts are enabled. Acceptance IDs refer to [T00.11](docs/testing-strategy.md#t0011-planned-v020-command-and-artifact-acceptance).
+
+| Boundary and risk | Required mitigation | Planned case |
+| --- | --- | --- |
+| Scanner reads and maps source bytes. Changed or truncated data could yield false evidence or expose retained raw text. | Bound read and identity checks, hash exact complete bytes from the same read, preserve incomplete status, validate every mapped span and keep raw text out of evidence. | A01, A02 |
+| CLI and extractor stage and publish copies or artifacts. A path alias, collision or late failure could overwrite existing data or publish invalid or partial output. | Restrict destinations to fresh disjoint roots, publish exclusively with restrictive access, reparse and rescan before promoting outputs, clean owned staging and report actual disposition. If platform containment cannot be guaranteed, fail safely and record the coverage gap. | A03, A06, A09 |
+| Secret and context candidates enter the scanner. Syntax-only detections can be noisy, miss data or amplify work. | Bounded syntax and accounting, separate advisory measurements, no service validation and no decoded credential text in output. Validated copies with advisory findings require review before ingestion. | A04, A05 |
+| User receives diagnostics and artifacts. Even paths, counts, labels, digests and offsets are sensitive. | Fixed diagnostics, private opt-in artifact modes, aggregate redaction, neutral copy names and permissions for created files. Original paths remain private. Counts and operating-system visibility of argument values remain exposure surfaces. | A03, A07, A09 |
+| Private inventory and source are opened for verification. Untrusted inventory or path resolution could read outside the root or misstate the claim. | Bound and validate the entire manifest first, reject paths and invalid combinations, read listed originals inside the supplied root and compare only against a trusted private inventory. Distinguish invalid input, mismatch and operational failure. | A08, A09 |
+| Supply chain expands for hash and JSON support. Optional code or build execution could change the dependency surface. | Use maintained libraries, review enabled features and build-time code, record all-target transitive versions, keep the in-memory core synchronous and filesystem-free and run the locked checks. | A10 |

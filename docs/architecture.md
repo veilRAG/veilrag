@@ -137,6 +137,12 @@ veilrag-platform/
 
 ---
 
+### 3.5. Local document evidence and publication (planned for v0.2.0)
+
+`veilrag-extract` owns bounded source reads, original-byte hashing, safe output staging and the format adapters. It obtains original evidence from the same bytes presented to the scanner. `veilrag-core` owns in-memory findings, replacement planning and manifest data and JSON parsing. Its APIs stay synchronous and filesystem-free. `veilrag-cli` connects these stages and resolves exit codes and safe rendering. Verification validates a complete private inventory before asking the extractor to resolve or read any source document.
+
+The output adapter publishes only validated copies and publishes any requested inventory after document outcomes are known. An advisory review flag expresses an operator obligation before ingestion, separately from technical publication and the command exit status. The [command contract](v0.2.0-contract.md) documents the artifact variants, field and path limits and status matrices.
+
 ## 4. Language & Internationalization Strategy
 
 | Component | Language |

@@ -44,72 +44,59 @@ To be strictly transparent about what the tool proves at each stage of the roadm
 
 ---
 
-## 4. Target Manifest Schema *(Illustrative — `v0.2.0` Text Scope)*
+## 4. Illustrative v0.2.0 artifacts
 
-> **Illustrative data notice:** The SHA-256 strings below are **fictitious placeholder 64-character hex values with no correspondence to real files** (this folder currently contains design documentation only). Once `tests/corpus/` fixtures exist in `v0.1.0`–`v0.2.0`, example manifests will be generated directly from synthetic fixtures and validated via an automated `veilrag verify` test.
->
-> Notice also that `manifest_schema_version` is versioned independently from `engine_version`, and that file paths/metadata are kept separate from sensitive content findings (with planned path-redaction options for shareable reports). Rich formats such as `.pdf` enter in `v0.3.0`.
+A private processed inventory can record a copy that passed validation and still requires human review. Keep it private because relative paths, labels, byte ranges and digests can be sensitive. The [command contract](v0.2.0-contract.md#evidence-artifacts) defines the permitted field groups. T16.1 freezes the serialization and T18.3 replaces illustrative digests with fingerprints generated from synthetic fixtures.
 
 ```json
 {
   "manifest_schema_version": "1.0",
   "engine_version": "0.2.0",
-  "audit_id": "aud_2026_synthetic_0001",
-  "timestamp_utc": "2026-12-15T11:30:00Z",
-  "lineage_level": "declared",
+  "artifact_kind": "processed_inventory",
+  "coverage": "complete",
   "target_ai_system": "support-rag-v1",
-  "path_redaction": "relative",
   "documents": [
     {
       "metadata": {
-        "path": "contracts/synthetic_contract.txt",
-        "detected_format": "text/plain",
-        "size_bytes": 1842
+        "source_path": "synthetic/intake.txt",
+        "processed_name": "00001.txt",
+        "format": "txt",
+        "size_bytes": 81
       },
       "integrity": {
         "sha256_original": "0000000000000000000000000000000000000000000000000000000000000001",
         "sha256_sanitized": "0000000000000000000000000000000000000000000000000000000000000002"
       },
-      "extraction_status": "ok",
-      "risk_level": "critical",
-      "disposition": "sanitized_for_rag",
+      "status": "complete",
+      "risk_level": "high",
+      "disposition": "published",
+      "reason": null,
+      "advisory_review_required": true,
       "findings": [
-        {
-          "category": "personal_data",
-          "type": "ES_DNI",
-          "masked_value": "123****8Z",
-          "validated": true,
-          "severity": "high",
-          "location": { "line": 14, "byte_offset": 412 },
-          "regulatory_context": ["GDPR Art. 5", "GDPR Art. 32"]
-        },
-        {
-          "category": "financial_employment",
-          "type": "ES_IBAN",
-          "masked_value": "ES91 **** **** **** **** 1234",
-          "validated": true,
-          "severity": "critical",
-          "location": { "line": 18, "byte_offset": 589 },
-          "regulatory_context": ["GDPR Art. 32"]
-        }
+        {"detector_id": "dni", "start": 3, "end": 12, "severity": "high"},
+        {"detector_id": "context_health", "start": 14, "end": 23, "severity": "low"}
       ]
-    },
-    {
-      "metadata": {
-        "path": "exports/corrupt_encoding.csv",
-        "detected_format": "unknown/binary",
-        "size_bytes": 512
-      },
-      "integrity": {
-        "sha256_original": "0000000000000000000000000000000000000000000000000000000000000003",
-        "sha256_sanitized": null
-      },
-      "extraction_status": "unreadable_encoding",
-      "risk_level": "unknown_coverage_gap",
-      "disposition": "review_required",
-      "findings": []
     }
   ]
+}
+```
+
+The redacted export of equivalent results uses a distinct artifact kind and only aggregate evidence. It is ineligible for verification.
+
+```json
+{
+  "manifest_schema_version": "1.0",
+  "engine_version": "0.2.0",
+  "artifact_kind": "redacted_report",
+  "coverage": "complete",
+  "counts": {
+    "formats": {"txt": 1},
+    "statuses": {"complete": 1},
+    "dispositions": {"published": 1},
+    "advisory_review_required": 1,
+    "detectors": {"context_health": 1, "dni": 1},
+    "severities": {"high": 1, "low": 1}
+  }
 }
 ```
 

@@ -30,11 +30,12 @@ veilrag scan --help
 # v0.2.0 (planned) — Secrets, declared target AI manifest, Pre-RAG sanitization & verification
 veilrag scan ./documents \
   --target-ai "support-rag-v1" \
-  --output ./manifest.json \
+  --output ./scan.json \
   --fail-on high
 
-veilrag sanitize ./documents --output-dir ./sanitized --manifest ./manifest.json
-veilrag verify ./manifest.json --source ./documents
+veilrag verify ./scan.json --source ./documents
+veilrag sanitize ./documents --output-dir ./sanitized --manifest ./processed.json
+veilrag verify ./processed.json --source ./documents
 ```
 
 Build the pre-release binary with `cargo build --workspace --locked`. The `veilrag` examples assume the resulting binary is on your `PATH` (for example `target/debug/veilrag`, `.exe` on Windows). The planned interfaces shown for `v0.2.0` require a future release.
@@ -52,33 +53,11 @@ Structured files are processed field by field. If a syntax error or structured r
 
 Output is privacy-safe: stdout contains only summary counts and `Status` (`COMPLETE` or `INCOMPLETE`), while stderr contains only fixed warnings and diagnostics. Neither stream prints raw identifiers, matched text or scanned paths. `CIF`, `NIF` and `NUSS` summary rows appear only when their count is nonzero; the other finding rows remain present, including zero counts.
 
-### Example Output *(Illustrative only — planned `v0.2.0`+ flags and `v0.3.0`+ rich-document scope; not produced by the current `v0.1.0` CLI)*
+### Planned v0.2.0 artifacts and review
 
-Invocation: `veilrag scan ./documents --target-ai "support-rag-v1" --output ./manifest.json --fail-on high`
+The planned artifact options use a directory source and fresh output locations. A private inventory records original-file fingerprints and keeps relative paths separate from findings. An explicit `--redact-paths` export contains aggregate counts and is ineligible for verification. A threshold hit can still produce an inventory.
 
-```text
-  DOCUMENT SECURITY SCAN
-  ──────────────────────────────────────────
-  Target AI (declared)     support-rag-v1
-  Files discovered         128
-  Files analyzed           124
-  Files requiring review     4  (unreadable / scanned PDFs without text layer)
-
-  FINDINGS
-  ──────────────────────────────────────────
-  Personal data (DNI/NIE, email, phone)    426
-  Financial & employment (IBAN, cards)      38
-  GDPR Art. 9 contextual indicators          3
-  Technical secrets (API keys, tokens)       7
-
-  Critical findings                          7
-  Total findings                           474
-
-  STATUS                   INCOMPLETE SCAN (exit code 3)
-  Manifest                 manifest.json
-```
-
-> By default, incomplete coverage (such as unreadable files, image-only PDFs, or malformed structured input) returns **exit code `3`**, which takes precedence over threshold findings (`1`) so coverage blind spots are never silently masked. Passing `--allow-incomplete` suppresses only exit `3`: warnings remain, the exit code becomes `1` when a configured `--fail-on` threshold is met, or `0` otherwise, while argument/root errors (`2`) and internal/output errors (`4`) are unchanged.
+`sanitize` writes validated copies to a fresh directory, uses fixed masking by default and creates a fresh inventory when `--manifest` is supplied. Advisory context remains visible. Copies with advisory findings can be published after validation and require human review before ingestion into a retrieval-augmented generation (RAG) system. Review warnings alone allow status 0. See the [v0.2.0 command contract](docs/v0.2.0-contract.md).
 
 ### First Release Scope (`v0.1.0`)
 
@@ -119,14 +98,17 @@ Detector severities, ordered lowest to highest (`low < medium < high < critical`
 
 `scan` behavior: stdout contains only summary counts and `Status`; incomplete scans add one static `Warning: incomplete scan - <reason>.` line per active reason to stderr and exit `3` unless `--allow-incomplete` is passed. `--fail-on LEVEL` and `--fail-on=LEVEL` (ASCII case-insensitive) compare the threshold against the highest severity among retained findings, including findings kept from partial structured scans; absent thresholds and absent findings never trigger exit `1`. `--allow-incomplete` suppresses only exit `3`, preserving warnings and returning `0` or `1` according to the threshold, while errors `2` and `4` remain intact. An invalid scan root prints only `Error: invalid scan root.` to stderr and exits `2`. An internal or output error makes a best-effort write of `Error: internal failure.` to stderr and exits `4`. Neither stream prints raw identifiers, matched text or scanned paths. Precedence is `4 > 2 > 3 > 1 > 0`.
 
-### `verify` Exit Codes (`v0.2.0`)
+### Planned `sanitize` and `verify` exit codes (v0.2.0)
 
-| Code | Meaning |
-| ---: | :--- |
-| `0` | Every file in the manifest exists and matches its recorded SHA-256 digest |
-| `1` | Hash mismatch, missing file, or unexpected modification detected |
-| `2` | Invalid arguments or malformed manifest |
-| `4` | Internal error |
+| Code | `sanitize` | `verify` |
+| ---: | :--- | :--- |
+| `0` | All copies validated and published. Advisory warnings may still require human review. | All listed originals match the fingerprints in a complete private inventory. |
+| `1` | — | A listed original differs or is missing. |
+| `2` | Invalid arguments or unsafe source or output location. | Invalid arguments, source or inventory, including an empty, partial or redacted inventory. |
+| `3` | A copy was withheld or coverage was incomplete. | — |
+| `4` | Internal or output failure. | Internal, I/O or output failure. |
+
+Precedence is `4 > 2 > 3 > 0` for `sanitize` and `4 > 2 > 1 > 0` for `verify`. Verification covers only originals listed in the inventory. Extra files and processed-copy fingerprints are outside its comparison.
 
 ---
 
