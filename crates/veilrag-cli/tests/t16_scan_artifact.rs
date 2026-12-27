@@ -2038,6 +2038,227 @@ fn t16_3_colliding_source_paths_are_omitted_without_emitting_invalid_inventory()
 }
 
 #[test]
+fn t16_3_nested_component_prefix_collision_omits_parent_and_child() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("t163-prefix-collision-tree")?;
+    let source_root = temp.create_dir(PARENT_MARKER)?;
+    let root_bytes = format!("ID {DNI_VALUE}\n").into_bytes();
+    fs::write(source_root.join("A.txt"), &root_bytes)?;
+    let child_dir = source_root.join("a.txt").join("b.txt").join("a.txt");
+    fs::create_dir_all(&child_dir)?;
+    let child_bytes = format!("mail {EMAIL_VALUE}\n").into_bytes();
+    let child_path = child_dir.join("c.txt");
+    fs::write(&child_path, &child_bytes)?;
+    let source_before = snapshot_tree(&source_root)?;
+
+    let output_parent = temp.create_dir("artifact-parent")?;
+    fs::set_permissions(&output_parent, fs::Permissions::from_mode(0o700))?;
+    let output_path = output_parent.join("collision.json");
+    let output = run_scan(&[
+        source_root.as_os_str().to_os_string(),
+        os("--target-ai"),
+        os(TARGET_LABEL),
+        os("--output"),
+        output_path.as_os_str().to_os_string(),
+    ])?;
+    assert_output_code("nested_prefix_collision", &output, 3);
+    assert!(
+        output.stdout.contains("Status: INCOMPLETE\n"),
+        "expected incomplete coverage indicator case=nested_prefix_collision"
+    );
+    assert!(!output.stderr.is_empty());
+    for line in output.stderr.lines() {
+        assert!(
+            line.starts_with("Warning: "),
+            "expected fixed warning line case=nested_prefix_collision"
+        );
+    }
+    assert_channel_privacy(
+        "nested_prefix_collision",
+        &output,
+        &[
+            source_root.to_string_lossy().as_ref(),
+            "A.txt",
+            "a.txt",
+            "b.txt",
+            "c.txt",
+            "a.txt/b.txt/a.txt/c.txt",
+        ],
+    );
+
+    let expected = expected_scan_inventory("incomplete", 2, Some(TARGET_LABEL), &[]);
+    let (artifact_bytes, artifact_json) =
+        parse_artifact_file("nested_prefix_collision", &output_path)?;
+    assert_bytes_eq(
+        "nested_prefix_collision",
+        "artifact",
+        &artifact_bytes,
+        expected.as_bytes(),
+    );
+    let artifact_text = std::str::from_utf8(&artifact_bytes)?;
+    assert_no_markers(
+        "nested_prefix_collision",
+        "private_artifact",
+        artifact_text,
+        &[
+            "A.txt",
+            "a.txt",
+            "b.txt",
+            "c.txt",
+            "a.txt/b.txt/a.txt/c.txt",
+            DNI_VALUE,
+            EMAIL_VALUE,
+            PARENT_MARKER,
+        ],
+    );
+    let parsed = parse_private_inventory("nested_prefix_collision", &artifact_json)?;
+    assert_eq!(parsed.coverage, "incomplete");
+    assert_eq!(parsed.omitted_documents, 2);
+    assert_eq!(parsed.target_ai_system.as_deref(), Some(TARGET_LABEL));
+    assert!(parsed.documents.is_empty());
+    assert_mode("nested_prefix_collision", &output_path, 0o600)?;
+    assert_only_output_entry("nested_prefix_collision", &output_parent, "collision.json")?;
+
+    assert_bytes_unchanged(
+        "nested_prefix_collision_source",
+        &source_root.join("A.txt"),
+        &root_bytes,
+    )?;
+    assert_bytes_unchanged("nested_prefix_collision_source", &child_path, &child_bytes)?;
+    let source_after = snapshot_tree(&source_root)?;
+    assert_tree_unchanged(
+        "nested_prefix_collision_source",
+        &source_before,
+        &source_after,
+    );
+    Ok(())
+}
+
+#[test]
+fn t16_3_document_count_cap_overflow_fails_without_artifact_even_with_override()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("t163-document-cap")?;
+    let source_root = temp.create_dir(PARENT_MARKER)?;
+    let docs_dir = source_root.join("docs");
+    fs::create_dir(&docs_dir)?;
+    for index in 0..10_001usize {
+        fs::write(docs_dir.join(format!("doc_{index:05}.txt")), b"x")?;
+    }
+    let output_parent = temp.create_dir("artifact-parent")?;
+    fs::set_permissions(&output_parent, fs::Permissions::from_mode(0o700))?;
+
+    let cases: [(&str, &[&str], &str); 3] = [
+        (
+            "document_cap_private",
+            &["--target-ai", TARGET_LABEL],
+            "private.json",
+        ),
+        (
+            "document_cap_allow_incomplete",
+            &["--target-ai", TARGET_LABEL, "--allow-incomplete"],
+            "allow.json",
+        ),
+        (
+            "document_cap_redacted_allow_incomplete",
+            &["--redact-paths", "--allow-incomplete"],
+            "redacted.json",
+        ),
+    ];
+    for (case_id, flags, output_name) in cases {
+        let output_path = output_parent.join(output_name);
+        let mut args = vec![
+            source_root.as_os_str().to_os_string(),
+            os("--output"),
+            output_path.as_os_str().to_os_string(),
+        ];
+        args.extend(flags.iter().map(|flag| os(flag)));
+        let output = run_scan(&args)?;
+        assert_output_code(case_id, &output, 4);
+        assert!(!output.stderr.trim().is_empty());
+        assert_channel_privacy(
+            case_id,
+            &output,
+            &[
+                source_root.to_string_lossy().as_ref(),
+                "doc_10000.txt",
+                output_path.to_string_lossy().as_ref(),
+            ],
+        );
+        assert!(
+            !output_path.exists(),
+            "overflowed document artifact must not be published case={case_id}"
+        );
+        assert_directory_empty(case_id, &output_parent)?;
+    }
+
+    assert_eq!(fs::read_dir(&docs_dir)?.count(), 10_001);
+    assert_bytes_unchanged("document_cap_source", &docs_dir.join("doc_00000.txt"), b"x")?;
+    assert_bytes_unchanged("document_cap_source", &docs_dir.join("doc_10000.txt"), b"x")?;
+    Ok(())
+}
+
+#[test]
+fn t16_3_findings_per_document_cap_overflow_fails_without_artifact_even_with_override()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("t163-finding-cap")?;
+    let source_root = temp.create_dir(PARENT_MARKER)?;
+    let content = format!("{DNI_VALUE}\n").repeat(10_001);
+    let file_path = source_root.join("many.txt");
+    fs::write(&file_path, content.as_bytes())?;
+    let source_before = snapshot_tree(&source_root)?;
+    let output_parent = temp.create_dir("artifact-parent")?;
+    fs::set_permissions(&output_parent, fs::Permissions::from_mode(0o700))?;
+
+    let cases: [(&str, &[&str], &str); 3] = [
+        (
+            "findings_cap_private",
+            &["--target-ai", TARGET_LABEL],
+            "private.json",
+        ),
+        (
+            "findings_cap_allow_incomplete",
+            &["--target-ai", TARGET_LABEL, "--allow-incomplete"],
+            "allow.json",
+        ),
+        (
+            "findings_cap_redacted_allow_incomplete",
+            &["--redact-paths", "--allow-incomplete"],
+            "redacted.json",
+        ),
+    ];
+    for (case_id, flags, output_name) in cases {
+        let output_path = output_parent.join(output_name);
+        let mut args = vec![
+            source_root.as_os_str().to_os_string(),
+            os("--output"),
+            output_path.as_os_str().to_os_string(),
+        ];
+        args.extend(flags.iter().map(|flag| os(flag)));
+        let output = run_scan(&args)?;
+        assert_output_code(case_id, &output, 4);
+        assert!(!output.stderr.trim().is_empty());
+        assert_channel_privacy(
+            case_id,
+            &output,
+            &[
+                source_root.to_string_lossy().as_ref(),
+                "many.txt",
+                output_path.to_string_lossy().as_ref(),
+            ],
+        );
+        assert!(
+            !output_path.exists(),
+            "overflowed findings artifact must not be published case={case_id}"
+        );
+        assert_directory_empty(case_id, &output_parent)?;
+    }
+
+    assert_bytes_unchanged("findings_cap_source", &file_path, content.as_bytes())?;
+    let source_after = snapshot_tree(&source_root)?;
+    assert_tree_unchanged("findings_cap_source", &source_before, &source_after);
+    Ok(())
+}
+
+#[test]
 fn t16_3_decoded_path_cap_boundary_and_overflow_fail_safely() -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new("t163-string-cap")?;
     let exact_root = temp.create_dir(&format!("{PARENT_MARKER}_exact"))?;
