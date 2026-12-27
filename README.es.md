@@ -238,6 +238,8 @@ Las comprobaciones locales del corpus sintético se ejecutan con `cargo test -p 
 - **Métricas previstas por release:** rendimiento (MB/s), memoria pico, tamaño del binario, tiempo de arranque, dependencias directas y transitivas, precisión/recall por detector, cobertura de extracción, porcentaje parcialmente analizado y hallazgos residuales tras el saneamiento.
 - **Limitaciones conocidas:** La extracción de documentos enriquecidos (`.pdf`, `.docx`, `.xlsx`, `.zip`) está planificada para `v0.3.0`; está previsto señalar los PDFs solo imagen como puntos ciegos (sin OCR embebido). El CIF de entidad sigue la política de control de compatibilidad T08 documentada y el NIF personal `K/L/M` cubre solo el subconjunto numérico de siete dígitos ASCII; la detección de teléfonos españoles con `34` sin `+` carece de dígito de control y asume un riesgo acotado de falsos positivos en secuencias de 11 dígitos que empiezan por `34`; las letras Unicode en correos se aceptan solo en parte local y etiquetas no finales del dominio (TLD ASCII o Punycode), sin normalización ni relajación de indicadores ordinales; las primeras versiones usan validación determinista y heurísticas en lugar de NER basado en ML (previsto como ONNX local opcional en `v3.0.0`); las referencias al RGPD y al EU AI Act son soporte técnico orientativo, no asesoramiento jurídico.
 
+El caso de buzón de voz de `evaluation-v2` sirvió para definir la regla del prefijo `ext.` pegado al número. La [nota sobre la evaluación](docs/t09-task-report.md#detector-review-follow-up) explica cómo se contabiliza ese caso.
+
 ---
 
 ## Contribuciones y licencia

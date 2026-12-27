@@ -80,32 +80,61 @@ struct PhoneMatch {
     valid_leading: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhoneSep {
+    Space,
+    Hyphen,
+    Dot,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RawPhone {
     start: usize,
     end: usize,
     digits: [u8; NSN_DIGITS],
-    nsn_sep: Option<u8>,
+    nsn_sep: Option<PhoneSep>,
     prefixed: bool,
     is_plus: bool,
     is_bare34: bool,
 }
 
+impl RawPhone {
+    fn has_valid_leading(self) -> bool {
+        self.digits
+            .first()
+            .is_some_and(|byte| matches!(*byte, b'6'..=b'9'))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct NsnParse {
     end: usize,
-    sep: Option<u8>,
+    sep: Option<PhoneSep>,
     digits: [u8; NSN_DIGITS],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompactHyphenChain {
+    start: usize,
+    end: usize,
+    valid: bool,
 }
 
 struct PhoneCandidateIter<'a> {
     input: &'a str,
     pos: usize,
+    last_valid_phone_end: Option<usize>,
+    compact_hyphen_chain: Option<CompactHyphenChain>,
 }
 
 impl<'a> PhoneCandidateIter<'a> {
     fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
+        Self {
+            input,
+            pos: 0,
+            last_valid_phone_end: None,
+            compact_hyphen_chain: None,
+        }
     }
 }
 
@@ -118,8 +147,16 @@ impl Iterator for PhoneCandidateIter<'_> {
             let start = self.pos;
             let &byte = bytes.get(start)?;
             if matches!(byte, b'+' | b'(' | b'0'..=b'9')
-                && let Some(candidate) = parse_phone_at(self.input, start)
+                && let Some(candidate) = parse_phone_at_with_state(
+                    self.input,
+                    start,
+                    self.last_valid_phone_end,
+                    &mut self.compact_hyphen_chain,
+                )
             {
+                if candidate.valid_leading {
+                    self.last_valid_phone_end = Some(candidate.end);
+                }
                 self.pos = candidate.end;
                 return Some(candidate);
             }
@@ -132,15 +169,29 @@ fn iter_phone_candidates(input: &str) -> PhoneCandidateIter<'_> {
     PhoneCandidateIter::new(input)
 }
 
-fn parse_phone_at(input: &str, start: usize) -> Option<PhoneMatch> {
+fn parse_raw_phone_at(input: &str, start: usize) -> Option<RawPhone> {
     let byte = *input.as_bytes().get(start)?;
-    let raw = match byte {
-        b'+' => parse_plus34(input, start)?,
-        b'(' => parse_parenthesized_led(input, start)?,
-        b'0'..=b'9' => parse_digit_led(input, start)?,
-        _ => return None,
-    };
-    validate_raw(input, raw)
+    match byte {
+        b'+' => parse_plus34(input, start),
+        b'(' => parse_parenthesized_led(input, start),
+        b'0'..=b'9' => parse_digit_led(input, start),
+        _ => None,
+    }
+}
+
+fn parse_phone_at(input: &str, start: usize) -> Option<PhoneMatch> {
+    let mut chain = None;
+    parse_phone_at_with_state(input, start, None, &mut chain)
+}
+
+fn parse_phone_at_with_state(
+    input: &str,
+    start: usize,
+    last_valid_phone_end: Option<usize>,
+    compact_hyphen_chain: &mut Option<CompactHyphenChain>,
+) -> Option<PhoneMatch> {
+    let raw = parse_raw_phone_at(input, start)?;
+    validate_raw(input, raw, last_valid_phone_end, compact_hyphen_chain)
 }
 
 fn parse_nsn_or_parenthesized_landline(input: &str, start: usize) -> Option<NsnParse> {
@@ -152,21 +203,24 @@ fn parse_nsn_or_parenthesized_landline(input: &str, start: usize) -> Option<NsnP
 }
 
 fn parse_plus34(input: &str, start: usize) -> Option<RawPhone> {
-    let rest = input.as_bytes().get(start..)?;
-    if !rest.starts_with(b"+34") {
+    if !input.get(start..)?.starts_with("+34") {
         return None;
     }
-    let mut cursor = 3usize;
+    let mut cursor = start + 3;
     let mut prefix_sep = None;
-    if let Some(&byte) = rest.get(cursor)
-        && is_separator(byte)
-    {
-        prefix_sep = Some(byte);
-        cursor += 1;
+    let mut prefix_sep_ascii = true;
+    if let Some((sep, sep_len)) = parse_separator_at(input, cursor) {
+        prefix_sep = Some(sep);
+        prefix_sep_ascii = sep_len == 1;
+        cursor += sep_len;
     }
-    let nsn = parse_nsn_or_parenthesized_landline(input, start + cursor)?;
+    let nsn = if prefix_sep_ascii {
+        parse_nsn_or_parenthesized_landline(input, cursor)?
+    } else {
+        parse_nsn(input, cursor)?
+    };
     // A dot joining "+34" to the NSN is only accepted when the NSN itself uses dots.
-    if prefix_sep == Some(b'.') && nsn.sep != Some(b'.') {
+    if prefix_sep == Some(PhoneSep::Dot) && nsn.sep != Some(PhoneSep::Dot) {
         return None;
     }
     Some(RawPhone {
@@ -197,17 +251,22 @@ fn parse_parenthesized_led(input: &str, start: usize) -> Option<RawPhone> {
 }
 
 fn parse_parenthesized34(input: &str, start: usize) -> Option<RawPhone> {
-    let rest = input.as_bytes().get(start..)?;
-    if !rest.starts_with(b"(+34)") {
+    if !input.get(start..)?.starts_with("(+34)") {
         return None;
     }
-    let mut cursor = 5usize;
-    if let Some(&byte) = rest.get(cursor)
-        && matches!(byte, b' ' | b'-')
+    let mut cursor = start + 5;
+    let mut prefix_sep_ascii = true;
+    if let Some((sep, sep_len)) = parse_separator_at(input, cursor)
+        && matches!(sep, PhoneSep::Space | PhoneSep::Hyphen)
     {
-        cursor += 1;
+        prefix_sep_ascii = sep_len == 1;
+        cursor += sep_len;
     }
-    let nsn = parse_nsn_or_parenthesized_landline(input, start + cursor)?;
+    let nsn = if prefix_sep_ascii {
+        parse_nsn_or_parenthesized_landline(input, cursor)?
+    } else {
+        parse_nsn(input, cursor)?
+    };
     Some(RawPhone {
         start,
         end: nsn.end,
@@ -220,10 +279,8 @@ fn parse_parenthesized34(input: &str, start: usize) -> Option<RawPhone> {
 }
 
 fn parse_digit_led(input: &str, start: usize) -> Option<RawPhone> {
-    for prefix in [b"0034".as_slice(), b"00 34", b"00-34"] {
-        if let Some(raw) = parse_00_prefix(input, start, prefix) {
-            return Some(raw);
-        }
+    if let Some(raw) = parse_00_prefix(input, start) {
+        return Some(raw);
     }
     if let Some(raw) = parse_bare34(input, start) {
         return Some(raw);
@@ -250,7 +307,11 @@ fn parse_bare34(input: &str, start: usize) -> Option<RawPhone> {
     if let Some(&byte) = rest.get(cursor)
         && matches!(byte, b' ' | b'-')
     {
-        prefix_sep = Some(byte);
+        prefix_sep = Some(if byte == b' ' {
+            PhoneSep::Space
+        } else {
+            PhoneSep::Hyphen
+        });
         cursor += 1;
     }
     let nsn = match prefix_sep {
@@ -263,7 +324,7 @@ fn parse_bare34(input: &str, start: usize) -> Option<RawPhone> {
         }
         Some(sep) => {
             let nsn = parse_nsn_or_parenthesized_landline(input, start + cursor)?;
-            if nsn.sep.is_some_and(|byte| byte != sep) {
+            if nsn.sep.is_some_and(|nsn_sep| nsn_sep != sep) {
                 return None;
             }
             nsn
@@ -280,28 +341,46 @@ fn parse_bare34(input: &str, start: usize) -> Option<RawPhone> {
     })
 }
 
-fn parse_00_prefix(input: &str, start: usize, prefix: &[u8]) -> Option<RawPhone> {
-    let rest = input.as_bytes().get(start..)?;
-    if !rest.starts_with(prefix) {
+fn parse_00_prefix(input: &str, start: usize) -> Option<RawPhone> {
+    if !input.get(start..)?.starts_with("00") {
         return None;
     }
-    let mut cursor = prefix.len();
+    let after_00 = start + 2;
+    let after_34 = if input.get(after_00..)?.starts_with("34") {
+        after_00 + 2
+    } else {
+        let (sep, sep_len) = parse_separator_at(input, after_00)?;
+        if !matches!(sep, PhoneSep::Space | PhoneSep::Hyphen) {
+            return None;
+        }
+        let digit_pos = after_00 + sep_len;
+        if !input.get(digit_pos..)?.starts_with("34") {
+            return None;
+        }
+        digit_pos + 2
+    };
+
+    let mut cursor = after_34;
     let mut prefix_sep = None;
-    if let Some(&byte) = rest.get(cursor)
-        && is_separator(byte)
-    {
-        prefix_sep = Some(byte);
-        cursor += 1;
+    let mut prefix_sep_ascii = true;
+    if let Some((sep, sep_len)) = parse_separator_at(input, cursor) {
+        prefix_sep = Some(sep);
+        prefix_sep_ascii = sep_len == 1;
+        cursor += sep_len;
     }
-    let nsn = parse_nsn_or_parenthesized_landline(input, start + cursor)?;
+    let nsn = if prefix_sep_ascii {
+        parse_nsn_or_parenthesized_landline(input, cursor)?
+    } else {
+        parse_nsn(input, cursor)?
+    };
     match nsn.sep {
         Some(sep) => {
-            if prefix_sep.is_some_and(|byte| byte != sep) {
+            if prefix_sep.is_some_and(|psep| psep != sep) {
                 return None;
             }
         }
         None => {
-            if prefix_sep == Some(b'.') {
+            if prefix_sep == Some(PhoneSep::Dot) {
                 return None;
             }
         }
@@ -317,12 +396,20 @@ fn parse_00_prefix(input: &str, start: usize, prefix: &[u8]) -> Option<RawPhone>
     })
 }
 
-fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
+fn validate_raw(
+    input: &str,
+    raw: RawPhone,
+    last_valid_phone_end: Option<usize>,
+    compact_hyphen_chain: &mut Option<CompactHyphenChain>,
+) -> Option<PhoneMatch> {
     let bytes = input.as_bytes();
     // One fixed lookback window, measured from the first national digit. Every
     // prefix check below shares it; none of them starts a new lookback.
     let min = prefix_lookback_start(input, raw.start);
     if !has_valid_left_boundary(input, raw.start) {
+        return None;
+    }
+    if has_attached_ext_prefix(input, raw.start) {
         return None;
     }
     if raw.is_plus && raw.start.checked_sub(1).and_then(|index| bytes.get(index)) == Some(&b'+') {
@@ -331,40 +418,33 @@ fn validate_raw(input: &str, raw: RawPhone) -> Option<PhoneMatch> {
     if has_plus_prefix_within(input, min, raw.start) {
         return None;
     }
-    if !raw.prefixed
-        && raw.start > 0
-        && bytes.get(raw.start).is_some_and(u8::is_ascii_digit)
-        && bytes.get(raw.start - 1) == Some(&b'.')
-    {
+    if !raw.prefixed && has_preceding_dot_without_alpha(input, raw.start) {
         return None;
     }
     if !has_valid_right_boundary(input, raw.end) {
         return None;
     }
-    let explicit_prefix_symbol = raw.prefixed
-        && bytes
-            .get(raw.start)
-            .is_some_and(|byte| matches!(*byte, b'+' | b'('));
-    if !passes_longer_number_guard(
-        input,
-        raw.start,
-        raw.end,
-        raw.nsn_sep,
-        explicit_prefix_symbol,
-    ) {
+    let guard = passes_longer_number_guard(input, raw, last_valid_phone_end, compact_hyphen_chain);
+    if !guard.passed {
         return None;
     }
+    let preceded_by_complete_phone = !raw.prefixed
+        && (guard.preceded_by_phone
+            || (raw.nsn_sep.is_none()
+                && digit_before_number_separator(input, raw.start).is_some_and(
+                    |(sep, neighbor_end)| {
+                        sep == PhoneSep::Space && last_valid_phone_end == Some(neighbor_end)
+                    },
+                )));
     if !raw.prefixed
+        && !preceded_by_complete_phone
         && (has_international_prefix_within(input, min, raw.start)
             || has_disqualifying_prefix_within(input, min, raw.start)
             || has_round_wrapper_prefix_within(input, min, raw.start, raw.is_bare34))
     {
         return None;
     }
-    let valid_leading = raw
-        .digits
-        .first()
-        .is_some_and(|byte| matches!(*byte, b'6'..=b'9'));
+    let valid_leading = raw.has_valid_leading();
     Some(PhoneMatch {
         start: raw.start,
         end: raw.end,
@@ -485,11 +565,14 @@ fn parse_parenthesized_area_code(input: &str, start: usize) -> Option<NsnParse> 
 
     let end = start + pos;
     let digits = extract_parenthesized_digits(bytes, start, end)?;
-    Some(NsnParse {
-        end,
-        sep: tail_sep.or(after_paren_sep),
-        digits,
-    })
+    let sep = tail_sep.or(after_paren_sep).map(|byte| {
+        if byte == b' ' {
+            PhoneSep::Space
+        } else {
+            PhoneSep::Hyphen
+        }
+    });
+    Some(NsnParse { end, sep, digits })
 }
 
 fn extract_parenthesized_digits(
@@ -519,11 +602,10 @@ fn extract_parenthesized_digits(
 
 fn parse_nsn(input: &str, start: usize) -> Option<NsnParse> {
     let bytes = input.as_bytes();
-    let rest = bytes.get(start..)?;
-    let first_len = digit_run_len(rest, 0, 10);
+    let first_len = digit_run_len(bytes, start, 10);
     if first_len == NSN_DIGITS {
         let end = start + NSN_DIGITS;
-        let digits = extract_digits(bytes, start, end)?;
+        let digits = extract_digits(input, start, end)?;
         return Some(NsnParse {
             end,
             sep: None,
@@ -533,41 +615,28 @@ fn parse_nsn(input: &str, start: usize) -> Option<NsnParse> {
     if first_len != 2 && first_len != 3 {
         return None;
     }
-    let sep = *rest.get(first_len)?;
-    if !is_separator(sep) {
-        return None;
-    }
-    let mut pos = first_len + 1;
+    let (sep, sep_len) = parse_separator_at(input, start + first_len)?;
+    let mut pos = start + first_len + sep_len;
     if first_len == 3 {
-        let second_len = digit_run_len(rest, pos, 8);
+        let second_len = digit_run_len(bytes, pos, 8);
         match second_len {
-            6 if sep != b'.' => {
+            6 if sep != PhoneSep::Dot => {
                 pos += 6;
             }
             3 => {
-                if *rest.get(pos + 3)? != sep {
-                    return None;
-                }
-                pos += 4;
-                if !has_digits(rest, pos, 3) {
+                pos = consume_expected_sep(input, pos + 3, sep)?;
+                if !has_digits(bytes, pos, 3) {
                     return None;
                 }
                 pos += 3;
             }
             2 => {
-                if *rest.get(pos + 2)? != sep {
+                pos = consume_expected_sep(input, pos + 2, sep)?;
+                if !has_digits(bytes, pos, 2) {
                     return None;
                 }
-                pos += 3;
-                if !has_digits(rest, pos, 2) {
-                    return None;
-                }
-                pos += 2;
-                if *rest.get(pos)? != sep {
-                    return None;
-                }
-                pos += 1;
-                if !has_digits(rest, pos, 2) {
+                pos = consume_expected_sep(input, pos + 2, sep)?;
+                if !has_digits(bytes, pos, 2) {
                     return None;
                 }
                 pos += 2;
@@ -575,28 +644,20 @@ fn parse_nsn(input: &str, start: usize) -> Option<NsnParse> {
             _ => return None,
         }
     } else {
-        if sep == b'.' {
+        if sep == PhoneSep::Dot {
             return None;
         }
-        if !has_digits(rest, pos, 3) {
+        if !has_digits(bytes, pos, 3) {
             return None;
         }
-        pos += 3;
-        if *rest.get(pos)? != sep {
-            return None;
-        }
-        pos += 1;
-        match digit_run_len(rest, pos, 5) {
+        pos = consume_expected_sep(input, pos + 3, sep)?;
+        match digit_run_len(bytes, pos, 5) {
             4 => {
                 pos += 4;
             }
             2 => {
-                pos += 2;
-                if *rest.get(pos)? != sep {
-                    return None;
-                }
-                pos += 1;
-                if !has_digits(rest, pos, 2) {
+                pos = consume_expected_sep(input, pos + 2, sep)?;
+                if !has_digits(bytes, pos, 2) {
                     return None;
                 }
                 pos += 2;
@@ -604,27 +665,26 @@ fn parse_nsn(input: &str, start: usize) -> Option<NsnParse> {
             _ => return None,
         }
     }
-    let end = start + pos;
-    let digits = extract_digits(bytes, start, end)?;
+    let digits = extract_digits(input, start, pos)?;
     Some(NsnParse {
-        end,
+        end: pos,
         sep: Some(sep),
         digits,
     })
 }
 
-fn extract_digits(bytes: &[u8], start: usize, end: usize) -> Option<[u8; NSN_DIGITS]> {
-    let slice = bytes.get(start..end)?;
+fn extract_digits(input: &str, start: usize, end: usize) -> Option<[u8; NSN_DIGITS]> {
+    let slice = input.get(start..end)?;
     let mut digits = [0u8; NSN_DIGITS];
     let mut index = 0usize;
-    for &byte in slice {
-        if byte.is_ascii_digit() {
+    for ch in slice.chars() {
+        if ch.is_ascii_digit() {
             if index >= NSN_DIGITS {
                 return None;
             }
-            digits[index] = byte;
+            digits[index] = ch as u8;
             index += 1;
-        } else if !is_separator(byte) {
+        } else if !(is_grouping_space(ch) || matches!(ch, '-' | '.')) {
             return None;
         }
     }
@@ -652,65 +712,209 @@ fn has_digits(bytes: &[u8], start: usize, count: usize) -> bool {
         .is_some_and(|slice| slice.iter().all(|byte| byte.is_ascii_digit()))
 }
 
-fn is_separator(byte: u8) -> bool {
-    matches!(byte, b' ' | b'-' | b'.')
+fn parse_separator_at(input: &str, pos: usize) -> Option<(PhoneSep, usize)> {
+    let ch = input.get(pos..)?.chars().next()?;
+    let sep = match ch {
+        ch if is_grouping_space(ch) => PhoneSep::Space,
+        '-' => PhoneSep::Hyphen,
+        '.' => PhoneSep::Dot,
+        _ => return None,
+    };
+    Some((sep, ch.len_utf8()))
+}
+
+fn prev_separator_before(input: &str, pos: usize) -> Option<(PhoneSep, usize)> {
+    let (offset, ch) = input.get(..pos)?.char_indices().next_back()?;
+    let sep = match ch {
+        ch if is_grouping_space(ch) => PhoneSep::Space,
+        '-' => PhoneSep::Hyphen,
+        '.' => PhoneSep::Dot,
+        _ => return None,
+    };
+    Some((sep, offset))
+}
+
+fn consume_expected_sep(input: &str, pos: usize, expected: PhoneSep) -> Option<usize> {
+    let (sep, len) = parse_separator_at(input, pos)?;
+    (sep == expected).then_some(pos + len)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LongerNumberCheck {
+    passed: bool,
+    preceded_by_phone: bool,
+}
+
+fn has_digit_comma_before(bytes: &[u8], start: usize) -> bool {
+    start >= 2
+        && bytes.get(start).is_some_and(u8::is_ascii_digit)
+        && bytes.get(start - 1) == Some(&b',')
+        && bytes.get(start - 2).is_some_and(u8::is_ascii_digit)
+}
+
+fn has_comma_digit_after(bytes: &[u8], end: usize) -> bool {
+    end.checked_add(1).is_some_and(|following| {
+        bytes.get(end) == Some(&b',') && bytes.get(following).is_some_and(u8::is_ascii_digit)
+    })
+}
+
+fn has_preceding_dot_without_alpha(input: &str, start: usize) -> bool {
+    let Some(before) = input.get(..start) else {
+        return false;
+    };
+    let mut chars = before.chars().rev();
+    if chars.next() != Some('.') {
+        return false;
+    }
+    !chars.next().is_some_and(char::is_alphabetic)
+}
+
+fn has_attached_ext_prefix(input: &str, start: usize) -> bool {
+    let Some(ext_start) = start.checked_sub(4) else {
+        return false;
+    };
+    let Some(prefix) = input.get(ext_start..start) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case("ext.") && has_valid_left_boundary(input, ext_start)
+}
+
+fn has_digit_hyphen_before(bytes: &[u8], start: usize) -> bool {
+    start >= 2
+        && bytes.get(start - 1) == Some(&b'-')
+        && bytes.get(start - 2).is_some_and(u8::is_ascii_digit)
+}
+
+fn has_hyphen_digit_after(bytes: &[u8], end: usize) -> bool {
+    end.checked_add(1).is_some_and(|following| {
+        bytes.get(end) == Some(&b'-') && bytes.get(following).is_some_and(u8::is_ascii_digit)
+    })
+}
+
+fn has_dot_digit_after(bytes: &[u8], end: usize) -> bool {
+    end.checked_add(1).is_some_and(|following| {
+        bytes.get(end) == Some(&b'.') && bytes.get(following).is_some_and(u8::is_ascii_digit)
+    })
 }
 
 fn passes_longer_number_guard(
     input: &str,
-    start: usize,
-    end: usize,
-    nsn_sep: Option<u8>,
-    explicit_prefix_symbol: bool,
-) -> bool {
+    raw: RawPhone,
+    last_valid_phone_end: Option<usize>,
+    compact_hyphen_chain: &mut Option<CompactHyphenChain>,
+) -> LongerNumberCheck {
     let bytes = input.as_bytes();
-    let Some(following) = end.checked_add(1) else {
-        return false;
-    };
-    if start >= 2
-        && bytes.get(start).is_some_and(|byte| byte.is_ascii_digit())
-        && bytes.get(start - 1) == Some(&b',')
-        && bytes
-            .get(start - 2)
-            .is_some_and(|byte| byte.is_ascii_digit())
-    {
-        return false;
+    if raw.end.checked_add(1).is_none() {
+        return LongerNumberCheck {
+            passed: false,
+            preceded_by_phone: false,
+        };
     }
-    if bytes.get(end) == Some(&b',')
-        && bytes
-            .get(following)
-            .is_some_and(|byte| byte.is_ascii_digit())
-    {
-        return false;
+    if has_digit_comma_before(bytes, raw.start) || has_comma_digit_after(bytes, raw.end) {
+        return LongerNumberCheck {
+            passed: false,
+            preceded_by_phone: false,
+        };
     }
-    match nsn_sep {
+    match raw.nsn_sep {
         Some(_) => {
-            let preceded = !explicit_prefix_symbol
-                && has_digit_before_number_separator(input, start)
-                && !follows_ordinal_number(input, start);
-            let followed = has_number_separator_before_digit(input, end)
-                && !precedes_ordinal_number(input, end);
-            !preceded && !followed
+            let prefixed_start = raw.prefixed
+                && bytes
+                    .get(raw.start)
+                    .is_some_and(|byte| matches!(*byte, b'+' | b'('));
+            let mut preceded_by_phone = false;
+            let preceded = if prefixed_start || follows_ordinal_number(input, raw.start) {
+                false
+            } else if let Some((sep, neighbor_end)) =
+                digit_before_number_separator(input, raw.start)
+            {
+                if sep == PhoneSep::Space {
+                    if last_valid_phone_end == Some(neighbor_end) {
+                        preceded_by_phone = true;
+                        false
+                    } else {
+                        !(is_iso_date_ending_at(input, neighbor_end)
+                            || is_standalone_five_digit_ending_at(input, neighbor_end))
+                    }
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            if preceded {
+                return LongerNumberCheck {
+                    passed: false,
+                    preceded_by_phone: false,
+                };
+            }
+            let followed = if let Some((sep, neighbor_start)) =
+                number_separator_before_digit(input, raw.end)
+            {
+                !(sep == PhoneSep::Space
+                    && (precedes_ordinal_number(input, raw.end)
+                        || is_allowed_grouped_right_neighbor(input, neighbor_start)))
+            } else {
+                false
+            };
+            LongerNumberCheck {
+                passed: !followed,
+                preceded_by_phone,
+            }
         }
         None => {
-            let preceded = (start >= 2
-                && bytes
-                    .get(start - 2)
-                    .is_some_and(|byte| byte.is_ascii_digit())
-                && bytes
-                    .get(start - 1)
-                    .is_some_and(|byte| matches!(*byte, b'-' | b'.')))
-                || (has_digit_before_non_breaking_space(input, start)
-                    && !follows_ordinal_number(input, start));
-            let followed = (bytes
-                .get(end)
-                .is_some_and(|byte| matches!(*byte, b'-' | b'.'))
-                && bytes
-                    .get(following)
-                    .is_some_and(|byte| byte.is_ascii_digit()))
-                || (has_non_breaking_space_before_digit(input, end)
-                    && !precedes_ordinal_number(input, end));
-            !preceded && !followed
+            let has_dot_before = raw.start >= 2
+                && bytes.get(raw.start - 1) == Some(&b'.')
+                && bytes.get(raw.start - 2).is_some_and(u8::is_ascii_digit);
+            if has_dot_before || has_dot_digit_after(bytes, raw.end) {
+                return LongerNumberCheck {
+                    passed: false,
+                    preceded_by_phone: false,
+                };
+            }
+            let nbsp_before = if !follows_ordinal_number(input, raw.start)
+                && let Some(neighbor_end) = digit_before_non_breaking_space(input, raw.start)
+            {
+                !(last_valid_phone_end == Some(neighbor_end)
+                    || is_iso_date_ending_at(input, neighbor_end)
+                    || is_standalone_five_digit_ending_at(input, neighbor_end))
+            } else {
+                false
+            };
+            let nbsp_after = if !precedes_ordinal_number(input, raw.end)
+                && let Some(neighbor_start) = non_breaking_space_before_digit(input, raw.end)
+            {
+                !is_allowed_grouped_right_neighbor(input, neighbor_start)
+            } else {
+                false
+            };
+            if nbsp_before || nbsp_after {
+                return LongerNumberCheck {
+                    passed: false,
+                    preceded_by_phone: false,
+                };
+            }
+            let hyphen_before = has_digit_hyphen_before(bytes, raw.start);
+            let hyphen_after = has_hyphen_digit_after(bytes, raw.end);
+            let passed = if hyphen_before || hyphen_after {
+                let allow_compact_pair = !raw.prefixed
+                    && !raw.is_bare34
+                    && raw.has_valid_leading()
+                    && bytes.get(raw.start).is_some_and(u8::is_ascii_digit);
+                allow_compact_pair
+                    && is_valid_compact_hyphen_chain(
+                        input,
+                        raw,
+                        last_valid_phone_end,
+                        compact_hyphen_chain,
+                    )
+            } else {
+                true
+            };
+            LongerNumberCheck {
+                passed,
+                preceded_by_phone: false,
+            }
         }
     }
 }
@@ -719,44 +923,276 @@ fn is_non_breaking_grouping_space(ch: char) -> bool {
     matches!(ch, '\u{00A0}' | '\u{202F}')
 }
 
-fn has_digit_before_non_breaking_space(input: &str, start: usize) -> bool {
-    input
-        .get(..start)
-        .and_then(|prefix| prefix.strip_suffix(is_non_breaking_grouping_space))
-        .and_then(|head| head.chars().next_back())
-        .is_some_and(|ch| ch.is_ascii_digit())
+fn digit_before_non_breaking_space(input: &str, start: usize) -> Option<usize> {
+    let prefix = input.get(..start)?;
+    let (sep_start, sep_ch) = prefix.char_indices().next_back()?;
+    if !is_non_breaking_grouping_space(sep_ch) {
+        return None;
+    }
+    let prev_ch = prefix.get(..sep_start)?.chars().next_back()?;
+    prev_ch.is_ascii_digit().then_some(sep_start)
 }
 
-fn has_non_breaking_space_before_digit(input: &str, end: usize) -> bool {
-    input
-        .get(end..)
-        .and_then(|suffix| suffix.strip_prefix(is_non_breaking_grouping_space))
-        .and_then(|tail| tail.chars().next())
-        .is_some_and(|ch| ch.is_ascii_digit())
+fn non_breaking_space_before_digit(input: &str, end: usize) -> Option<usize> {
+    let suffix = input.get(end..)?;
+    let sep_ch = suffix.chars().next()?;
+    if !is_non_breaking_grouping_space(sep_ch) {
+        return None;
+    }
+    let next_start = end + sep_ch.len_utf8();
+    let next_ch = input.get(next_start..)?.chars().next()?;
+    next_ch.is_ascii_digit().then_some(next_start)
 }
 
-fn has_digit_before_number_separator(input: &str, start: usize) -> bool {
-    let Some(prefix) = input.get(..start) else {
-        return false;
-    };
-    let mut chars = prefix.chars().rev();
-    let Some(separator) = chars.next() else {
-        return false;
-    };
-    let separator_is_valid = is_grouping_space(separator) || matches!(separator, '-' | '.');
-    separator_is_valid && chars.next().is_some_and(|ch| ch.is_ascii_digit())
+fn digit_before_number_separator(input: &str, start: usize) -> Option<(PhoneSep, usize)> {
+    let (sep, sep_start) = prev_separator_before(input, start)?;
+    let prev_ch = input.get(..sep_start)?.chars().next_back()?;
+    prev_ch.is_ascii_digit().then_some((sep, sep_start))
 }
 
-fn has_number_separator_before_digit(input: &str, end: usize) -> bool {
-    let Some(suffix) = input.get(end..) else {
+fn number_separator_before_digit(input: &str, end: usize) -> Option<(PhoneSep, usize)> {
+    let (sep, sep_len) = parse_separator_at(input, end)?;
+    let next_start = end + sep_len;
+    let next_ch = input.get(next_start..)?.chars().next()?;
+    next_ch.is_ascii_digit().then_some((sep, next_start))
+}
+
+fn is_allowed_grouped_right_neighbor(input: &str, start: usize) -> bool {
+    is_valid_spanish_phone_starting_at(input, start)
+        || is_iso_date_starting_at(input, start)
+        || is_standalone_five_digit_starting_at(input, start)
+}
+
+fn is_iso_date_slice(bytes: &[u8]) -> bool {
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let year = u16::from(bytes[0] - b'0') * 1000
+        + u16::from(bytes[1] - b'0') * 100
+        + u16::from(bytes[2] - b'0') * 10
+        + u16::from(bytes[3] - b'0');
+    let month = (bytes[5] - b'0') * 10 + (bytes[6] - b'0');
+    let day = (bytes[8] - b'0') * 10 + (bytes[9] - b'0');
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
+}
+
+fn is_leap_year(year: u16) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+fn has_valid_numeric_outer_left_boundary(
+    input: &str,
+    start: usize,
+    reject_space_digit: bool,
+) -> bool {
+    if !has_valid_left_boundary(input, start) {
+        return false;
+    }
+    let Some(before) = input.get(..start) else {
         return false;
     };
-    let mut chars = suffix.chars();
-    let Some(separator) = chars.next() else {
+    let mut chars = before.chars().rev();
+    let Some(prev) = chars.next() else {
+        return true;
+    };
+    if prev == '+' {
+        return false;
+    }
+    if matches!(prev, '-' | '.' | ',' | '/') || (reject_space_digit && is_grouping_space(prev)) {
+        return !chars.next().is_some_and(|ch| ch.is_ascii_digit());
+    }
+    true
+}
+
+fn has_valid_numeric_outer_right_boundary(
+    input: &str,
+    end: usize,
+    reject_space_digit: bool,
+) -> bool {
+    if !has_valid_right_boundary(input, end) {
+        return false;
+    }
+    let Some(after) = input.get(end..) else {
         return false;
     };
-    let separator_is_valid = is_grouping_space(separator) || matches!(separator, '-' | '.');
-    separator_is_valid && chars.next().is_some_and(|ch| ch.is_ascii_digit())
+    let mut chars = after.chars();
+    let Some(next) = chars.next() else {
+        return true;
+    };
+    if matches!(next, '-' | '.' | ',' | '/') || (reject_space_digit && is_grouping_space(next)) {
+        return !chars.next().is_some_and(|ch| ch.is_ascii_digit());
+    }
+    true
+}
+
+fn is_iso_date_ending_at(input: &str, end: usize) -> bool {
+    let Some(start) = end.checked_sub(10) else {
+        return false;
+    };
+    let Some(slice) = input.as_bytes().get(start..end) else {
+        return false;
+    };
+    is_iso_date_slice(slice) && has_valid_numeric_outer_left_boundary(input, start, false)
+}
+
+fn is_iso_date_starting_at(input: &str, start: usize) -> bool {
+    let Some(end) = start.checked_add(10) else {
+        return false;
+    };
+    let Some(slice) = input.as_bytes().get(start..end) else {
+        return false;
+    };
+    is_iso_date_slice(slice) && has_valid_numeric_outer_right_boundary(input, end, false)
+}
+
+fn is_standalone_five_digit_ending_at(input: &str, end: usize) -> bool {
+    let Some(start) = end.checked_sub(5) else {
+        return false;
+    };
+    has_digits(input.as_bytes(), start, 5)
+        && has_valid_numeric_outer_left_boundary(input, start, true)
+}
+
+fn is_standalone_five_digit_starting_at(input: &str, start: usize) -> bool {
+    let Some(end) = start.checked_add(5) else {
+        return false;
+    };
+    has_digits(input.as_bytes(), start, 5)
+        && has_valid_numeric_outer_right_boundary(input, end, true)
+}
+
+fn is_valid_compact_hyphen_chain(
+    input: &str,
+    raw: RawPhone,
+    last_valid_phone_end: Option<usize>,
+    cache: &mut Option<CompactHyphenChain>,
+) -> bool {
+    if let Some(cached) = *cache
+        && cached.start <= raw.start
+        && raw.end <= cached.end
+    {
+        return cached.valid;
+    }
+
+    let bytes = input.as_bytes();
+    let mut chain_start = raw.start;
+    while has_digit_hyphen_before(bytes, chain_start) {
+        let mut cursor = chain_start - 1;
+        while cursor > 0 && bytes.get(cursor - 1).is_some_and(u8::is_ascii_digit) {
+            cursor -= 1;
+        }
+        chain_start = cursor;
+    }
+
+    let mut all_segments_valid = true;
+    let mut cursor = chain_start;
+    let mut segments = 0usize;
+    loop {
+        let seg_start = cursor;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+            cursor += 1;
+        }
+        let seg_len = cursor - seg_start;
+        segments += 1;
+        if seg_len != NSN_DIGITS
+            || !bytes
+                .get(seg_start)
+                .is_some_and(|byte| matches!(*byte, b'6'..=b'9'))
+        {
+            all_segments_valid = false;
+        }
+        if has_hyphen_digit_after(bytes, cursor) {
+            cursor += 1;
+        } else {
+            break;
+        }
+    }
+    let chain_end = cursor;
+
+    let valid = segments >= 2
+        && all_segments_valid
+        && has_valid_compact_chain_outer_left(input, chain_start, last_valid_phone_end)
+        && has_valid_compact_chain_outer_right(input, chain_end);
+
+    *cache = Some(CompactHyphenChain {
+        start: chain_start,
+        end: chain_end,
+        valid,
+    });
+    valid
+}
+
+fn has_valid_compact_chain_outer_left(
+    input: &str,
+    chain_start: usize,
+    last_valid_phone_end: Option<usize>,
+) -> bool {
+    let bytes = input.as_bytes();
+    if !has_valid_left_boundary(input, chain_start)
+        || has_attached_ext_prefix(input, chain_start)
+        || has_digit_comma_before(bytes, chain_start)
+        || has_preceding_dot_without_alpha(input, chain_start)
+    {
+        return false;
+    }
+    let min = prefix_lookback_start(input, chain_start);
+    if has_plus_prefix_within(input, min, chain_start) {
+        return false;
+    }
+    let preceded_by_complete_phone =
+        digit_before_number_separator(input, chain_start).is_some_and(|(sep, neighbor_end)| {
+            sep == PhoneSep::Space && last_valid_phone_end == Some(neighbor_end)
+        });
+    if preceded_by_complete_phone {
+        return true;
+    }
+    !has_international_prefix_within(input, min, chain_start)
+        && !has_disqualifying_prefix_within(input, min, chain_start)
+        && !has_round_wrapper_prefix_within(input, min, chain_start, false)
+}
+
+fn has_valid_compact_chain_outer_right(input: &str, chain_end: usize) -> bool {
+    let bytes = input.as_bytes();
+    has_valid_right_boundary(input, chain_end)
+        && !has_comma_digit_after(bytes, chain_end)
+        && !has_dot_digit_after(bytes, chain_end)
+}
+
+fn is_valid_spanish_phone_starting_at(input: &str, start: usize) -> bool {
+    let Some(raw) = parse_raw_phone_at(input, start) else {
+        return false;
+    };
+    if !raw.has_valid_leading() {
+        return false;
+    }
+    let bytes = input.as_bytes();
+    if !has_valid_right_boundary(input, raw.end) || has_comma_digit_after(bytes, raw.end) {
+        return false;
+    }
+    if let Some((sep, _)) = number_separator_before_digit(input, raw.end)
+        && matches!(sep, PhoneSep::Hyphen | PhoneSep::Dot)
+    {
+        return false;
+    }
+    true
 }
 
 const MAX_PREFIX_LOOKBACK: usize = 64;
@@ -767,10 +1203,6 @@ enum ParenthesizedPrefix {
     Prefix,
     Trunk,
     Other,
-}
-
-fn is_prefix_gap(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'/' | b'-' | b'.')
 }
 
 fn prefix_lookback_start(input: &str, start: usize) -> usize {
@@ -789,57 +1221,40 @@ fn prefix_lookback_start(input: &str, start: usize) -> usize {
     min
 }
 
-fn skip_prefix_gaps_back(bytes: &[u8], min: usize, mut cursor: usize) -> usize {
-    while cursor > min
-        && bytes
-            .get(cursor - 1)
-            .is_some_and(|&byte| is_prefix_gap(byte))
-    {
-        cursor -= 1;
-    }
-    cursor
-}
-
-fn parse_parenthesized_prefix_group(
-    bytes: &[u8],
-    min: usize,
-    end: usize,
-) -> Option<(usize, usize)> {
-    if end <= min || bytes.get(end - 1) != Some(&b')') {
+fn parse_parenthesized_prefix_group(input: &str, min: usize, end: usize) -> Option<(usize, usize)> {
+    let (close, ch) = prev_prefix_char(input, min, end)?;
+    if ch != ')' {
         return None;
     }
-    let close = end - 1;
     let mut cursor = close;
-    while cursor > min {
-        cursor -= 1;
-        match bytes.get(cursor)? {
-            b'(' => return Some((cursor, close)),
-            b')' => return None,
-            byte if byte.is_ascii_digit() || matches!(byte, b'+') || is_prefix_gap(*byte) => {}
+    while let Some((index, ch)) = prev_prefix_char(input, min, cursor) {
+        match ch {
+            '(' => return Some((index, close)),
+            ')' => return None,
+            ch if ch.is_ascii_digit() || ch == '+' || is_prefix_gap_char(ch) => {
+                cursor = index;
+            }
             _ => return None,
         }
     }
     None
 }
 
-fn classify_parenthesized_prefix(bytes: &[u8], open: usize, close: usize) -> ParenthesizedPrefix {
-    let Some(interior) = bytes.get(open + 1..close) else {
+fn classify_parenthesized_prefix(input: &str, open: usize, close: usize) -> ParenthesizedPrefix {
+    let Some(interior) = input.get(open + 1..close) else {
         return ParenthesizedPrefix::Other;
     };
-    let mut index = 0usize;
-    while interior.get(index).is_some_and(|&byte| is_prefix_gap(byte)) {
-        index += 1;
-    }
-    let Some(&first) = interior.get(index) else {
+    let mut chars = interior.chars().skip_while(|&ch| is_prefix_gap_char(ch));
+    let Some(first) = chars.next() else {
         return ParenthesizedPrefix::Other;
     };
-    if first == b'+' {
+    if first == '+' {
         let mut has_digit = false;
-        for &byte in &interior[index + 1..] {
-            if is_prefix_gap(byte) {
+        for ch in chars {
+            if is_prefix_gap_char(ch) {
                 continue;
             }
-            if !byte.is_ascii_digit() {
+            if !ch.is_ascii_digit() {
                 return ParenthesizedPrefix::Other;
             }
             has_digit = true;
@@ -855,13 +1270,14 @@ fn classify_parenthesized_prefix(bytes: &[u8], open: usize, close: usize) -> Par
     let mut first_digit = None;
     let mut second_digit = None;
     let mut all_zeros = true;
-    for &byte in interior {
-        if is_prefix_gap(byte) {
+    for ch in std::iter::once(first).chain(chars) {
+        if is_prefix_gap_char(ch) {
             continue;
         }
-        if !byte.is_ascii_digit() {
+        if !ch.is_ascii_digit() {
             return ParenthesizedPrefix::Other;
         }
+        let byte = ch as u8;
         match digit_count {
             0 => first_digit = Some(byte),
             1 => second_digit = Some(byte),
@@ -886,12 +1302,12 @@ fn classify_parenthesized_prefix(bytes: &[u8], open: usize, close: usize) -> Par
 
 fn has_international_prefix_within(input: &str, min: usize, start: usize) -> bool {
     let bytes = input.as_bytes();
-    let cursor = skip_prefix_gaps_back(bytes, min, start);
-    if let Some((open, close)) = parse_parenthesized_prefix_group(bytes, min, cursor) {
-        return match classify_parenthesized_prefix(bytes, open, close) {
+    let cursor = skip_prefix_gaps_back_chars(input, min, start);
+    if let Some((open, close)) = parse_parenthesized_prefix_group(input, min, cursor) {
+        return match classify_parenthesized_prefix(input, open, close) {
             ParenthesizedPrefix::Prefix => true,
             ParenthesizedPrefix::Trunk => {
-                let before = skip_prefix_gaps_back(bytes, min, open);
+                let before = skip_prefix_gaps_back_chars(input, min, open);
                 has_country_prefix_ending_at(input, min, before)
             }
             ParenthesizedPrefix::Other => false,
@@ -902,7 +1318,7 @@ fn has_international_prefix_within(input: &str, min: usize, start: usize) -> boo
         zero_start -= 1;
     }
     if (1..=2).contains(&(cursor - zero_start)) {
-        let before = skip_prefix_gaps_back(bytes, min, zero_start);
+        let before = skip_prefix_gaps_back_chars(input, min, zero_start);
         if before < zero_start {
             return has_country_prefix_ending_at(input, min, before);
         }
@@ -947,23 +1363,23 @@ impl CountryCode {
     }
 }
 
-fn country_code_in_group(interior: &[u8]) -> Option<CountryCode> {
+fn country_code_in_group(interior: &str) -> Option<CountryCode> {
     let mut collected = [0u8; 8];
     let mut count = 0usize;
     let mut saw_plus = false;
-    for &byte in interior {
-        if is_prefix_gap(byte) {
+    for ch in interior.chars() {
+        if is_prefix_gap_char(ch) {
             continue;
         }
-        if byte == b'+' {
+        if ch == '+' {
             saw_plus = true;
             continue;
         }
-        if !byte.is_ascii_digit() {
+        if !ch.is_ascii_digit() {
             return None;
         }
         if count < collected.len() {
-            collected[count] = byte;
+            collected[count] = ch as u8;
         }
         count += 1;
     }
@@ -990,9 +1406,9 @@ fn country_code_ending_at(input: &str, min: usize, end: usize) -> Option<Country
     if end <= min {
         return None;
     }
-    if let Some((open, close)) = parse_parenthesized_prefix_group(bytes, min, end) {
-        return match classify_parenthesized_prefix(bytes, open, close) {
-            ParenthesizedPrefix::Prefix => country_code_in_group(bytes.get(open + 1..close)?),
+    if let Some((open, close)) = parse_parenthesized_prefix_group(input, min, end) {
+        return match classify_parenthesized_prefix(input, open, close) {
+            ParenthesizedPrefix::Prefix => country_code_in_group(input.get(open + 1..close)?),
             ParenthesizedPrefix::Trunk | ParenthesizedPrefix::Other => None,
         };
     }
@@ -1045,7 +1461,7 @@ fn country_code_ending_at(input: &str, min: usize, end: usize) -> Option<Country
     }
     if (1..=3).contains(&spaced_digits) {
         let join_end = cursor;
-        let join_start = skip_prefix_gaps_back(bytes, min, join_end);
+        let join_start = skip_prefix_gaps_back_chars(input, min, join_end);
         if join_start < join_end
             && let Some(zero_start) = join_start.checked_sub(2)
             && zero_start >= min
@@ -1541,9 +1957,6 @@ mod tests {
             "((0034)) 612345678",
             "00 (34) 612345678",
             "00 (34) 612 345 678",
-            "+34\u{00A0}612345678",
-            "+34\u{00A0}612 345 678",
-            "0034\u{00A0}612345678",
             "+ 612345678",
             "00 (33) 612345678",
             "00 (33) 612 345 678",
@@ -1584,6 +1997,9 @@ mod tests {
             "00-34-612-345-678",
             "00 34-612-345-678",
             "00-34 612 345 678",
+            "+34\u{00A0}612345678",
+            "+34\u{00A0}612 345 678",
+            "0034\u{00A0}612345678",
         ] {
             let spans: Vec<(usize, usize, Option<&str>)> = find_spain_phone_candidates(input)
                 .map(|span| (span.start(), span.end(), span.slice(input)))
@@ -2247,13 +2663,23 @@ mod tests {
             "+34 (34612345678)",
             "0034 (34612345678)",
             "00/34 612 345 678",
-            "00\u{00A0}34 612 345 678",
             "(0) 34612345678",
             "+ 34 612 345 678",
         ] {
             assert_no_spans(input);
             assert_eq!(normalize_spain_phone(input), None, "input={input:?}");
         }
+
+        // Under Issue #36, NBSP between `00` and `34` matches the full `00 34`
+        // international phone rather than falling through to bare `34`.
+        assert_spans(
+            "00\u{00A0}34 612 345 678",
+            &[(0, 18, "00\u{00A0}34 612 345 678")],
+        );
+        assert_eq!(
+            normalize_spain_phone("00\u{00A0}34 612 345 678").as_deref(),
+            Some("+34612345678")
+        );
 
         for non_standalone in [
             "34\u{00A0}612345678",
@@ -2480,6 +2906,556 @@ mod tests {
         );
         assert_eq!(limited.candidates_evaluated(), 2);
         assert_eq!(limited.findings().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_36_utf8_space_class_symmetry_covers_layouts_prefixes_and_lookback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(SpainPhoneDetector).build()?;
+
+        let accepted_standalone = [
+            ("912\u{00A0}345678", "+34912345678"),
+            ("912\u{202F}345678", "+34912345678"),
+            ("612\u{00A0}345\u{00A0}678", "+34612345678"),
+            ("612\u{202F}345\u{202F}678", "+34612345678"),
+            ("612\u{00A0}345\u{202F}678", "+34612345678"),
+            ("612 345\u{00A0}678", "+34612345678"),
+            ("612\u{202F}345 678", "+34612345678"),
+            ("612\u{00A0}34\u{202F}56 78", "+34612345678"),
+            ("91\u{00A0}234\u{202F}5678", "+34912345678"),
+            ("91\u{202F}234\u{00A0}56 78", "+34912345678"),
+            ("+34\u{00A0}612345678", "+34612345678"),
+            ("+34\u{202F}612345678", "+34612345678"),
+            ("+34\u{00A0}612\u{00A0}345\u{00A0}678", "+34612345678"),
+            ("+34\u{202F}612\u{00A0}345 678", "+34612345678"),
+            ("+34 612\u{202F}345\u{00A0}678", "+34612345678"),
+            ("+34\u{00A0}91\u{202F}234 56\u{00A0}78", "+34912345678"),
+            ("+34\u{00A0}612-345-678", "+34612345678"),
+            ("(+34)\u{00A0}612345678", "+34612345678"),
+            ("(+34)\u{202F}612\u{00A0}345\u{202F}678", "+34612345678"),
+            ("0034\u{00A0}612345678", "+34612345678"),
+            ("0034\u{202F}612345678", "+34612345678"),
+            ("0034\u{00A0}612\u{00A0}345\u{00A0}678", "+34612345678"),
+            ("0034\u{202F}612\u{00A0}345 678", "+34612345678"),
+            (
+                "00\u{00A0}34\u{00A0}612\u{00A0}345\u{00A0}678",
+                "+34612345678",
+            ),
+            ("00\u{202F}34\u{202F}612\u{00A0}345 678", "+34612345678"),
+            ("00\u{00A0}34\u{00A0}612345678", "+34612345678"),
+            ("00\u{00A0}34-612-345-678", "+34612345678"),
+            ("00-34\u{00A0}612\u{202F}345 678", "+34612345678"),
+        ];
+
+        for (input, canonical) in accepted_standalone {
+            assert_eq!(
+                normalize_spain_phone(input).as_deref(),
+                Some(canonical),
+                "normalize input={input:?}"
+            );
+            assert_spans(input, &[(0, input.len(), input)]);
+            let report = scanner.scan(input)?;
+            assert!(report.is_complete(), "input={input:?}");
+            assert_eq!(report.candidates_evaluated(), 1, "input={input:?}");
+            assert_eq!(report.findings().len(), 1, "input={input:?}");
+            assert_eq!(
+                report.findings()[0].span().as_range(),
+                0..input.len(),
+                "input={input:?}"
+            );
+        }
+
+        // Wrapped Spanish prefixes keep inner local spans across NBSP/NNBSP.
+        assert_spans("+34\u{00A0}(612 345 678)", &[(6, 17, "612 345 678")]);
+        assert_spans(
+            "+34\u{202F}(612\u{00A0}345\u{202F}678)",
+            &[(7, 21, "612\u{00A0}345\u{202F}678")],
+        );
+        assert_spans(
+            "00\u{00A0}34\u{00A0}(612 345 678)",
+            &[(9, 20, "612 345 678")],
+        );
+        assert_spans(
+            "00\u{202F}34\u{00A0}(612\u{00A0}345\u{00A0}678)",
+            &[(10, 23, "612\u{00A0}345\u{00A0}678")],
+        );
+
+        // Foreign prefixes, punctuation mismatches, and longer numbers stay rejected.
+        for rejected in [
+            "00\u{00A0}33\u{00A0}612\u{00A0}345\u{00A0}678",
+            "00\u{202F}33\u{202F}612\u{202F}345\u{202F}678",
+            "00\u{00A0}33\u{00A0}(612 345 678)",
+            "(00\u{00A0}33)\u{00A0}(612 345 678)",
+            "+33\u{00A0}(612\u{00A0}345\u{00A0}678)",
+            "+34\u{00A0}(0)\u{00A0}612\u{00A0}345\u{00A0}678",
+            "00\u{00A0}34\u{00A0}(0)\u{00A0}612\u{00A0}345\u{00A0}678",
+            "00\u{00A0}34\u{00A0} 612 345 678",
+            "0034-612\u{00A0}345\u{00A0}678",
+            "0034\u{00A0}612.345.678",
+            "+34.612\u{00A0}345\u{00A0}678",
+            "(+34).612\u{00A0}345\u{00A0}678",
+            "612\u{00A0}345-678",
+            "612\u{00A0}\u{00A0}345 678",
+            "123\u{00A0}612\u{00A0}345\u{00A0}678",
+            "612\u{00A0}345\u{00A0}678\u{202F}9",
+            "512\u{00A0}345\u{00A0}678",
+        ] {
+            assert_no_spans(rejected);
+            assert_eq!(normalize_spain_phone(rejected), None, "input={rejected:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_35_adjacent_phones_dates_postal_codes_compact_pairs_and_abbr_periods() {
+        let positive_cases: &[(&str, &[ExpectedSpan<'_>])] = &[
+            // Grouped phone adjacent to another complete valid Spanish phone.
+            (
+                "612 345 678 712 345 678",
+                &[(0, 11, "612 345 678"), (12, 23, "712 345 678")],
+            ),
+            (
+                "+34 612 345 678 712 345 678",
+                &[(0, 15, "+34 612 345 678"), (16, 27, "712 345 678")],
+            ),
+            (
+                "0034 612 345 678 712 345 678",
+                &[(0, 16, "0034 612 345 678"), (17, 28, "712 345 678")],
+            ),
+            (
+                "00 34 612 345 678 712 345 678",
+                &[(0, 17, "00 34 612 345 678"), (18, 29, "712 345 678")],
+            ),
+            (
+                "(+34) 612 345 678 712 345 678",
+                &[(0, 17, "(+34) 612 345 678"), (18, 29, "712 345 678")],
+            ),
+            (
+                "612 345 678 0034 712 345 678",
+                &[(0, 11, "612 345 678"), (12, 28, "0034 712 345 678")],
+            ),
+            (
+                "+34 612 345 678 0034 712 345 678",
+                &[(0, 15, "+34 612 345 678"), (16, 32, "0034 712 345 678")],
+            ),
+            (
+                "612 345 678 912345678",
+                &[(0, 11, "612 345 678"), (12, 21, "912345678")],
+            ),
+            (
+                "912345678 612 345 678",
+                &[(0, 9, "912345678"), (10, 21, "612 345 678")],
+            ),
+            (
+                "+34612345678 612 345 678",
+                &[(0, 12, "+34612345678"), (13, 24, "612 345 678")],
+            ),
+            (
+                "612 345 001 712 345 678",
+                &[(0, 11, "612 345 001"), (12, 23, "712 345 678")],
+            ),
+            (
+                "612\u{00A0}345\u{00A0}678\u{202F}712\u{202F}345\u{00A0}678",
+                &[
+                    (0, 13, "612\u{00A0}345\u{00A0}678"),
+                    (16, 30, "712\u{202F}345\u{00A0}678"),
+                ],
+            ),
+            // Complete ISO dates on either side.
+            ("2026-12-24 612 345 678", &[(11, 22, "612 345 678")]),
+            ("612 345 678 2026-12-24", &[(0, 11, "612 345 678")]),
+            ("+34 612 345 678 2026-12-24", &[(0, 15, "+34 612 345 678")]),
+            (
+                "2026-12-24 0034 612 345 678",
+                &[(11, 27, "0034 612 345 678")],
+            ),
+            (
+                "2026-12-24\u{00A0}612\u{00A0}345\u{00A0}678",
+                &[(12, 25, "612\u{00A0}345\u{00A0}678")],
+            ),
+            // Exact 5-digit standalone tokens on either side.
+            ("612 345 678 28013 Madrid", &[(0, 11, "612 345 678")]),
+            (
+                "+34 612 345 678 28013 Madrid",
+                &[(0, 15, "+34 612 345 678")],
+            ),
+            ("28013 612 345 678", &[(6, 17, "612 345 678")]),
+            ("Madrid, 28013 612 345 678", &[(14, 25, "612 345 678")]),
+            ("612 345 678\u{202F}28013 Madrid", &[(0, 11, "612 345 678")]),
+            ("28013\u{00A0}612 345 678", &[(7, 18, "612 345 678")]),
+            // Compact phone pairs across one ASCII hyphen.
+            (
+                "612345678-712345678",
+                &[(0, 9, "612345678"), (10, 19, "712345678")],
+            ),
+            (
+                "612345678-712345678-812345678",
+                &[
+                    (0, 9, "612345678"),
+                    (10, 19, "712345678"),
+                    (20, 29, "812345678"),
+                ],
+            ),
+            (
+                "Tel.612345678-712345678",
+                &[(4, 13, "612345678"), (14, 23, "712345678")],
+            ),
+            // Leading period after alphabetic character across all supported national layouts.
+            ("Tel.612345678", &[(4, 13, "612345678")]),
+            ("Tel.612.345.678", &[(4, 15, "612.345.678")]),
+            ("Tel.612.34.56.78", &[(4, 16, "612.34.56.78")]),
+            ("Tel.612 345 678", &[(4, 15, "612 345 678")]),
+            ("Tel.612-345-678", &[(4, 15, "612-345-678")]),
+            ("Tel.91 234 56 78", &[(4, 16, "91 234 56 78")]),
+            ("Tel.91 234 5678", &[(4, 15, "91 234 5678")]),
+            ("Tel.912 345678", &[(4, 14, "912 345678")]),
+            ("Tél.612345678", &[(5, 14, "612345678")]),
+            ("Móv.612.345.678", &[(5, 16, "612.345.678")]),
+            ("Tel.612 345 678 28013 Madrid", &[(4, 15, "612 345 678")]),
+        ];
+
+        for &(input, expected) in positive_cases {
+            assert_spans(input, expected);
+        }
+
+        for rejected in [
+            // Pinned adjacent-number negatives.
+            "123 612 345 678",
+            "612 345 678 901",
+            "612 345 678 1234",
+            "+34 612 345 678 9",
+            "612 345 678-12",
+            "12-612 345 678",
+            "123-612345678",
+            "612345678-12",
+            // Malformed or invalid neighbor phones.
+            "+33 612 345 678 712 345 678",
+            "0033 612 345 678 712 345 678",
+            "+34 (0) 612 345 678 712 345 678",
+            "612 345 678 0033 712 345 678",
+            "1612 345 678 712 345 678",
+            "612 345 678 712 345 6789",
+            "612 345 712 345 678",
+            "612 345 678 712 345",
+            "512 345 678 712 345 678",
+            "612 345 678 512 345 678",
+            "612-345-678-712-345-678",
+            "612 345 678-712 345 678",
+            // Malformed dates.
+            "2026-13-45 612 345 678",
+            "2026-00-15 612 345 678",
+            "2026-12-00 612 345 678",
+            "2026-12-32 612 345 678",
+            "12345-12-24 612 345 678",
+            "612 345 678 2026-13-45",
+            "612 345 678 2026-12-245",
+            "612 345 678 2026-12-24-01",
+            "01-2026-12-24 612 345 678",
+            "2026/12/24 612 345 678",
+            "2026-12-24-612 345 678",
+            // Non-standalone 5-digit runs and 00xxx international prefix.
+            "612 345 678 280134",
+            "128013 612 345 678",
+            "612 345 678 28013-9",
+            "9-28013 612 345 678",
+            "612 345 678 28013.5",
+            "612 345 678 28013,5",
+            "612 345 678 28013 9",
+            "9 28013 612 345 678",
+            "00331 612 345 678",
+            // Compact pair negatives.
+            "512345678-612345678",
+            "612345678-512345678",
+            "612345678-6123456789",
+            "1612345678-612345678",
+            "612345678.712345678",
+            "+33 612345678-712345678",
+            "0.612345678-712345678",
+            "0,612345678-712345678",
+            "612345678-712345678,00",
+            "612345678-712345678.50",
+            // Leading-period negatives.
+            ".612345678",
+            ".612 345 678",
+            ".612.345.678",
+            "0.612345678",
+            "0.612.345.678",
+            "€.612345678",
+            "€.612.345.678",
+            "Tel..612345678",
+            "ID0.612345678",
+            "Tel.91.234.56.78",
+            "Tel.612.345.678.901",
+            "Tel.612.345.678,00",
+            "+34.612345678",
+            "(+34).612345678",
+        ] {
+            assert_no_spans(rejected);
+        }
+    }
+
+    #[test]
+    fn issue_35_chained_neighbors_stay_linear() {
+        let compact_chain = std::iter::repeat_n("612345678", 10_000)
+            .collect::<Vec<_>>()
+            .join("-");
+        assert_eq!(find_spain_phone_candidates(&compact_chain).count(), 10_000);
+
+        let malformed_left = format!("123-{compact_chain}");
+        assert_eq!(find_spain_phone_candidates(&malformed_left).count(), 0);
+
+        let malformed_right = format!("{compact_chain}-12");
+        assert_eq!(find_spain_phone_candidates(&malformed_right).count(), 0);
+
+        let grouped_chain = std::iter::repeat_n("612 345 678", 10_000)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(find_spain_phone_candidates(&grouped_chain).count(), 10_000);
+    }
+
+    #[test]
+    fn review_followup_phone_triples_and_four_phone_lists_are_recovered()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scanner = Scanner::builder().register(SpainPhoneDetector).build()?;
+
+        for suffix in 0..1_000u32 {
+            let first = format!("612 345 {suffix:03}");
+            let input = format!("{first} 712 345 678 812 345 678");
+            assert_spans(
+                &input,
+                &[
+                    (0, 11, first.as_str()),
+                    (12, 23, "712 345 678"),
+                    (24, 35, "812 345 678"),
+                ],
+            );
+        }
+
+        let lists: &[(&str, &[ExpectedSpan<'_>])] = &[
+            (
+                "612 345 001 712 345 678 812 345 678 912 345 678",
+                &[
+                    (0, 11, "612 345 001"),
+                    (12, 23, "712 345 678"),
+                    (24, 35, "812 345 678"),
+                    (36, 47, "912 345 678"),
+                ],
+            ),
+            (
+                "612 345 009 712 345 000 812 345 002 912 345 003",
+                &[
+                    (0, 11, "612 345 009"),
+                    (12, 23, "712 345 000"),
+                    (24, 35, "812 345 002"),
+                    (36, 47, "912 345 003"),
+                ],
+            ),
+            (
+                "+34 612 345 001 712 345 678 812 345 678",
+                &[
+                    (0, 15, "+34 612 345 001"),
+                    (16, 27, "712 345 678"),
+                    (28, 39, "812 345 678"),
+                ],
+            ),
+            (
+                "0034 612 345 001 712 345 678 812 345 678",
+                &[
+                    (0, 16, "0034 612 345 001"),
+                    (17, 28, "712 345 678"),
+                    (29, 40, "812 345 678"),
+                ],
+            ),
+            (
+                "612 345 001\u{00A0}712 345 678\u{202F}812 345 678",
+                &[
+                    (0, 11, "612 345 001"),
+                    (13, 24, "712 345 678"),
+                    (27, 38, "812 345 678"),
+                ],
+            ),
+            (
+                "612345678 712345678 812345678 912345678",
+                &[
+                    (0, 9, "612345678"),
+                    (10, 19, "712345678"),
+                    (20, 29, "812345678"),
+                    (30, 39, "912345678"),
+                ],
+            ),
+        ];
+        for &(input, expected) in lists {
+            assert_spans(input, expected);
+        }
+
+        // Invalid leading or prefixed first phones still reject following grouped phones.
+        for rejected in [
+            "123 612 345 678 712 345 678",
+            "+33 612 345 678 712 345 678",
+            "512 345 678 712 345 678",
+            "ext.612 345 678 712 345 678",
+        ] {
+            assert_no_spans(rejected);
+        }
+
+        // Candidate budget exhaustion stops cleanly before emitting any triple phone.
+        let zero_budget = Scanner::builder()
+            .with_budget(ScanBudget::new(0, 10))
+            .register(SpainPhoneDetector)
+            .build()?;
+        let report = zero_budget.scan("612 345 001 712 345 678 812 345 678")?;
+        assert_eq!(
+            report.status(),
+            ScanStatus::Incomplete(IncompleteReason::CandidateBudgetExhausted)
+        );
+        assert_eq!(report.candidates_evaluated(), 0);
+        assert!(report.findings().is_empty());
+
+        let complete = scanner.scan("612 345 001 712 345 678 812 345 678")?;
+        assert_eq!(complete.candidates_evaluated(), 3);
+        assert_eq!(complete.findings().len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn review_followup_compact_hyphen_chains_reject_malformed_ends_and_preserve_valid_chains()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for rejected in [
+            "123-612345678-712345678",
+            "612345678-712345678-12",
+            "123-612345678-712345678-12",
+            "123-612345678-712345678-812345678",
+            "612345678-712345678-812345678-12",
+            "612345678-12-712345678",
+            "612345678-512345678-712345678",
+            "1612345678-612345678-712345678",
+            "612345678-712345678-6123456789",
+            "+33 612345678-712345678-812345678",
+            "ext.612345678-712345678",
+            "0.612345678-712345678-812345678",
+            "0,612345678-712345678-812345678",
+            "612345678-712345678-812345678.50",
+            "612345678-712345678-812345678,00",
+        ] {
+            assert_no_spans(rejected);
+        }
+
+        assert_spans(
+            "612345678-712345678 812345678-912345678",
+            &[
+                (0, 9, "612345678"),
+                (10, 19, "712345678"),
+                (20, 29, "812345678"),
+                (30, 39, "912345678"),
+            ],
+        );
+        assert_spans(
+            "text.612345678-712345678",
+            &[(5, 14, "612345678"), (15, 24, "712345678")],
+        );
+        assert_spans(
+            "ext. 612345678-712345678",
+            &[(5, 14, "612345678"), (15, 24, "712345678")],
+        );
+
+        let scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(0, 10))
+            .register(SpainPhoneDetector)
+            .build()?;
+        for rejected in ["123-612345678-712345678", "612345678-712345678-12"] {
+            let report = scanner.scan(rejected)?;
+            assert_eq!(report.status(), ScanStatus::Complete, "input={rejected:?}");
+            assert_eq!(report.candidates_evaluated(), 0, "input={rejected:?}");
+            assert!(report.findings().is_empty(), "input={rejected:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn review_followup_calendar_date_neighbors_enforce_gregorian_validity() {
+        for invalid_date in [
+            "2026-04-31",
+            "2026-06-31",
+            "2026-09-31",
+            "2026-11-31",
+            "2026-02-29",
+            "2024-02-30",
+            "1900-02-29",
+            "2100-02-29",
+        ] {
+            assert_no_spans(&format!("612 345 678 {invalid_date}"));
+            assert_no_spans(&format!("{invalid_date} 612 345 678"));
+        }
+
+        for valid_date in [
+            "2024-02-29",
+            "2000-02-29",
+            "2026-02-28",
+            "2026-04-30",
+            "2026-06-30",
+            "2026-09-30",
+            "2026-11-30",
+            "2026-01-31",
+            "2026-12-31",
+        ] {
+            let after = format!("612 345 678 {valid_date}");
+            assert_spans(&after, &[(0, 11, "612 345 678")]);
+            let before = format!("{valid_date} 612 345 678");
+            assert_spans(&before, &[(11, 22, "612 345 678")]);
+        }
+    }
+
+    #[test]
+    fn review_followup_attached_ext_labels_are_rejected_without_breaking_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for rejected in [
+            "ext.612345678",
+            "EXT.612345678",
+            "Ext.612.345.678",
+            "eXt.612 345 678",
+            "ext.612-345-678",
+            "ext.91 234 56 78",
+            "ext.0034612345678",
+            "ext.0034 612 345 678",
+            "ext.+34 612 345 678",
+            "ext.(+34) 612 345 678",
+            "Info: ext.612345678",
+            "(ext.612345678)",
+            "foo_ext.612345678",
+            "Café ext.612345678",
+            "😀ext.612345678",
+        ] {
+            assert_no_spans(rejected);
+        }
+
+        let preserved: &[(&str, &[ExpectedSpan<'_>])] = &[
+            ("Tel.612345678", &[(4, 13, "612345678")]),
+            ("Tel. 612345678", &[(5, 14, "612345678")]),
+            ("Tél.612345678", &[(5, 14, "612345678")]),
+            ("text.612345678", &[(5, 14, "612345678")]),
+            ("Text.612345678", &[(5, 14, "612345678")]),
+            ("myext.612345678", &[(6, 15, "612345678")]),
+            ("éext.612345678", &[(6, 15, "612345678")]),
+            ("1ext.612345678", &[(5, 14, "612345678")]),
+            ("ext. 612345678", &[(5, 14, "612345678")]),
+            ("ext.\t612345678", &[(5, 14, "612345678")]),
+            ("ext.\u{00A0}612345678", &[(6, 15, "612345678")]),
+            ("EXT. 612.345.678", &[(5, 16, "612.345.678")]),
+            ("612 345 678 ext.712345678", &[(0, 11, "612 345 678")]),
+        ];
+        for &(input, expected) in preserved {
+            assert_spans(input, expected);
+        }
+
+        let scanner = Scanner::builder()
+            .with_budget(ScanBudget::new(0, 10))
+            .register(SpainPhoneDetector)
+            .build()?;
+        let report = scanner.scan("ext.612345678")?;
+        assert_eq!(report.status(), ScanStatus::Complete);
+        assert_eq!(report.candidates_evaluated(), 0);
+        assert!(report.findings().is_empty());
         Ok(())
     }
 }
