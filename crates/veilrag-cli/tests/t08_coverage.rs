@@ -14,6 +14,13 @@ const PARENT_MARKER: &str = "SYNTH_PARENT_MARKER_T08_ACCEPTANCE_7A1C";
 const FILENAME_MARKER: &str = "SYNTH_FILENAME_MARKER_T08_ACCEPTANCE_9B2E";
 const ESCAPED_JSON_SOURCE: &str = r"\u0031\u0032\u0033\u0034\u0035\u0036\u0037\u0038\u005A";
 const EXPORT_RAW_MARKER: &str = "SYNTH_RAW_PRIVACY_MARKER_ISSUE13_EXPORT";
+const COMMITTED_CSV_DNI: &str = "12345678Z";
+const PROVISIONAL_CSV_DNI: &str = "00123456S";
+const SIBLING_CSV_DNI: &str = "00000000T";
+const RAW_CSV_BARE_CR_MARKER: &str = "SYNTH_RAW_PRIVACY_MARKER_T08_CSV_BARE_CR_ISSUE21";
+const CSV_SYNTAX_WARNING: &str = "Warning: incomplete scan - structured syntax error.\n";
+const CSV_TRUNCATED_WARNING: &str = "Warning: incomplete scan - truncated file.\n";
+const CSV_FILE_BYTE_LIMIT: usize = 10 * 1024 * 1024;
 
 fn parse_summary(stdout: &str) -> Result<HashMap<String, String>, Box<dyn Error>> {
     let mut fields = HashMap::new();
@@ -456,6 +463,259 @@ fn t08_csv_malformed_partial_reports_incomplete_and_keeps_validated_findings()
             "12345678Z",
         ],
     )
+}
+
+fn assert_csv_bare_cr_syntax_incomplete(
+    case_id: &str,
+    malformed_file: &str,
+    malformed_bytes: &[u8],
+) -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("t08-csv-bare-cr")?;
+    let directory_relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}");
+    let directory = temp.create_dir(&directory_relative)?;
+    let malformed = temp.write(
+        &format!("{directory_relative}/{malformed_file}"),
+        malformed_bytes,
+    )?;
+    let sibling_content = format!("{RAW_CSV_BARE_CR_MARKER},{SIBLING_CSV_DNI}\r\n");
+    let sibling = temp.write(
+        &format!("{directory_relative}/healthy_sibling.csv"),
+        sibling_content.as_bytes(),
+    )?;
+    let directory_text = directory.to_string_lossy().into_owned();
+    let markers = [
+        PARENT_MARKER,
+        FILENAME_MARKER,
+        RAW_CSV_BARE_CR_MARKER,
+        COMMITTED_CSV_DNI,
+        PROVISIONAL_CSV_DNI,
+        SIBLING_CSV_DNI,
+    ];
+    let cases: [(&str, &[&str], i32); 6] = [
+        ("default", &[], 3),
+        ("fail_on_high", &["--fail-on", "high"], 3),
+        ("fail_on_critical", &["--fail-on", "critical"], 3),
+        ("allow_incomplete", &["--allow-incomplete"], 0),
+        (
+            "allow_incomplete_fail_on_high",
+            &["--allow-incomplete", "--fail-on", "high"],
+            1,
+        ),
+        (
+            "allow_incomplete_fail_on_critical",
+            &["--allow-incomplete", "--fail-on", "critical"],
+            0,
+        ),
+    ];
+
+    for (variant, flags, expected_code) in cases {
+        let variant_id = format!("{case_id}_{variant}");
+        let output = scan_with_flags(&directory, flags)?;
+        assert_exit_code(&variant_id, &output, expected_code);
+        assert_incomplete_counts(
+            &variant_id,
+            &output.stdout,
+            &[("DNI", 2), ("Total findings", 2)],
+            2,
+            1,
+        )?;
+        assert!(
+            output.stderr == CSV_SYNTAX_WARNING,
+            "unexpected warnings in case={variant_id}"
+        );
+        assert_private_outputs(&variant_id, &output, &directory_text, &markers);
+        assert_bytes_unchanged(&variant_id, &malformed, malformed_bytes)?;
+        assert_bytes_unchanged(&variant_id, &sibling, sibling_content.as_bytes())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn t08_csv_bare_cr_after_unquoted_field_at_true_eof_is_syntax_incomplete()
+-> Result<(), Box<dyn Error>> {
+    assert_csv_bare_cr_syntax_incomplete(
+        "csv_bare_cr_unquoted_eof",
+        "unquoted_tail.csv",
+        b"12345678Z,00123456S\r",
+    )
+}
+
+#[test]
+fn t08_csv_bare_cr_after_unquoted_field_before_non_lf_is_syntax_incomplete()
+-> Result<(), Box<dyn Error>> {
+    assert_csv_bare_cr_syntax_incomplete(
+        "csv_bare_cr_unquoted_non_lf",
+        "unquoted_tail.csv",
+        b"12345678Z,00123456S\rX\n",
+    )
+}
+
+#[test]
+fn t08_csv_bare_cr_after_quoted_tail_at_true_eof_is_syntax_incomplete() -> Result<(), Box<dyn Error>>
+{
+    assert_csv_bare_cr_syntax_incomplete(
+        "csv_bare_cr_quoted_eof",
+        "quoted_tail.csv",
+        b"12345678Z,\"00123456S\"\r",
+    )
+}
+
+#[test]
+fn t08_csv_bare_cr_after_quoted_tail_before_non_lf_is_syntax_incomplete()
+-> Result<(), Box<dyn Error>> {
+    assert_csv_bare_cr_syntax_incomplete(
+        "csv_bare_cr_quoted_non_lf",
+        "quoted_tail.csv",
+        b"12345678Z,\"00123456S\"\rX\n",
+    )
+}
+
+#[test]
+fn t08_csv_lf_crlf_and_embedded_quoted_line_breaks_remain_complete() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("t08-csv-valid-line-endings")?;
+    let directory_relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}");
+    let directory = temp.create_dir(&directory_relative)?;
+    let files: [(&str, Vec<u8>); 4] = [
+        ("lf.csv", b"12345678Z\n".to_vec()),
+        ("crlf.csv", b"12345678Z\r\n".to_vec()),
+        ("quoted_crlf.csv", b"\"00123456S\"\r\n".to_vec()),
+        (
+            "quoted_line_breaks.csv",
+            format!(
+                "header,note\r\nrow,\"{RAW_CSV_BARE_CR_MARKER} 00000000T\nline 00123456S\r\nthird line\"\r\n"
+            )
+            .into_bytes(),
+        ),
+    ];
+    let mut paths = Vec::with_capacity(files.len());
+    for (name, bytes) in &files {
+        paths.push(temp.write(&format!("{directory_relative}/{name}"), bytes)?);
+    }
+    let directory_text = directory.to_string_lossy().into_owned();
+    let markers = [
+        PARENT_MARKER,
+        FILENAME_MARKER,
+        RAW_CSV_BARE_CR_MARKER,
+        COMMITTED_CSV_DNI,
+        PROVISIONAL_CSV_DNI,
+        SIBLING_CSV_DNI,
+    ];
+    let cases: [(&str, &[&str], i32); 2] = [
+        ("default", &[], 0),
+        ("fail_on_high", &["--fail-on", "high"], 1),
+    ];
+
+    for (variant, flags, expected_code) in cases {
+        let variant_id = format!("csv_valid_line_endings_{variant}");
+        let output = scan_with_flags(&directory, flags)?;
+        assert_exit_code(&variant_id, &output, expected_code);
+        assert_complete_counts(&output.stdout, &[("DNI", 5), ("Total findings", 5)], 4, 4)?;
+        assert!(
+            output.stderr.is_empty(),
+            "expected empty stderr in case={variant_id}"
+        );
+        assert_private_outputs(&variant_id, &output, &directory_text, &markers);
+        for ((_, bytes), path) in files.iter().zip(&paths) {
+            assert_bytes_unchanged(&variant_id, path, bytes.as_slice())?;
+        }
+    }
+    Ok(())
+}
+
+fn truncated_csv_prefix_bytes(quoted: bool) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(CSV_FILE_BYTE_LIMIT + 1);
+    bytes.extend_from_slice(b"12345678Z,");
+    if quoted {
+        bytes.push(b'"');
+    }
+    bytes.extend_from_slice(b"00123456S");
+    let suffix: &[u8] = if quoted { b"\"\r" } else { b"\r" };
+    bytes.resize(CSV_FILE_BYTE_LIMIT - suffix.len(), b'a');
+    bytes.extend_from_slice(suffix);
+    bytes.push(b'\n');
+    bytes
+}
+
+fn assert_truncated_csv_counts(
+    case_id: &str,
+    stdout: &str,
+    expected_dni: usize,
+) -> Result<(), Box<dyn Error>> {
+    let fields = parse_summary(stdout)?;
+    for (field, expected) in [
+        ("Files discovered", 1),
+        ("Files analyzed", 0),
+        ("Files requiring review", 1),
+        ("Files unreadable", 0),
+        ("Files unsupported", 0),
+        ("Files truncated", 1),
+    ] {
+        assert_eq!(
+            summary_usize(&fields, field)?,
+            expected,
+            "unexpected summary field={field} in case={case_id}"
+        );
+    }
+    assert_detector_counts(
+        &fields,
+        &[("DNI", expected_dni), ("Total findings", expected_dni)],
+    )?;
+    assert_eq!(
+        summary_usize(&fields, "Total findings")?,
+        expected_dni,
+        "unexpected total findings in case={case_id}"
+    );
+    assert_eq!(
+        summary_text(&fields, "Status")?,
+        "INCOMPLETE",
+        "unexpected status in case={case_id}"
+    );
+    Ok(())
+}
+
+#[test]
+fn t08_csv_artificial_truncation_ending_in_cr_reports_truncated_not_syntax()
+-> Result<(), Box<dyn Error>> {
+    for (case_id, quoted) in [("unquoted", false), ("quoted", true)] {
+        let bytes = truncated_csv_prefix_bytes(quoted);
+        assert_eq!(
+            bytes.len(),
+            CSV_FILE_BYTE_LIMIT + 1,
+            "unexpected truncation fixture length in case={case_id}"
+        );
+        let temp = TempDir::new("t08-csv-truncated-cr")?;
+        let relative = format!("{PARENT_MARKER}/{FILENAME_MARKER}/{case_id}.csv");
+        let path = temp.write(&relative, &bytes)?;
+        let path_text = path.to_string_lossy().into_owned();
+        let markers = [
+            PARENT_MARKER,
+            FILENAME_MARKER,
+            COMMITTED_CSV_DNI,
+            PROVISIONAL_CSV_DNI,
+        ];
+        let cases: [(&str, &[&str], i32); 2] = [
+            ("default", &[], 3),
+            (
+                "allow_incomplete_fail_on_high",
+                &["--allow-incomplete", "--fail-on", "high"],
+                1,
+            ),
+        ];
+
+        for (variant, flags, expected_code) in cases {
+            let variant_id = format!("csv_truncated_cr_{case_id}_{variant}");
+            let output = scan_with_flags(&path, flags)?;
+            assert_exit_code(&variant_id, &output, expected_code);
+            assert_truncated_csv_counts(&variant_id, &output.stdout, 1)?;
+            assert!(
+                output.stderr == CSV_TRUNCATED_WARNING,
+                "unexpected warnings in case={variant_id}"
+            );
+            assert_private_outputs(&variant_id, &output, &path_text, &markers);
+            assert_bytes_unchanged(&variant_id, &path, &bytes)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]

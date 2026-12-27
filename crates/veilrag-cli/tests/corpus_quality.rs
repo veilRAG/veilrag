@@ -24,9 +24,11 @@ use veilrag_extract::{
 };
 
 const EXPECTED_RESULTS_DIR: &str = "tests/corpus/expected-results";
-const EVALUATION_MANIFEST: &str = "evaluation-v1.json";
+const EVALUATION_V1_MANIFEST: &str = "evaluation-v1.json";
+const EVALUATION_V2_MANIFEST: &str = "evaluation-v2.json";
 const DEVELOPMENT_SET: &str = "development-v1";
-const EVALUATION_SET: &str = "evaluation-v1";
+const EVALUATION_V1_SET: &str = "evaluation-v1";
+const EVALUATION_V2_SET: &str = "evaluation-v2";
 const ALL_DETECTORS: [&str; 9] = [
     "cif",
     "dni",
@@ -224,10 +226,10 @@ fn discover_manifest_paths(workspace_root: &Path) -> Result<Vec<String>, Box<dyn
 }
 
 fn classify_set(manifest_name: &str) -> &'static str {
-    if manifest_name == EVALUATION_MANIFEST {
-        EVALUATION_SET
-    } else {
-        DEVELOPMENT_SET
+    match manifest_name {
+        EVALUATION_V1_MANIFEST => EVALUATION_V1_SET,
+        EVALUATION_V2_MANIFEST => EVALUATION_V2_SET,
+        _ => DEVELOPMENT_SET,
     }
 }
 
@@ -774,6 +776,22 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn evaluation_versions_and_development_are_classified_separately() {
+        let evaluation_v1 = classify_set("evaluation-v1.json");
+        let evaluation_v2 = classify_set("evaluation-v2.json");
+        let development = classify_set("development-v1.json");
+
+        assert_eq!(evaluation_v1, "evaluation-v1");
+        assert_eq!(evaluation_v2, "evaluation-v2");
+        assert_eq!(development, "development-v1");
+        assert_ne!(evaluation_v1, evaluation_v2);
+        assert_ne!(evaluation_v1, development);
+        assert_ne!(evaluation_v2, development);
+        assert_eq!(classify_set("common.json"), "development-v1");
+        assert_eq!(classify_set("t08-acceptance.json"), "development-v1");
     }
 
     #[test]

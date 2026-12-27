@@ -1,7 +1,12 @@
 //! Syntactic email address detection.
 
+mod unicode_marks;
+
 use crate::detector::{Detector, ScanContext, ScanStop};
-use crate::detectors::boundary::{has_valid_left_boundary, has_valid_right_boundary};
+use crate::detectors::boundary::{
+    follows_ordinal_indicator, has_valid_left_boundary, has_valid_right_boundary,
+    precedes_ordinal_indicator,
+};
 use crate::finding::{DetectorId, Severity};
 use crate::span::Span;
 
@@ -66,15 +71,21 @@ pub fn find_email_candidates(input: &str) -> impl Iterator<Item = Span> + '_ {
     })
 }
 
+/// Returns whether `byte` is an unquoted local-part byte.
+///
+/// ASCII apostrophe is treated as an ordinary local-part byte at every
+/// position rather than as a paired quote wrapper.
 fn is_local_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'%' | b'+' | b'-')
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'%' | b'+' | b'-' | b'\'')
 }
 
 fn is_domain_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')
 }
 
-fn is_invisible_format_or_combining(ch: char) -> bool {
+/// Existing email adjacency exclusions, retained verbatim to preserve legacy
+/// format/control, reserved, and non-Mark exclusions.
+fn is_legacy_invisible_format_or_combining(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
@@ -118,6 +129,11 @@ fn is_invisible_format_or_combining(ch: char) -> bool {
             | '\u{E0020}'..='\u{E007F}'
             | '\u{E0100}'..='\u{E01EF}'
     )
+}
+
+/// Existing exclusions plus exact Unicode 17.0 General Category Mark scalars.
+fn is_invisible_format_or_combining(ch: char) -> bool {
+    is_legacy_invisible_format_or_combining(ch) || unicode_marks::is_mark(ch)
 }
 
 fn has_hidden_left_adjacency(input: &str, start: usize) -> bool {
@@ -196,7 +212,9 @@ fn match_email_at(input: &str, at: usize) -> Option<Span> {
     if local_len == 0 || local_len > MAX_LOCAL_LEN {
         return None;
     }
-    if !has_valid_left_boundary(input, local_start) {
+    // Ordinal indicators stay letters here: `mªjose@` is not the address `jose@`.
+    if !has_valid_left_boundary(input, local_start) || follows_ordinal_indicator(input, local_start)
+    {
         return None;
     }
     if has_hidden_left_adjacency(input, local_start) {
@@ -232,7 +250,7 @@ fn match_email_at(input: &str, at: usize) -> Option<Span> {
     if domain_end <= domain_start {
         return None;
     }
-    if !has_valid_right_boundary(input, raw_end) {
+    if !has_valid_right_boundary(input, raw_end) || precedes_ordinal_indicator(input, raw_end) {
         return None;
     }
     if has_hidden_right_adjacency(input, raw_end) {
@@ -410,6 +428,45 @@ mod tests {
     }
 
     #[test]
+    fn find_email_candidates_handles_apostrophe_before_and_after_dots() {
+        for input in [
+            "a'.b@example.com",
+            "a.'b@example.com",
+            "a'.'b@example.com",
+            "'.a@example.com",
+            "a.'@example.com",
+        ] {
+            let spans: Vec<(usize, usize, Option<&str>)> = find_email_candidates(input)
+                .map(|span| (span.start(), span.end(), span.slice(input)))
+                .collect();
+            assert_eq!(
+                spans,
+                vec![(0, input.len(), Some(input))],
+                "input: {input:?}"
+            );
+        }
+
+        for input in [
+            "a..'b@example.com",
+            "a'..b@example.com",
+            "'a..b@example.com",
+            "a'..'b@example.com",
+            ".'a@example.com",
+            ".a'@example.com",
+            "a'.@example.com",
+            "'a.@example.com",
+            "a.'..b@example.com",
+            "a..'.b@example.com",
+        ] {
+            assert_eq!(
+                find_email_candidates(input).count(),
+                0,
+                "unexpected email candidate in {input:?}"
+            );
+        }
+    }
+
+    #[test]
     fn find_email_candidates_rejects_near_misses_and_boundary_violations() {
         let local_65 = format!("{}@example.com", "a".repeat(65));
         let local_64 = format!("{}@example.com", "a".repeat(64));
@@ -480,8 +537,20 @@ mod tests {
 
     #[test]
     fn find_email_candidates_rejects_hidden_unicode_adjacency() {
+        // Legacy exclusions plus Unicode 17.0 General Category Mark samples:
+        // U+3099, U+0E48 and U+1D167 (Mn), U+1B44 (Mc), and U+A670 (Me).
         for hidden in [
-            '\u{00AD}', '\u{0301}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{202E}',
+            '\u{00AD}',
+            '\u{0301}',
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{202E}',
+            '\u{3099}',
+            '\u{0E48}',
+            '\u{1D167}',
+            '\u{1B44}',
+            '\u{A670}',
         ] {
             for input in [
                 format!("alice@example.co{hidden}m"),
