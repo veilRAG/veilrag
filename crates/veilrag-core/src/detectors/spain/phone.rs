@@ -409,7 +409,9 @@ fn validate_raw(
     if !has_valid_left_boundary(input, raw.start) {
         return None;
     }
-    if has_attached_ext_prefix(input, raw.start) {
+    if has_attached_ext_prefix(input, raw.start)
+        || (!raw.prefixed && has_attached_ext_bare34_prefix(input, raw.start))
+    {
         return None;
     }
     if raw.is_plus && raw.start.checked_sub(1).and_then(|index| bytes.get(index)) == Some(&b'+') {
@@ -777,6 +779,16 @@ fn has_attached_ext_prefix(input: &str, start: usize) -> bool {
         return false;
     };
     prefix.eq_ignore_ascii_case("ext.") && has_valid_left_boundary(input, ext_start)
+}
+
+fn has_attached_ext_bare34_prefix(input: &str, start: usize) -> bool {
+    let Some(bare34_start) = start.checked_sub(3) else {
+        return false;
+    };
+    let Some(prefix) = input.get(bare34_start..start) else {
+        return false;
+    };
+    matches!(prefix, "34 " | "34-") && has_attached_ext_prefix(input, bare34_start)
 }
 
 fn has_digit_hyphen_before(bytes: &[u8], start: usize) -> bool {
@@ -3420,6 +3432,13 @@ mod tests {
             "ext.0034 612 345 678",
             "ext.+34 612 345 678",
             "ext.(+34) 612 345 678",
+            "ext.34612345678",
+            "ext.34 612345678",
+            "EXT.34 612345678",
+            "ext.34 612 345 678",
+            "ext.34-612-345-678",
+            "ext.34 (91) 234 56 78",
+            "ext.(91) 234 56 78",
             "Info: ext.612345678",
             "(ext.612345678)",
             "foo_ext.612345678",
@@ -3442,6 +3461,10 @@ mod tests {
             ("ext.\t612345678", &[(5, 14, "612345678")]),
             ("ext.\u{00A0}612345678", &[(6, 15, "612345678")]),
             ("EXT. 612.345.678", &[(5, 16, "612.345.678")]),
+            ("ext. 34 612345678", &[(5, 17, "34 612345678")]),
+            ("Tel.34 612345678", &[(4, 16, "34 612345678")]),
+            ("ext. (91) 234 56 78", &[(5, 19, "(91) 234 56 78")]),
+            ("Tel.(91) 234 56 78", &[(4, 18, "(91) 234 56 78")]),
             ("612 345 678 ext.712345678", &[(0, 11, "612 345 678")]),
         ];
         for &(input, expected) in preserved {
