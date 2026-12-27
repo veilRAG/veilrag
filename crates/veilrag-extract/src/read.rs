@@ -1,6 +1,7 @@
 use core::fmt;
 use std::io::{ErrorKind, Read};
 
+use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 #[cfg(test)]
@@ -53,6 +54,201 @@ pub enum UnreadableReason {
     RejectedLink,
     /// The input was not a regular file.
     NonRegular,
+}
+
+/// Supported document format classified from the native filename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DocumentFormat {
+    /// Plain text (`.txt`).
+    Text,
+    /// Markdown (`.md`).
+    Markdown,
+    /// Comma-separated values (`.csv`).
+    Csv,
+    /// JSON (`.json`).
+    Json,
+    /// Dotenv (`.env`, `*.env`, `.env.*`).
+    Dotenv,
+}
+
+impl DocumentFormat {
+    /// Returns the structured grammar when this format uses structured parsing.
+    pub const fn structured_format(self) -> Option<StructuredFormat> {
+        match self {
+            Self::Text | Self::Markdown => None,
+            Self::Csv => Some(StructuredFormat::Csv),
+            Self::Json => Some(StructuredFormat::Json),
+            Self::Dotenv => Some(StructuredFormat::Dotenv),
+        }
+    }
+}
+
+/// Reason a bounded file read did not establish consistent original-byte evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InconsistencyReason {
+    /// The opened handle or post-read path was no longer a regular file.
+    NonRegular,
+    /// Reliable platform file identity changed between path and handle checks.
+    IdentityChanged,
+    /// File length or timestamp metadata changed across the read.
+    MetadataChanged,
+    /// Actual byte count read through the handle did not match checked length.
+    LengthMismatch,
+    /// Pre- or post-read handle or path metadata verification failed.
+    VerificationIo(ErrorKind),
+}
+
+impl fmt::Display for InconsistencyReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonRegular => formatter.write_str("entry was no longer a regular file"),
+            Self::IdentityChanged => formatter.write_str("file identity changed across read"),
+            Self::MetadataChanged => formatter.write_str("file metadata changed across read"),
+            Self::LengthMismatch => {
+                formatter.write_str("read byte count did not match checked file length")
+            }
+            Self::VerificationIo(kind) => {
+                write!(formatter, "metadata verification I/O error ({kind:?})")
+            }
+        }
+    }
+}
+
+/// Explicit consistency status for a document's original-byte evidence.
+///
+/// Evidence checks assume a stable source root not modified by untrusted
+/// concurrent actors. They detect only some concurrent changes and do not
+/// claim a race-proof guarantee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadConsistency {
+    /// Complete bounded read through one handle passed pre- and post-read
+    /// path/handle metadata and reliable platform identity checks.
+    Consistent,
+    /// Read completed within the byte cap without observable drift, but
+    /// reliable platform file identity is unavailable on this platform.
+    PlatformIdentityUnavailable,
+    /// Input exceeded the configured byte cap; no complete digest is emitted.
+    Truncated,
+    /// Pre- or post-read verification detected drift, non-regular state,
+    /// length mismatch or a metadata verification I/O error.
+    Inconsistent(InconsistencyReason),
+    /// Opening or reading the file failed with an I/O error.
+    IoError(ErrorKind),
+    /// File was not opened due to pre-open policy (unsupported, link or non-regular).
+    NotRead,
+}
+
+impl ReadConsistency {
+    /// Returns `true` only when original-byte evidence passed consistency checks.
+    pub const fn is_consistent(self) -> bool {
+        matches!(self, Self::Consistent)
+    }
+
+    /// Returns `true` when reliable platform file identity was unavailable.
+    pub const fn is_unavailable(self) -> bool {
+        matches!(self, Self::PlatformIdentityUnavailable)
+    }
+
+    /// Returns `true` when pre- or post-read verification detected drift.
+    pub const fn is_inconsistent(self) -> bool {
+        matches!(self, Self::Inconsistent(_))
+    }
+}
+
+impl fmt::Display for ReadConsistency {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Consistent => formatter.write_str("consistent"),
+            Self::PlatformIdentityUnavailable => {
+                formatter.write_str("platform file identity unavailable")
+            }
+            Self::Truncated => formatter.write_str("truncated at byte limit"),
+            Self::Inconsistent(reason) => write!(formatter, "inconsistent read: {reason}"),
+            Self::IoError(kind) => write!(formatter, "read I/O error ({kind:?})"),
+            Self::NotRead => formatter.write_str("not read"),
+        }
+    }
+}
+
+/// Extraction outcome paired with bounded original-byte evidence.
+///
+/// `sha256()` is `Some` if and only if `read_consistency()` is
+/// [`ReadConsistency::Consistent`]. Even when the raw read is consistent and
+/// hashed, decoding or structured parsing may still be incomplete (for example
+/// invalid UTF-8 or malformed JSON).
+///
+/// `Debug` omits file content, paths and digest bytes.
+#[derive(PartialEq, Eq)]
+pub struct DocumentEvidence {
+    format: Option<DocumentFormat>,
+    outcome: ExtractionOutcome,
+    bytes_read: usize,
+    read_consistency: ReadConsistency,
+    sha256: Option<[u8; 32]>,
+}
+
+impl DocumentEvidence {
+    pub(crate) fn new(
+        format: Option<DocumentFormat>,
+        outcome: ExtractionOutcome,
+        bytes_read: usize,
+        read_consistency: ReadConsistency,
+        sha256: Option<[u8; 32]>,
+    ) -> Self {
+        debug_assert_eq!(read_consistency.is_consistent(), sha256.is_some());
+        Self {
+            format,
+            outcome,
+            bytes_read,
+            read_consistency,
+            sha256,
+        }
+    }
+
+    /// Returns the supported format classified from the native filename, if any.
+    pub const fn format(&self) -> Option<DocumentFormat> {
+        self.format
+    }
+
+    /// Borrows the extraction outcome.
+    pub const fn outcome(&self) -> &ExtractionOutcome {
+        &self.outcome
+    }
+
+    /// Returns the number of original bytes read from the opened handle.
+    pub const fn bytes_read(&self) -> usize {
+        self.bytes_read
+    }
+
+    /// Returns the explicit read-consistency status for this read.
+    pub const fn read_consistency(&self) -> ReadConsistency {
+        self.read_consistency
+    }
+
+    /// Returns the SHA-256 digest of the complete original bytes when the read
+    /// was consistent, or `None` on partial, inconsistent, unread or
+    /// platform-identity-unavailable reads.
+    pub const fn sha256(&self) -> Option<[u8; 32]> {
+        self.sha256
+    }
+
+    /// Consumes this evidence record and returns its extraction outcome.
+    pub fn into_outcome(self) -> ExtractionOutcome {
+        self.outcome
+    }
+}
+
+impl fmt::Debug for DocumentEvidence {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DocumentEvidence")
+            .field("format", &self.format)
+            .field("outcome", &self.outcome)
+            .field("bytes_read", &self.bytes_read)
+            .field("read_consistency", &self.read_consistency)
+            .field("has_sha256", &self.sha256.is_some())
+            .finish()
+    }
 }
 
 /// Structured grammar selected from the input filename.
@@ -224,6 +420,31 @@ impl ReadHooks {
     }
 }
 
+pub(crate) enum BoundedReadResult {
+    Complete {
+        outcome: ExtractionOutcome,
+        bytes_read: usize,
+        sha256: Option<[u8; 32]>,
+    },
+    Truncated {
+        outcome: ExtractionOutcome,
+        bytes_read: usize,
+    },
+    IoError {
+        kind: ErrorKind,
+        bytes_read: usize,
+    },
+}
+
+impl BoundedReadResult {
+    fn into_outcome(self) -> ExtractionOutcome {
+        match self {
+            Self::Complete { outcome, .. } | Self::Truncated { outcome, .. } => outcome,
+            Self::IoError { kind, .. } => ExtractionOutcome::Unreadable(UnreadableReason::Io(kind)),
+        }
+    }
+}
+
 /// Reads UTF-8 text from a reader with a hard byte cap of `limit + 1`.
 ///
 /// The implementation never preallocates from file metadata, retries
@@ -241,6 +462,14 @@ pub(crate) fn extract_structured_reader<R: Read>(
     read_outcome_inner(reader, config, ReadHooks::none(), Some(format))
 }
 
+pub(crate) fn extract_bounded_with_digest<R: Read>(
+    reader: R,
+    config: ExtractionConfig,
+    format: Option<StructuredFormat>,
+) -> BoundedReadResult {
+    read_bounded_inner(reader, config, ReadHooks::none(), format, true)
+}
+
 fn read_outcome<R: Read>(
     reader: R,
     config: ExtractionConfig,
@@ -250,13 +479,24 @@ fn read_outcome<R: Read>(
 }
 
 fn read_outcome_inner<R: Read>(
+    reader: R,
+    config: ExtractionConfig,
+    hooks: ReadHooks,
+    format: Option<StructuredFormat>,
+) -> ExtractionOutcome {
+    read_bounded_inner(reader, config, hooks, format, false).into_outcome()
+}
+
+fn read_bounded_inner<R: Read>(
     mut reader: R,
     config: ExtractionConfig,
     mut hooks: ReadHooks,
     format: Option<StructuredFormat>,
-) -> ExtractionOutcome {
+    compute_digest: bool,
+) -> BoundedReadResult {
     let mut buffer = hooks.make_buffer();
     let mut scratch = hooks.make_scratch();
+    let mut hasher = compute_digest.then(Sha256::new);
 
     let limit = config.max_file_bytes;
     let hard_cap = limit.checked_add(1);
@@ -265,13 +505,13 @@ fn read_outcome_inner<R: Read>(
     loop {
         let remaining = match hard_cap {
             Some(cap) => match cap.checked_sub(total) {
-                Some(0) => {
-                    return truncated_outcome(buffer, format, limit, total);
+                Some(0) | None => {
+                    return BoundedReadResult::Truncated {
+                        outcome: truncated_outcome(buffer, format, limit, total),
+                        bytes_read: total,
+                    };
                 }
                 Some(remaining) => remaining,
-                None => {
-                    return truncated_outcome(buffer, format, limit, total);
-                }
             },
             // With `limit == usize::MAX`, a representable in-memory buffer cannot
             // exceed the limit; keep reading fixed-size chunks until EOF.
@@ -283,14 +523,16 @@ fn read_outcome_inner<R: Read>(
             Ok(0) => break,
             Ok(read) => {
                 if read > request {
-                    return ExtractionOutcome::Unreadable(UnreadableReason::Io(
-                        ErrorKind::InvalidData,
-                    ));
+                    return BoundedReadResult::IoError {
+                        kind: ErrorKind::InvalidData,
+                        bytes_read: total,
+                    };
                 }
                 let Some(new_total) = total.checked_add(read) else {
-                    return ExtractionOutcome::Unreadable(UnreadableReason::Io(
-                        ErrorKind::InvalidData,
-                    ));
+                    return BoundedReadResult::IoError {
+                        kind: ErrorKind::InvalidData,
+                        bytes_read: total,
+                    };
                 };
                 total = new_total;
                 if total > limit {
@@ -300,39 +542,58 @@ fn read_outcome_inner<R: Read>(
                             .try_push_from_slice(&scratch.bytes[..accepted])
                             .is_err()
                         {
-                            return ExtractionOutcome::Unreadable(UnreadableReason::Io(
-                                ErrorKind::OutOfMemory,
-                            ));
+                            return BoundedReadResult::IoError {
+                                kind: ErrorKind::OutOfMemory,
+                                bytes_read: total,
+                            };
                         }
                     }
-                    return truncated_outcome(buffer, format, limit, total);
+                    return BoundedReadResult::Truncated {
+                        outcome: truncated_outcome(buffer, format, limit, total),
+                        bytes_read: total,
+                    };
+                }
+                if let Some(hasher) = hasher.as_mut() {
+                    hasher.update(&scratch.bytes[..read]);
                 }
                 if buffer.try_push_from_slice(&scratch.bytes[..read]).is_err() {
-                    return ExtractionOutcome::Unreadable(UnreadableReason::Io(
-                        ErrorKind::OutOfMemory,
-                    ));
+                    return BoundedReadResult::IoError {
+                        kind: ErrorKind::OutOfMemory,
+                        bytes_read: total,
+                    };
                 }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => {
-                return ExtractionOutcome::Unreadable(UnreadableReason::Io(error.kind()));
+                return BoundedReadResult::IoError {
+                    kind: error.kind(),
+                    bytes_read: total,
+                };
             }
         }
     }
 
-    if buffer.is_empty() && format.is_none() {
-        return ExtractionOutcome::Empty;
-    }
+    let sha256 = hasher.map(|hasher| -> [u8; 32] { hasher.finalize().into() });
 
-    match buffer.into_text() {
-        Ok(text) => match format {
-            Some(format) => ExtractionOutcome::Structured { text, format },
-            None => ExtractionOutcome::Extracted(text),
-        },
-        Err(invalid) => {
-            drop(invalid);
-            ExtractionOutcome::Unreadable(UnreadableReason::InvalidUtf8)
+    let outcome = if buffer.is_empty() && format.is_none() {
+        ExtractionOutcome::Empty
+    } else {
+        match buffer.into_text() {
+            Ok(text) => match format {
+                Some(format) => ExtractionOutcome::Structured { text, format },
+                None => ExtractionOutcome::Extracted(text),
+            },
+            Err(invalid) => {
+                drop(invalid);
+                ExtractionOutcome::Unreadable(UnreadableReason::InvalidUtf8)
+            }
         }
+    };
+
+    BoundedReadResult::Complete {
+        outcome,
+        bytes_read: total,
+        sha256,
     }
 }
 
@@ -825,5 +1086,257 @@ mod tests {
         let log = log.borrow();
         assert_eq!(log.entries.len(), 1);
         assert_eq!(log.entries[0], (16, true));
+    }
+
+    fn hex_to_digest(hex: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+        if hex.len() != 64 {
+            return Err("expected 64 hex chars".into());
+        }
+        let mut out = [0u8; 32];
+        for (index, slot) in out.iter_mut().enumerate() {
+            let pair = &hex[index * 2..index * 2 + 2];
+            *slot = u8::from_str_radix(pair, 16)?;
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn t12_1_bounded_digest_matches_independent_vectors_for_empty_crlf_utf8_invalid_and_malformed_json()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cases: [(&str, &[u8], Option<StructuredFormat>, &str); 5] = [
+            (
+                "empty",
+                b"",
+                None,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                "crlf",
+                b"a\r\nb\r\n",
+                None,
+                "58055bdcc73787eb88c78d36f0b4939e9c5dc1c3ad17e25cc85a6833cf1a0cab",
+            ),
+            (
+                "utf8",
+                "é水".as_bytes(),
+                None,
+                "20b6ad9e0bd578880a826ad076d61aae7d91db83417ebbebf543ccf0d12738b6",
+            ),
+            (
+                "invalid_utf8",
+                &[0xFF],
+                None,
+                "a8100ae6aa1940d0b663bb31cd466142ebbdbd5187131b92d93818987832eb89",
+            ),
+            (
+                "malformed_json",
+                b"{\"x\":",
+                Some(StructuredFormat::Json),
+                "aced72cfd547c2dd97712b69b63ce653b7f867ca39c8f5d41723047bebb6a901",
+            ),
+        ];
+
+        for (case_id, bytes, format, expected_hex) in cases {
+            let expected = hex_to_digest(expected_hex)?;
+            let (mut reader, _) = ScriptedReader::new(vec![data(bytes), ReadStep::Eof]);
+            match super::extract_bounded_with_digest(
+                &mut reader,
+                ExtractionConfig::default(),
+                format,
+            ) {
+                super::BoundedReadResult::Complete {
+                    outcome,
+                    bytes_read,
+                    sha256,
+                } => {
+                    assert_eq!(bytes_read, bytes.len(), "case={case_id}");
+                    assert_eq!(sha256, Some(expected), "case={case_id}");
+                    match case_id {
+                        "empty" => assert_eq!(outcome, ExtractionOutcome::Empty),
+                        "crlf" => assert_eq!(outcome.text(), Some("a\r\nb\r\n")),
+                        "utf8" => assert_eq!(outcome.text(), Some("é水")),
+                        "invalid_utf8" => {
+                            assert_eq!(
+                                outcome,
+                                ExtractionOutcome::Unreadable(UnreadableReason::InvalidUtf8)
+                            );
+                            assert!(outcome.is_incomplete());
+                        }
+                        "malformed_json" => {
+                            assert!(matches!(
+                                outcome,
+                                ExtractionOutcome::Structured {
+                                    format: StructuredFormat::Json,
+                                    ..
+                                }
+                            ));
+                            assert_eq!(outcome.text(), Some("{\"x\":"));
+                        }
+                        _ => return Err("unexpected case".into()),
+                    }
+                }
+                _ => return Err(format!("expected complete read for {case_id}").into()),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn t12_1_bounded_digest_handles_short_chunks_cap_boundaries_and_wipes_on_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let crlf_expected =
+            hex_to_digest("58055bdcc73787eb88c78d36f0b4939e9c5dc1c3ad17e25cc85a6833cf1a0cab")?;
+        let (mut short_reader, state) = ScriptedReader::new(vec![
+            ReadStep::Interrupted,
+            data(b"a"),
+            data(b"\r"),
+            ReadStep::Interrupted,
+            data(b"\nb"),
+            data(b"\r\n"),
+            ReadStep::Eof,
+        ]);
+        match super::extract_bounded_with_digest(&mut short_reader, ExtractionConfig::new(16), None)
+        {
+            super::BoundedReadResult::Complete {
+                outcome,
+                bytes_read,
+                sha256,
+            } => {
+                assert_eq!(outcome.text(), Some("a\r\nb\r\n"));
+                assert_eq!(bytes_read, 6);
+                assert_eq!(sha256, Some(crlf_expected));
+                assert_eq!(state.borrow().delivered_bytes, 6);
+            }
+            _ => return Err("expected complete short-chunk read".into()),
+        }
+
+        let cap = ExtractionConfig::new(4);
+        let cap3_expected =
+            hex_to_digest("9834876dcfb05cb167a5c24953eba58c4ac89b1adf57f28f2f9d09af107ee8f0")?;
+        let cap4_expected =
+            hex_to_digest("61be55a8e2f6b4e172338bddf184d6dbee29c98853e0a0485ecee7f27b9af0b4")?;
+
+        let (mut r3, _) = ScriptedReader::new(vec![data(b"aaa"), ReadStep::Eof]);
+        match super::extract_bounded_with_digest(&mut r3, cap, None) {
+            super::BoundedReadResult::Complete {
+                bytes_read, sha256, ..
+            } => {
+                assert_eq!(bytes_read, 3);
+                assert_eq!(sha256, Some(cap3_expected));
+            }
+            _ => return Err("expected cap-1 complete".into()),
+        }
+
+        let (mut r4, _) = ScriptedReader::new(vec![data(b"aaaa"), ReadStep::Eof]);
+        match super::extract_bounded_with_digest(&mut r4, cap, None) {
+            super::BoundedReadResult::Complete {
+                bytes_read, sha256, ..
+            } => {
+                assert_eq!(bytes_read, 4);
+                assert_eq!(sha256, Some(cap4_expected));
+            }
+            _ => return Err("expected exact cap complete".into()),
+        }
+
+        let (mut r5, state5) = ScriptedReader::new(vec![data(b"aaaaa"), data(b"never-read")]);
+        match super::extract_bounded_with_digest(&mut r5, cap, None) {
+            super::BoundedReadResult::Truncated {
+                outcome,
+                bytes_read,
+            } => {
+                assert_eq!(
+                    outcome,
+                    ExtractionOutcome::Truncated {
+                        limit: 4,
+                        bytes_read: 5
+                    }
+                );
+                assert_eq!(bytes_read, 5);
+                assert_eq!(state5.borrow().delivered_bytes, 5);
+                assert_eq!(state5.borrow().read_calls, 1);
+            }
+            _ => return Err("expected cap+1 truncated".into()),
+        }
+
+        let (mut r5_json, state5_json) = ScriptedReader::new(vec![data(b"{\"a\":123}")]);
+        match super::extract_bounded_with_digest(&mut r5_json, cap, Some(StructuredFormat::Json)) {
+            super::BoundedReadResult::Truncated {
+                outcome,
+                bytes_read,
+            } => {
+                assert!(matches!(
+                    outcome,
+                    ExtractionOutcome::StructuredPrefix {
+                        format: StructuredFormat::Json,
+                        limit: 4,
+                        bytes_read: 5,
+                        ..
+                    }
+                ));
+                assert_eq!(bytes_read, 5);
+                assert_eq!(state5_json.borrow().delivered_bytes, 5);
+                assert_eq!(state5_json.borrow().read_calls, 1);
+            }
+            _ => return Err("expected structured cap+1 truncated".into()),
+        }
+
+        let output_log = Rc::new(RefCell::new(ObservedLog {
+            entries: Vec::new(),
+        }));
+        let scratch_log = Rc::new(RefCell::new(ObservedLog {
+            entries: Vec::new(),
+        }));
+        let hooks = ReadHooks {
+            output: Some(observer(Rc::clone(&output_log))),
+            scratch: Some(observer(Rc::clone(&scratch_log))),
+        };
+        let (mut io_fail, _) =
+            ScriptedReader::new(vec![data(b"ab"), ReadStep::Error(ErrorKind::BrokenPipe)]);
+        match super::read_bounded_inner(&mut io_fail, cap, hooks, None, true) {
+            super::BoundedReadResult::IoError { kind, bytes_read } => {
+                assert_eq!(kind, ErrorKind::BrokenPipe);
+                assert_eq!(bytes_read, 2);
+            }
+            _ => return Err("expected io error".into()),
+        }
+        assert_observed_zero(&output_log, 2);
+        assert_observed_zero(&scratch_log, super::SCRATCH_LEN);
+        Ok(())
+    }
+
+    #[test]
+    fn t12_1_document_evidence_debug_excludes_content_paths_and_digest_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let digest_hex = "58055bdcc73787eb88c78d36f0b4939e9c5dc1c3ad17e25cc85a6833cf1a0cab";
+        let digest = hex_to_digest(digest_hex)?;
+        let marker = "SYNTH_EVIDENCE_SECRET_MARKER";
+        let (mut reader, _) = ScriptedReader::new(vec![data(marker.as_bytes()), ReadStep::Eof]);
+        let outcome = extract_reader(&mut reader, ExtractionConfig::new(128));
+        let evidence = super::DocumentEvidence::new(
+            Some(super::DocumentFormat::Text),
+            outcome,
+            marker.len(),
+            super::ReadConsistency::Consistent,
+            Some(digest),
+        );
+        let debug = format!("{evidence:?}");
+        assert!(debug.contains("has_sha256: true"));
+        assert!(!debug.contains(marker));
+        assert!(!debug.contains(digest_hex));
+        assert!(!debug.contains("58055bdc"));
+        assert!(!debug.contains("[88, 5, 91"));
+        assert_eq!(evidence.sha256(), Some(digest));
+        assert_eq!(
+            format!("{}", super::ReadConsistency::PlatformIdentityUnavailable),
+            "platform file identity unavailable"
+        );
+        assert_eq!(
+            format!(
+                "{}",
+                super::ReadConsistency::Inconsistent(super::InconsistencyReason::LengthMismatch)
+            ),
+            "inconsistent read: read byte count did not match checked file length"
+        );
+        Ok(())
     }
 }

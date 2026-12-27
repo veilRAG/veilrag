@@ -1,13 +1,17 @@
 use core::fmt;
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use crate::fs::{
-    DirectoryListing, EntryKind, FileSystem, StdFileSystem, extract_regular_file,
-    has_supported_extension, root_metadata,
+    DirectoryListing, EntryKind, EntryMetadata, FileSystem, StdFileSystem, extract_regular_file,
+    extract_regular_file_with_evidence, has_supported_extension, root_metadata,
 };
-use crate::read::{ExtractionConfig, ExtractionOutcome, UnreadableReason};
+use crate::read::{
+    DocumentEvidence, DocumentFormat, ExtractionConfig, ExtractionOutcome, ReadConsistency,
+    UnreadableReason,
+};
 
 /// Budgets that bound directory traversal work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +275,203 @@ impl TraversalCounters {
     }
 }
 
+/// Borrowed lossless relative path identity of a traversed document.
+///
+/// Stores only native path components beneath the traversal root (or the
+/// single file's own filename when the root is a regular file). It never
+/// includes parent directories above the root and never performs lossy UTF-8
+/// conversion. `Debug` omits all path components.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RelativeDocumentPath<'a> {
+    components: &'a [OsString],
+}
+
+impl<'a> RelativeDocumentPath<'a> {
+    pub(crate) const fn new(components: &'a [OsString]) -> Self {
+        Self { components }
+    }
+
+    /// Returns the lossless native path components relative to the root.
+    pub const fn components(&self) -> &'a [OsString] {
+        self.components
+    }
+
+    /// Returns the number of relative path components.
+    pub const fn component_count(&self) -> usize {
+        self.components.len()
+    }
+
+    /// Returns `true` when no relative component was available.
+    pub const fn is_empty(&self) -> bool {
+        self.components.is_empty()
+    }
+
+    /// Returns `true` when every native component is valid UTF-8.
+    pub fn is_utf8(&self) -> bool {
+        self.components
+            .iter()
+            .all(|component| component.to_str().is_some())
+    }
+
+    /// Returns borrowed UTF-8 component slices when every component is lossless
+    /// UTF-8, or `None` if any component contains non-Unicode units.
+    pub fn as_utf8_components(&self) -> Option<Vec<&'a str>> {
+        self.components
+            .iter()
+            .map(|component| component.to_str())
+            .collect()
+    }
+
+    /// Builds a lossless relative [`PathBuf`] from the borrowed components.
+    pub fn to_path_buf(&self) -> PathBuf {
+        let mut path = PathBuf::new();
+        for component in self.components {
+            path.push(component);
+        }
+        path
+    }
+}
+
+impl fmt::Debug for RelativeDocumentPath<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RelativeDocumentPath")
+            .field("component_count", &self.components.len())
+            .field("is_utf8", &self.is_utf8())
+            .finish()
+    }
+}
+
+/// One traversed document delivered to an evidence-carrying visitor callback.
+///
+/// Borrows the lossless relative path identity from traversal and owns the
+/// [`DocumentEvidence`] so the callback can drop it to wipe extracted text
+/// before the next file is opened. `Debug` omits paths, content and digests.
+#[derive(PartialEq, Eq)]
+pub struct DocumentVisit<'a> {
+    relative_path: RelativeDocumentPath<'a>,
+    evidence: DocumentEvidence,
+}
+
+impl<'a> DocumentVisit<'a> {
+    pub(crate) const fn new(
+        relative_path: RelativeDocumentPath<'a>,
+        evidence: DocumentEvidence,
+    ) -> Self {
+        Self {
+            relative_path,
+            evidence,
+        }
+    }
+
+    /// Borrows the lossless relative path identity of this document.
+    pub const fn relative_path(&self) -> RelativeDocumentPath<'a> {
+        self.relative_path
+    }
+
+    /// Borrows the document evidence record.
+    pub const fn evidence(&self) -> &DocumentEvidence {
+        &self.evidence
+    }
+
+    /// Returns the classified document format, if supported.
+    pub const fn format(&self) -> Option<DocumentFormat> {
+        self.evidence.format()
+    }
+
+    /// Borrows the extraction outcome.
+    pub const fn outcome(&self) -> &ExtractionOutcome {
+        self.evidence.outcome()
+    }
+
+    /// Returns the number of original bytes read from the opened handle.
+    pub const fn bytes_read(&self) -> usize {
+        self.evidence.bytes_read()
+    }
+
+    /// Returns the explicit read-consistency status.
+    pub const fn read_consistency(&self) -> ReadConsistency {
+        self.evidence.read_consistency()
+    }
+
+    /// Returns the optional SHA-256 digest of the complete consistent bytes.
+    pub const fn sha256(&self) -> Option<[u8; 32]> {
+        self.evidence.sha256()
+    }
+
+    /// Consumes this visit and returns the owned [`DocumentEvidence`].
+    pub fn into_evidence(self) -> DocumentEvidence {
+        self.evidence
+    }
+
+    /// Consumes this visit and returns the owned [`ExtractionOutcome`].
+    pub fn into_outcome(self) -> ExtractionOutcome {
+        self.evidence.into_outcome()
+    }
+}
+
+impl fmt::Debug for DocumentVisit<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DocumentVisit")
+            .field("relative_path", &self.relative_path)
+            .field("evidence", &self.evidence)
+            .finish()
+    }
+}
+
+/// Reconciled traversal counters, signals and original-byte evidence totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EvidenceTraversalSummary {
+    counters: TraversalCounters,
+    signals: IncompletenessSignals,
+    consistent_files: usize,
+    inconsistent_files: usize,
+    unavailable_evidence_files: usize,
+}
+
+impl EvidenceTraversalSummary {
+    /// Reconciled traversal totals.
+    pub const fn counters(&self) -> TraversalCounters {
+        self.counters
+    }
+
+    /// Traversal incompleteness signals.
+    pub const fn signals(&self) -> IncompletenessSignals {
+        self.signals
+    }
+
+    /// Number of candidate files whose raw read passed all consistency checks
+    /// and yielded a SHA-256 digest.
+    pub const fn consistent_files(&self) -> usize {
+        self.consistent_files
+    }
+
+    /// Number of candidate files that failed pre- or post-read consistency checks.
+    pub const fn inconsistent_files(&self) -> usize {
+        self.inconsistent_files
+    }
+
+    /// Number of candidate files whose raw read completed without observable
+    /// drift but lacked reliable platform file identity.
+    pub const fn unavailable_evidence_files(&self) -> usize {
+        self.unavailable_evidence_files
+    }
+
+    /// Returns `true` only when traversal signals are complete and no file
+    /// failed consistency checks or lacked reliable platform identity.
+    pub const fn is_complete(&self) -> bool {
+        self.signals.is_complete()
+            && self.inconsistent_files == 0
+            && self.unavailable_evidence_files == 0
+    }
+
+    /// Returns `true` when any traversal signal or evidence check is incomplete.
+    pub const fn is_incomplete(&self) -> bool {
+        !self.is_complete()
+    }
+}
+
 /// Deterministic result of traversing a root file or directory.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TraversalReport {
@@ -358,6 +559,38 @@ pub fn visit_root(
     visit_root_with_fs(&StdFileSystem, root, extraction, budget, visit)
 }
 
+/// Traverses a root regular file or directory in stable sorted depth-first
+/// order, handing each file outcome together with its borrowed lossless
+/// relative identity and original-byte evidence to `visit`.
+///
+/// # Stable-root assumption and detection limits
+///
+/// Operators must supply a stable source root and directories not modified by
+/// untrusted concurrent actors for the duration of the traversal. Each
+/// supported regular file is opened at most once, checked against path and
+/// opened-handle metadata and reliable platform identity before and after a
+/// single bounded read of at most `extraction.max_file_bytes() + 1` bytes, and
+/// never reopened for its digest. Partial, truncated, failed, inconsistent or
+/// platform-identity-unavailable reads never emit a SHA-256 digest. These
+/// checks detect only some concurrent modifications (in-place changes with
+/// restored metadata, coarse timestamp resolution, unverified network/overlay
+/// filesystems, swaps outside checked windows or later writes can remain
+/// undetected); no race-proof guarantee is claimed.
+///
+/// Each [`DocumentVisit`] owns its [`DocumentEvidence`] and runs before
+/// traversal opens any subsequent candidate file, so dropping it wipes
+/// extracted text immediately. Traversal order, budgets, link/reparse
+/// rejection, canonical containment, cycle detection and error continuation
+/// match [`visit_root`].
+pub fn visit_root_with_evidence(
+    root: &Path,
+    extraction: ExtractionConfig,
+    budget: TraversalBudget,
+    visit: impl FnMut(DocumentVisit<'_>),
+) -> Result<EvidenceTraversalSummary, RootError> {
+    visit_root_with_evidence_and_fs(&StdFileSystem, root, extraction, budget, visit)
+}
+
 fn traverse_root_with_fs<F: FileSystem>(
     fs: &F,
     root: &Path,
@@ -384,6 +617,29 @@ fn visit_root_with_fs<F: FileSystem, V: FnMut(ExtractionOutcome)>(
     traverse_with_fs(fs, root, extraction, budget, &mut visit)
 }
 
+fn visit_root_with_evidence_and_fs<F: FileSystem, V: FnMut(DocumentVisit<'_>)>(
+    fs: &F,
+    root: &Path,
+    extraction: ExtractionConfig,
+    budget: TraversalBudget,
+    visit: V,
+) -> Result<EvidenceTraversalSummary, RootError> {
+    let mut handler = EvidenceFileHandler {
+        visit,
+        consistent_files: 0,
+        inconsistent_files: 0,
+        unavailable_evidence_files: 0,
+    };
+    let (counters, signals) = run_traversal_with_fs(fs, root, extraction, budget, &mut handler)?;
+    Ok(EvidenceTraversalSummary {
+        counters,
+        signals,
+        consistent_files: handler.consistent_files,
+        inconsistent_files: handler.inconsistent_files,
+        unavailable_evidence_files: handler.unavailable_evidence_files,
+    })
+}
+
 fn traverse_with_fs<F: FileSystem, V: FnMut(ExtractionOutcome)>(
     fs: &F,
     root: &Path,
@@ -391,23 +647,146 @@ fn traverse_with_fs<F: FileSystem, V: FnMut(ExtractionOutcome)>(
     budget: TraversalBudget,
     visit: &mut V,
 ) -> Result<(TraversalCounters, IncompletenessSignals), RootError> {
+    let mut handler = LegacyFileHandler { visit };
+    run_traversal_with_fs(fs, root, extraction, budget, &mut handler)
+}
+
+trait FileHandler<F: FileSystem> {
+    #[allow(clippy::too_many_arguments)]
+    fn handle_file(
+        &mut self,
+        fs: &F,
+        path: &Path,
+        metadata: EntryMetadata,
+        is_root: bool,
+        extraction: ExtractionConfig,
+        relative_components: &[OsString],
+        counters: &mut TraversalCounters,
+        signals: &mut IncompletenessSignals,
+    );
+}
+
+struct LegacyFileHandler<'a, V: FnMut(ExtractionOutcome)> {
+    visit: &'a mut V,
+}
+
+impl<F: FileSystem, V: FnMut(ExtractionOutcome)> FileHandler<F> for LegacyFileHandler<'_, V> {
+    fn handle_file(
+        &mut self,
+        fs: &F,
+        path: &Path,
+        _metadata: EntryMetadata,
+        _is_root: bool,
+        extraction: ExtractionConfig,
+        _relative_components: &[OsString],
+        counters: &mut TraversalCounters,
+        signals: &mut IncompletenessSignals,
+    ) {
+        let outcome = if has_supported_extension(path) {
+            extract_regular_file(fs, path, extraction)
+        } else {
+            ExtractionOutcome::Unsupported
+        };
+        record_outcome_totals(counters, signals, &outcome);
+        (self.visit)(outcome);
+    }
+}
+
+struct EvidenceFileHandler<V: FnMut(DocumentVisit<'_>)> {
+    visit: V,
+    consistent_files: usize,
+    inconsistent_files: usize,
+    unavailable_evidence_files: usize,
+}
+
+impl<F: FileSystem, V: FnMut(DocumentVisit<'_>)> FileHandler<F> for EvidenceFileHandler<V> {
+    fn handle_file(
+        &mut self,
+        fs: &F,
+        path: &Path,
+        metadata: EntryMetadata,
+        is_root: bool,
+        extraction: ExtractionConfig,
+        relative_components: &[OsString],
+        counters: &mut TraversalCounters,
+        signals: &mut IncompletenessSignals,
+    ) {
+        let evidence = extract_regular_file_with_evidence(fs, path, metadata, is_root, extraction);
+        record_outcome_totals(counters, signals, evidence.outcome());
+        match evidence.read_consistency() {
+            ReadConsistency::Consistent => self.consistent_files += 1,
+            ReadConsistency::Inconsistent(_) => self.inconsistent_files += 1,
+            ReadConsistency::PlatformIdentityUnavailable => self.unavailable_evidence_files += 1,
+            ReadConsistency::Truncated | ReadConsistency::IoError(_) | ReadConsistency::NotRead => {
+            }
+        }
+        (self.visit)(DocumentVisit::new(
+            RelativeDocumentPath::new(relative_components),
+            evidence,
+        ));
+    }
+}
+
+fn record_outcome_totals(
+    counters: &mut TraversalCounters,
+    signals: &mut IncompletenessSignals,
+    outcome: &ExtractionOutcome,
+) {
+    counters.files_discovered += 1;
+    match outcome {
+        ExtractionOutcome::Extracted(_) | ExtractionOutcome::Structured { .. } => {
+            counters.files_extracted += 1;
+            counters.files_analyzed += 1;
+        }
+        ExtractionOutcome::StructuredPrefix { .. } => {
+            counters.files_truncated += 1;
+            signals.truncated_file = true;
+        }
+        ExtractionOutcome::Empty => {
+            counters.files_empty += 1;
+            counters.files_analyzed += 1;
+        }
+        ExtractionOutcome::Truncated { .. } => {
+            counters.files_truncated += 1;
+            signals.truncated_file = true;
+        }
+        ExtractionOutcome::Unsupported => {
+            counters.files_unsupported += 1;
+            signals.unsupported_file = true;
+        }
+        ExtractionOutcome::Unreadable(reason) => {
+            counters.files_unreadable += 1;
+            signals.unreadable_file = true;
+            if matches!(reason, UnreadableReason::RejectedLink) {
+                signals.rejected_link = true;
+            }
+        }
+    }
+}
+
+fn run_traversal_with_fs<F: FileSystem, H: FileHandler<F>>(
+    fs: &F,
+    root: &Path,
+    extraction: ExtractionConfig,
+    budget: TraversalBudget,
+    handler: &mut H,
+) -> Result<(TraversalCounters, IncompletenessSignals), RootError> {
     let metadata = root_metadata(fs, root).map_err(|error| RootError::Io(error.kind()))?;
 
     match metadata.kind {
         EntryKind::LinkOrReparse => Err(RootError::RejectedLink),
         EntryKind::Special => Err(RootError::NonRegular),
         EntryKind::File => {
-            let mut state = TraversalState::new(fs, extraction, budget, PathBuf::new(), visit);
+            let mut state = TraversalState::new(fs, extraction, budget, PathBuf::new(), handler);
             if budget.max_files == 0 {
                 state.signals.max_files_exceeded = true;
                 state.counters.skipped_over_file_limit = 1;
             } else {
-                let outcome = if has_supported_extension(root) {
-                    extract_regular_file(fs, root, extraction)
-                } else {
-                    ExtractionOutcome::Unsupported
-                };
-                state.record_outcome(outcome);
+                if let Some(name) = root.file_name() {
+                    state.relative_components.push(name.to_os_string());
+                }
+                state.visit_file(root, metadata, true);
+                state.relative_components.clear();
             }
             Ok(state.into_totals())
         }
@@ -416,7 +795,7 @@ fn traverse_with_fs<F: FileSystem, V: FnMut(ExtractionOutcome)>(
                 .canonicalize(root)
                 .map_err(|error| RootError::Io(error.kind()))?;
             let mut state =
-                TraversalState::new(fs, extraction, budget, canonical_root.clone(), visit);
+                TraversalState::new(fs, extraction, budget, canonical_root.clone(), handler);
             state.visited.insert(canonical_root);
             let listing = state
                 .read_listing(root)
@@ -431,25 +810,26 @@ fn traverse_with_fs<F: FileSystem, V: FnMut(ExtractionOutcome)>(
     }
 }
 
-struct TraversalState<'a, F: FileSystem, V: FnMut(ExtractionOutcome)> {
+struct TraversalState<'a, F: FileSystem, H: FileHandler<F>> {
     fs: &'a F,
     extraction: ExtractionConfig,
     budget: TraversalBudget,
     canonical_root: PathBuf,
     visited: BTreeSet<PathBuf>,
-    visit: &'a mut V,
+    relative_components: Vec<OsString>,
+    handler: &'a mut H,
     counters: TraversalCounters,
     signals: IncompletenessSignals,
     stop: bool,
 }
 
-impl<'a, F: FileSystem, V: FnMut(ExtractionOutcome)> TraversalState<'a, F, V> {
+impl<'a, F: FileSystem, H: FileHandler<F>> TraversalState<'a, F, H> {
     fn new(
         fs: &'a F,
         extraction: ExtractionConfig,
         budget: TraversalBudget,
         canonical_root: PathBuf,
-        visit: &'a mut V,
+        handler: &'a mut H,
     ) -> Self {
         Self {
             fs,
@@ -457,7 +837,8 @@ impl<'a, F: FileSystem, V: FnMut(ExtractionOutcome)> TraversalState<'a, F, V> {
             budget,
             canonical_root,
             visited: BTreeSet::new(),
-            visit,
+            relative_components: Vec::new(),
+            handler,
             counters: TraversalCounters::default(),
             signals: IncompletenessSignals::default(),
             stop: false,
@@ -468,38 +849,17 @@ impl<'a, F: FileSystem, V: FnMut(ExtractionOutcome)> TraversalState<'a, F, V> {
         (self.counters, self.signals)
     }
 
-    fn record_outcome(&mut self, outcome: ExtractionOutcome) {
-        self.counters.files_discovered += 1;
-        match &outcome {
-            ExtractionOutcome::Extracted(_) | ExtractionOutcome::Structured { .. } => {
-                self.counters.files_extracted += 1;
-                self.counters.files_analyzed += 1;
-            }
-            ExtractionOutcome::StructuredPrefix { .. } => {
-                self.counters.files_truncated += 1;
-                self.signals.truncated_file = true;
-            }
-            ExtractionOutcome::Empty => {
-                self.counters.files_empty += 1;
-                self.counters.files_analyzed += 1;
-            }
-            ExtractionOutcome::Truncated { .. } => {
-                self.counters.files_truncated += 1;
-                self.signals.truncated_file = true;
-            }
-            ExtractionOutcome::Unsupported => {
-                self.counters.files_unsupported += 1;
-                self.signals.unsupported_file = true;
-            }
-            ExtractionOutcome::Unreadable(reason) => {
-                self.counters.files_unreadable += 1;
-                self.signals.unreadable_file = true;
-                if matches!(reason, UnreadableReason::RejectedLink) {
-                    self.signals.rejected_link = true;
-                }
-            }
-        }
-        (self.visit)(outcome);
+    fn visit_file(&mut self, path: &Path, metadata: EntryMetadata, is_root: bool) {
+        self.handler.handle_file(
+            self.fs,
+            path,
+            metadata,
+            is_root,
+            self.extraction,
+            &self.relative_components,
+            &mut self.counters,
+            &mut self.signals,
+        );
     }
 
     /// Reads one directory with only the unspent portion of the global entry
@@ -567,12 +927,9 @@ impl<'a, F: FileSystem, V: FnMut(ExtractionOutcome)> TraversalState<'a, F, V> {
                         self.stop = true;
                         return;
                     }
-                    let outcome = if has_supported_extension(&entry.path) {
-                        extract_regular_file(self.fs, &entry.path, self.extraction)
-                    } else {
-                        ExtractionOutcome::Unsupported
-                    };
-                    self.record_outcome(outcome);
+                    self.relative_components.push(entry.name);
+                    self.visit_file(&entry.path, metadata, false);
+                    self.relative_components.pop();
                 }
                 EntryKind::Directory => {
                     if self.signals.max_directory_entries_exceeded {
@@ -626,7 +983,9 @@ impl<'a, F: FileSystem, V: FnMut(ExtractionOutcome)> TraversalState<'a, F, V> {
                                 continue;
                             }
                             self.counters.directories_visited += 1;
+                            self.relative_components.push(entry.name);
                             self.process_listing(child_depth, child_listing);
+                            self.relative_components.pop();
                             if self.stop {
                                 return;
                             }
@@ -651,7 +1010,27 @@ mod tests {
         ExtractionConfig, ExtractionOutcome, RootError, TraversalBudget, UnreadableReason,
         traverse_root_with_fs, visit_root_with_fs,
     };
-    use crate::fs::{DirectoryEntry, DirectoryListing, EntryKind, EntryMetadata, FileSystem};
+    use crate::fs::{
+        DirectoryEntry, DirectoryListing, EntryKind, EntryMetadata, FileSystem, FileTimestamps,
+        OpenedFile, PlatformFileIdentity,
+    };
+
+    struct FakeOpenedFile {
+        cursor: Cursor<Vec<u8>>,
+        metadata: EntryMetadata,
+    }
+
+    impl Read for FakeOpenedFile {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.cursor.read(buf)
+        }
+    }
+
+    impl OpenedFile for FakeOpenedFile {
+        fn metadata(&self) -> io::Result<EntryMetadata> {
+            Ok(self.metadata)
+        }
+    }
 
     enum FakeNode {
         File {
@@ -799,20 +1178,33 @@ mod tests {
             let state = self.state.borrow();
             if let Some(result) = state.raw_metadata.get(path.as_os_str()) {
                 return match result {
-                    Ok(kind) => Ok(EntryMetadata { kind: *kind }),
+                    Ok(kind) => Ok(EntryMetadata::simple(*kind)),
                     Err(kind) => Err((*kind).into()),
                 };
             }
-            let Some(node) = state.nodes.get(path) else {
+            let Some((index, (_, node))) = state
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, (candidate, _))| candidate.as_path() == path)
+            else {
                 return Err(ErrorKind::NotFound.into());
             };
-            let kind = match node {
-                FakeNode::File { .. } => EntryKind::File,
-                FakeNode::Directory { .. } => EntryKind::Directory,
-                FakeNode::Link => EntryKind::LinkOrReparse,
-                FakeNode::Special => EntryKind::Special,
+            let (kind, len) = match node {
+                FakeNode::File { content, .. } => (EntryKind::File, content.len() as u64),
+                FakeNode::Directory { .. } => (EntryKind::Directory, 0),
+                FakeNode::Link => (EntryKind::LinkOrReparse, 0),
+                FakeNode::Special => (EntryKind::Special, 0),
             };
-            Ok(EntryMetadata { kind })
+            Ok(EntryMetadata {
+                kind,
+                len,
+                identity: Some(PlatformFileIdentity {
+                    device: 1,
+                    inode: (index as u64) + 1,
+                }),
+                timestamps: FileTimestamps::synthetic(100, 0),
+            })
         }
 
         fn read_directory(&self, path: &Path, max_entries: usize) -> io::Result<DirectoryListing> {
@@ -878,10 +1270,15 @@ mod tests {
             }
         }
 
-        fn open_reader(&self, path: &Path) -> io::Result<Box<dyn Read>> {
+        fn open_file(&self, path: &Path) -> io::Result<Box<dyn OpenedFile>> {
             let mut state = self.state.borrow_mut();
             state.opened.push(path.to_path_buf());
-            let Some(node) = state.nodes.get(path) else {
+            let Some((index, (_, node))) = state
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, (candidate, _))| candidate.as_path() == path)
+            else {
                 return Err(ErrorKind::NotFound.into());
             };
             let FakeNode::File {
@@ -894,7 +1291,19 @@ mod tests {
             if let Some(kind) = open_error {
                 return Err((*kind).into());
             }
-            Ok(Box::new(Cursor::new(content.clone())))
+            let metadata = EntryMetadata {
+                kind: EntryKind::File,
+                len: content.len() as u64,
+                identity: Some(PlatformFileIdentity {
+                    device: 1,
+                    inode: (index as u64) + 1,
+                }),
+                timestamps: FileTimestamps::synthetic(100, 0),
+            };
+            Ok(Box::new(FakeOpenedFile {
+                cursor: Cursor::new(content.clone()),
+                metadata,
+            }))
         }
     }
 
@@ -1873,5 +2282,493 @@ mod tests {
         assert_eq!(counters.files_unsupported(), 1);
         assert!(signals.unsupported_file);
         Ok(())
+    }
+
+    mod evidence_tests {
+        use std::cell::RefCell;
+        use std::collections::{BTreeMap, VecDeque};
+        use std::error::Error;
+        use std::ffi::OsString;
+        use std::io::{self, ErrorKind, Read};
+        use std::path::{Path, PathBuf};
+        use std::rc::Rc;
+
+        use super::super::{
+            ExtractionConfig, RootError, TraversalBudget, visit_root_with_evidence_and_fs,
+            visit_root_with_fs,
+        };
+        use crate::fs::{
+            DirectoryEntry, DirectoryListing, EntryKind, EntryMetadata, FileSystem, FileTimestamps,
+            OpenedFile, PlatformFileIdentity,
+        };
+        use crate::read::{DocumentFormat, InconsistencyReason, ReadConsistency};
+
+        struct FileScript {
+            path_metadata: VecDeque<Result<EntryMetadata, ErrorKind>>,
+            handle_metadata: VecDeque<Result<EntryMetadata, ErrorKind>>,
+            chunks: VecDeque<io::Result<Vec<u8>>>,
+            open_error: Option<ErrorKind>,
+        }
+
+        struct ScriptHandle {
+            chunks: VecDeque<io::Result<Vec<u8>>>,
+            pending: Vec<u8>,
+            handle_metadata: VecDeque<Result<EntryMetadata, ErrorKind>>,
+        }
+
+        impl Read for ScriptHandle {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pending.is_empty() {
+                    let Some(step) = self.chunks.pop_front() else {
+                        return Ok(0);
+                    };
+                    self.pending = step?;
+                    if self.pending.is_empty() {
+                        return Ok(0);
+                    }
+                }
+                let take = self.pending.len().min(buf.len());
+                buf[..take].copy_from_slice(&self.pending[..take]);
+                self.pending.drain(..take);
+                Ok(take)
+            }
+        }
+
+        struct SharedHandle(Rc<RefCell<ScriptHandle>>);
+
+        impl Read for SharedHandle {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.borrow_mut().read(buf)
+            }
+        }
+
+        impl OpenedFile for SharedHandle {
+            fn metadata(&self) -> io::Result<EntryMetadata> {
+                match self.0.borrow_mut().handle_metadata.pop_front() {
+                    Some(Ok(metadata)) => Ok(metadata),
+                    Some(Err(kind)) => Err(kind.into()),
+                    None => Err(ErrorKind::Other.into()),
+                }
+            }
+        }
+
+        enum ScriptNode {
+            File(FileScript),
+            Directory(Vec<PathBuf>),
+            Link,
+        }
+
+        #[derive(Default)]
+        struct ScriptFsState {
+            nodes: BTreeMap<PathBuf, ScriptNode>,
+            opened: Vec<PathBuf>,
+        }
+
+        struct ScriptFs {
+            state: RefCell<ScriptFsState>,
+        }
+
+        impl ScriptFs {
+            fn new() -> Self {
+                Self {
+                    state: RefCell::new(ScriptFsState::default()),
+                }
+            }
+
+            fn add_dir(&mut self, path: &str, children: &[&str]) {
+                self.state.get_mut().nodes.insert(
+                    PathBuf::from(path),
+                    ScriptNode::Directory(children.iter().map(PathBuf::from).collect()),
+                );
+            }
+
+            fn add_link(&mut self, path: &str) {
+                self.state
+                    .get_mut()
+                    .nodes
+                    .insert(PathBuf::from(path), ScriptNode::Link);
+            }
+
+            fn add_stable_file(&mut self, path: &str, inode: Option<u64>, bytes: &[u8]) {
+                let meta = file_meta(bytes.len() as u64, inode, 100);
+                self.state.get_mut().nodes.insert(
+                    PathBuf::from(path),
+                    ScriptNode::File(FileScript {
+                        path_metadata: VecDeque::from([Ok(meta), Ok(meta)]),
+                        handle_metadata: VecDeque::from([Ok(meta), Ok(meta)]),
+                        chunks: VecDeque::from([Ok(bytes.to_vec())]),
+                        open_error: None,
+                    }),
+                );
+            }
+
+            fn add_scripted_file(&mut self, path: &str, script: FileScript) {
+                self.state
+                    .get_mut()
+                    .nodes
+                    .insert(PathBuf::from(path), ScriptNode::File(script));
+            }
+
+            fn opened(&self) -> Vec<PathBuf> {
+                self.state.borrow().opened.clone()
+            }
+        }
+
+        fn file_meta(len: u64, inode: Option<u64>, secs: i64) -> EntryMetadata {
+            EntryMetadata {
+                kind: EntryKind::File,
+                len,
+                identity: inode.map(|inode| PlatformFileIdentity { device: 3, inode }),
+                timestamps: FileTimestamps::synthetic(secs, 0),
+            }
+        }
+
+        impl FileSystem for ScriptFs {
+            fn symlink_metadata(&self, path: &Path) -> io::Result<EntryMetadata> {
+                let mut state = self.state.borrow_mut();
+                match state.nodes.get_mut(path) {
+                    Some(ScriptNode::File(script)) => match script.path_metadata.pop_front() {
+                        Some(Ok(meta)) => Ok(meta),
+                        Some(Err(kind)) => Err(kind.into()),
+                        None => Err(ErrorKind::NotFound.into()),
+                    },
+                    Some(ScriptNode::Directory(_)) => {
+                        Ok(EntryMetadata::simple(EntryKind::Directory))
+                    }
+                    Some(ScriptNode::Link) => Ok(EntryMetadata::simple(EntryKind::LinkOrReparse)),
+                    None => Err(ErrorKind::NotFound.into()),
+                }
+            }
+
+            fn read_directory(
+                &self,
+                path: &Path,
+                max_entries: usize,
+            ) -> io::Result<DirectoryListing> {
+                let state = self.state.borrow();
+                let Some(ScriptNode::Directory(children)) = state.nodes.get(path) else {
+                    return Err(ErrorKind::NotADirectory.into());
+                };
+                let mut entries = Vec::new();
+                let mut over_limit = false;
+                for child in children {
+                    if entries.len() < max_entries {
+                        entries.push(DirectoryEntry {
+                            name: child.file_name().map(OsString::from).unwrap_or_default(),
+                            path: child.clone(),
+                        });
+                    } else {
+                        over_limit = true;
+                        break;
+                    }
+                }
+                Ok(DirectoryListing {
+                    entries,
+                    over_limit,
+                    terminal_error: None,
+                })
+            }
+
+            fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+                if self.state.borrow().nodes.contains_key(path) {
+                    Ok(path.to_path_buf())
+                } else {
+                    Err(ErrorKind::NotFound.into())
+                }
+            }
+
+            fn open_file(&self, path: &Path) -> io::Result<Box<dyn OpenedFile>> {
+                let mut state = self.state.borrow_mut();
+                state.opened.push(path.to_path_buf());
+                let Some(ScriptNode::File(script)) = state.nodes.get_mut(path) else {
+                    return Err(ErrorKind::PermissionDenied.into());
+                };
+                if let Some(kind) = script.open_error {
+                    return Err(kind.into());
+                }
+                let handle = Rc::new(RefCell::new(ScriptHandle {
+                    chunks: core::mem::take(&mut script.chunks),
+                    pending: Vec::new(),
+                    handle_metadata: core::mem::take(&mut script.handle_metadata),
+                }));
+                Ok(Box::new(SharedHandle(handle)))
+            }
+        }
+
+        #[test]
+        fn t12_1_evidence_traversal_continues_siblings_opens_once_and_hides_paths_and_digests()
+        -> Result<(), Box<dyn Error>> {
+            let mut fs = ScriptFs::new();
+            fs.add_dir(
+                "SYNTH_PARENT/root",
+                &[
+                    "SYNTH_PARENT/root/1_drift.txt",
+                    "SYNTH_PARENT/root/2_premature.txt",
+                    "SYNTH_PARENT/root/3_io_err.txt",
+                    "SYNTH_PARENT/root/4_link.txt",
+                    "SYNTH_PARENT/root/5_skip.bin",
+                    "SYNTH_PARENT/root/6_invalid.txt",
+                    "SYNTH_PARENT/root/sub",
+                ],
+            );
+            fs.add_dir("SYNTH_PARENT/root/sub", &["SYNTH_PARENT/root/sub/7_ok.md"]);
+            fs.add_link("SYNTH_PARENT/root/4_link.txt");
+            fs.add_stable_file("SYNTH_PARENT/root/5_skip.bin", Some(50), b"ignored");
+            fs.add_stable_file("SYNTH_PARENT/root/6_invalid.txt", Some(60), &[0xFF]);
+            fs.add_stable_file("SYNTH_PARENT/root/sub/7_ok.md", Some(70), b"a\r\nb\r\n");
+
+            // 1_drift.txt: post-read path identity changes.
+            let m1 = file_meta(4, Some(10), 100);
+            let m1_swapped = file_meta(4, Some(11), 100);
+            fs.add_scripted_file(
+                "SYNTH_PARENT/root/1_drift.txt",
+                FileScript {
+                    path_metadata: VecDeque::from([Ok(m1), Ok(m1_swapped)]),
+                    handle_metadata: VecDeque::from([Ok(m1), Ok(m1)]),
+                    chunks: VecDeque::from([Ok(b"aaaa".to_vec())]),
+                    open_error: None,
+                },
+            );
+
+            // 2_premature.txt: metadata says 8 bytes, handle yields 3 then EOF.
+            let m2 = file_meta(8, Some(20), 100);
+            fs.add_scripted_file(
+                "SYNTH_PARENT/root/2_premature.txt",
+                FileScript {
+                    path_metadata: VecDeque::from([Ok(m2), Ok(m2)]),
+                    handle_metadata: VecDeque::from([Ok(m2), Ok(m2)]),
+                    chunks: VecDeque::from([Ok(b"abc".to_vec())]),
+                    open_error: None,
+                },
+            );
+
+            // 3_io_err.txt: read error after 2 bytes.
+            let m3 = file_meta(4, Some(30), 100);
+            fs.add_scripted_file(
+                "SYNTH_PARENT/root/3_io_err.txt",
+                FileScript {
+                    path_metadata: VecDeque::from([Ok(m3)]),
+                    handle_metadata: VecDeque::from([Ok(m3)]),
+                    chunks: VecDeque::from([
+                        Ok(b"ab".to_vec()),
+                        Err(ErrorKind::PermissionDenied.into()),
+                    ]),
+                    open_error: None,
+                },
+            );
+
+            let mut records = Vec::new();
+            let summary = visit_root_with_evidence_and_fs(
+                &fs,
+                Path::new("SYNTH_PARENT/root"),
+                ExtractionConfig::default(),
+                TraversalBudget::default(),
+                |visit| {
+                    let debug = format!("{visit:?}");
+                    assert!(!debug.contains("SYNTH_PARENT"));
+                    assert!(!debug.contains("1_drift.txt"));
+                    assert!(!debug.contains("7_ok.md"));
+                    assert!(!debug.contains("58055bdc"));
+                    assert!(!debug.contains("a8100ae6"));
+                    records.push((
+                        visit.relative_path().to_path_buf(),
+                        visit.format(),
+                        visit.bytes_read(),
+                        visit.read_consistency(),
+                        visit.sha256().is_some(),
+                        visit.outcome().is_complete(),
+                    ));
+                    drop(visit);
+                },
+            )?;
+
+            assert_eq!(
+                records,
+                vec![
+                    (
+                        PathBuf::from("1_drift.txt"),
+                        Some(DocumentFormat::Text),
+                        4,
+                        ReadConsistency::Inconsistent(InconsistencyReason::IdentityChanged),
+                        false,
+                        false,
+                    ),
+                    (
+                        PathBuf::from("2_premature.txt"),
+                        Some(DocumentFormat::Text),
+                        3,
+                        ReadConsistency::Inconsistent(InconsistencyReason::LengthMismatch),
+                        false,
+                        false,
+                    ),
+                    (
+                        PathBuf::from("3_io_err.txt"),
+                        Some(DocumentFormat::Text),
+                        2,
+                        ReadConsistency::IoError(ErrorKind::PermissionDenied),
+                        false,
+                        false,
+                    ),
+                    (
+                        PathBuf::from("5_skip.bin"),
+                        None,
+                        0,
+                        ReadConsistency::NotRead,
+                        false,
+                        false,
+                    ),
+                    (
+                        PathBuf::from("6_invalid.txt"),
+                        Some(DocumentFormat::Text),
+                        1,
+                        ReadConsistency::Consistent,
+                        true,
+                        false,
+                    ),
+                    (
+                        PathBuf::from("sub").join("7_ok.md"),
+                        Some(DocumentFormat::Markdown),
+                        6,
+                        ReadConsistency::Consistent,
+                        true,
+                        true,
+                    ),
+                ]
+            );
+            // Each supported regular file opened exactly once; link and .bin never opened.
+            assert_eq!(
+                fs.opened(),
+                vec![
+                    PathBuf::from("SYNTH_PARENT/root/1_drift.txt"),
+                    PathBuf::from("SYNTH_PARENT/root/2_premature.txt"),
+                    PathBuf::from("SYNTH_PARENT/root/3_io_err.txt"),
+                    PathBuf::from("SYNTH_PARENT/root/6_invalid.txt"),
+                    PathBuf::from("SYNTH_PARENT/root/sub/7_ok.md"),
+                ]
+            );
+            assert_eq!(summary.consistent_files(), 2);
+            assert_eq!(summary.inconsistent_files(), 2);
+            assert_eq!(summary.unavailable_evidence_files(), 0);
+            assert_eq!(summary.counters().skipped_symlinks(), 1);
+            assert!(summary.signals().rejected_link);
+            assert!(summary.signals().unsupported_file);
+            assert!(summary.signals().unreadable_file);
+            assert!(summary.is_incomplete());
+            Ok(())
+        }
+
+        #[test]
+        fn t12_1_evidence_traversal_reports_unavailable_identity_and_preserves_legacy_visit()
+        -> Result<(), Box<dyn Error>> {
+            let mut evidence_fs = ScriptFs::new();
+            evidence_fs.add_dir("root", &["root/a.txt"]);
+            evidence_fs.add_stable_file("root/a.txt", None, b"hello");
+
+            let mut seen = Vec::new();
+            let summary = visit_root_with_evidence_and_fs(
+                &evidence_fs,
+                Path::new("root"),
+                ExtractionConfig::default(),
+                TraversalBudget::default(),
+                |visit| {
+                    seen.push((
+                        visit.relative_path().to_path_buf(),
+                        visit.read_consistency(),
+                        visit.sha256(),
+                        visit.outcome().text().map(str::to_owned),
+                    ));
+                },
+            )?;
+            assert_eq!(
+                seen,
+                vec![(
+                    PathBuf::from("a.txt"),
+                    ReadConsistency::PlatformIdentityUnavailable,
+                    None,
+                    Some(String::from("hello")),
+                )]
+            );
+            assert_eq!(summary.consistent_files(), 0);
+            assert_eq!(summary.inconsistent_files(), 0);
+            assert_eq!(summary.unavailable_evidence_files(), 1);
+            assert!(summary.signals().is_complete());
+            assert!(summary.is_incomplete());
+
+            // Legacy visit_root succeeds with complete signals on the same platform-identity-less FS.
+            let mut legacy_fs = ScriptFs::new();
+            legacy_fs.add_dir("root", &["root/a.txt"]);
+            legacy_fs.add_stable_file("root/a.txt", None, b"hello");
+            let mut legacy_outcomes = Vec::new();
+            let (counters, signals) = visit_root_with_fs(
+                &legacy_fs,
+                Path::new("root"),
+                ExtractionConfig::default(),
+                TraversalBudget::default(),
+                |outcome| legacy_outcomes.push(outcome),
+            )?;
+            assert_eq!(legacy_outcomes.len(), 1);
+            assert_eq!(legacy_outcomes[0].text(), Some("hello"));
+            assert_eq!(counters.files_analyzed(), 1);
+            assert!(signals.is_complete());
+
+            // Single-file root exposes only basename, never parent directory, and honors RootError.
+            let mut single_fs = ScriptFs::new();
+            single_fs.add_stable_file("SYNTH_SECRET_PARENT/single.json", Some(99), b"{\"x\":");
+            let mut single_rel = Vec::new();
+            let single_summary = visit_root_with_evidence_and_fs(
+                &single_fs,
+                Path::new("SYNTH_SECRET_PARENT/single.json"),
+                ExtractionConfig::default(),
+                TraversalBudget::default(),
+                |visit| {
+                    single_rel.push((
+                        visit.relative_path().to_path_buf(),
+                        visit.format(),
+                        visit.read_consistency(),
+                        visit.sha256().is_some(),
+                    ));
+                },
+            )?;
+            assert_eq!(
+                single_rel,
+                vec![(
+                    PathBuf::from("single.json"),
+                    Some(DocumentFormat::Json),
+                    ReadConsistency::Consistent,
+                    true,
+                )]
+            );
+            assert!(single_summary.is_complete());
+
+            let mut link_root_fs = ScriptFs::new();
+            link_root_fs.add_link("link_root");
+            let err = visit_root_with_evidence_and_fs(
+                &link_root_fs,
+                Path::new("link_root"),
+                ExtractionConfig::default(),
+                TraversalBudget::default(),
+                |_| {},
+            );
+            assert_eq!(err, Err(RootError::RejectedLink));
+
+            let mut bad_single = ScriptFs::new();
+            bad_single.add_stable_file("SYNTH_SECRET_PARENT/a.txt", Some(1), b"a");
+            let mut called = false;
+            let zero_budget = visit_root_with_evidence_and_fs(
+                &bad_single,
+                Path::new("SYNTH_SECRET_PARENT/a.txt"),
+                ExtractionConfig::default(),
+                TraversalBudget::default().with_max_files(0),
+                |_| called = true,
+            )?;
+            assert!(!called);
+            assert!(zero_budget.signals().max_files_exceeded);
+            assert_eq!(
+                bad_single.opened(),
+                Vec::<PathBuf>::new(),
+                "max_files=0 must not open single file root"
+            );
+            Ok(())
+        }
     }
 }
