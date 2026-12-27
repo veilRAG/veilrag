@@ -63,7 +63,7 @@ pub use read::{
     DocumentEvidence, DocumentFormat, ExtractionConfig, ExtractionOutcome, InconsistencyReason,
     ReadConsistency, StructuredFormat, UnreadableReason, extract_reader,
 };
-pub use text::{StructuredError, StructuredLimit, StructuredSegment, parse_structured};
+pub use text::{StructuredError, StructuredLimit, StructuredSegment, parse_structured, rewrite};
 pub use traverse::{
     DocumentVisit, EvidenceTraversalSummary, IncompletenessSignals, RelativeDocumentPath,
     RootError, TraversalBudget, TraversalCounters, TraversalReport, traverse_root, visit_root,

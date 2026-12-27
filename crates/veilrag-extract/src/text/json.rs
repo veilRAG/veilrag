@@ -1,5 +1,6 @@
 use crate::text::{
     InputEnd, LimitKind, ParseError, ParseLimits, ParseResult, SegmentKind, SegmentSink,
+    StructureEvent,
 };
 
 const ESCAPE_CHECKPOINT_BYTES: usize = 32;
@@ -49,7 +50,9 @@ pub(crate) fn parse<S: SegmentSink + ?Sized>(
     limits: ParseLimits,
     sink: &mut S,
 ) -> ParseResult {
-    let position = usize::from(source.starts_with('\u{FEFF}')) * '\u{FEFF}'.len_utf8();
+    let has_bom = source.starts_with('\u{FEFF}');
+    sink.structure(StructureEvent::Bom(has_bom))?;
+    let position = usize::from(has_bom) * '\u{FEFF}'.len_utf8();
     Parser {
         source,
         input_end,
@@ -91,6 +94,7 @@ impl<S: SegmentSink + ?Sized> Parser<'_, '_, S> {
                 Frame::Array(ArrayState::FirstValueOrEnd) => {
                     self.skip_whitespace();
                     if self.consume_closer(b']')? {
+                        self.sink.structure(StructureEvent::JsonCloseArray)?;
                         let _ = self.stack.pop();
                     } else {
                         self.set_last(Frame::Array(ArrayState::CommaOrEnd))?;
@@ -107,6 +111,7 @@ impl<S: SegmentSink + ?Sized> Parser<'_, '_, S> {
                 Frame::Object(ObjectState::FirstKeyOrEnd) => {
                     self.skip_whitespace();
                     if self.consume_closer(b'}')? {
+                        self.sink.structure(StructureEvent::JsonCloseObject)?;
                         let _ = self.stack.pop();
                     } else {
                         self.parse_key()?;
@@ -133,9 +138,9 @@ impl<S: SegmentSink + ?Sized> Parser<'_, '_, S> {
             b'[' => self.open(Frame::Array(ArrayState::FirstValueOrEnd)),
             b'{' => self.open(Frame::Object(ObjectState::FirstKeyOrEnd)),
             b'"' => self.parse_string_value(context),
-            b't' => self.parse_literal(context, b"true"),
-            b'f' => self.parse_literal(context, b"false"),
-            b'n' => self.parse_literal(context, b"null"),
+            b't' => self.parse_literal(context, b"true", StructureEvent::JsonLiteralTrue),
+            b'f' => self.parse_literal(context, b"false", StructureEvent::JsonLiteralFalse),
+            b'n' => self.parse_literal(context, b"null", StructureEvent::JsonLiteralNull),
             b'-' | b'0'..=b'9' => self.parse_number(context),
             _ => Err(ParseError::Syntax),
         }
@@ -150,7 +155,11 @@ impl<S: SegmentSink + ?Sized> Parser<'_, '_, S> {
             .map_err(|_| ParseError::Limit(LimitKind::Allocation))?;
         self.position += 1;
         self.stack.push(frame);
-        Ok(())
+        let event = match frame {
+            Frame::Array(_) => StructureEvent::JsonOpenArray,
+            Frame::Object(_) => StructureEvent::JsonOpenObject,
+        };
+        self.sink.structure(event)
     }
 
     fn parse_key(&mut self) -> ParseResult {
@@ -190,7 +199,12 @@ impl<S: SegmentSink + ?Sized> Parser<'_, '_, S> {
         self.sink.end(end)
     }
 
-    fn parse_literal(&mut self, context: ValueContext, literal: &[u8]) -> ParseResult {
+    fn parse_literal(
+        &mut self,
+        context: ValueContext,
+        literal: &[u8],
+        event: StructureEvent,
+    ) -> ParseResult {
         let start = self.position;
         for (offset, expected) in literal.iter().enumerate() {
             let position = start + offset;
@@ -201,7 +215,8 @@ impl<S: SegmentSink + ?Sized> Parser<'_, '_, S> {
             }
         }
         self.position = start + literal.len();
-        self.confirm_scalar_boundary(context)
+        self.confirm_scalar_boundary(context)?;
+        self.sink.structure(event)
     }
 
     fn confirm_scalar_boundary(&mut self, context: ValueContext) -> ParseResult {
@@ -230,6 +245,7 @@ impl<S: SegmentSink + ?Sized> Parser<'_, '_, S> {
         match self.byte(self.position) {
             Some(b']') => {
                 self.position += 1;
+                self.sink.structure(StructureEvent::JsonCloseArray)?;
                 let _ = self.stack.pop();
                 Ok(())
             }
@@ -247,6 +263,7 @@ impl<S: SegmentSink + ?Sized> Parser<'_, '_, S> {
         match self.byte(self.position) {
             Some(b'}') => {
                 self.position += 1;
+                self.sink.structure(StructureEvent::JsonCloseObject)?;
                 let _ = self.stack.pop();
                 Ok(())
             }

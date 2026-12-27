@@ -6,6 +6,7 @@ use crate::read::StructuredFormat;
 pub(crate) mod csv;
 pub(crate) mod dotenv;
 pub(crate) mod json;
+pub mod rewrite;
 mod segment;
 #[cfg(test)]
 mod t08_parser_tests;
@@ -24,7 +25,56 @@ pub(crate) enum SegmentKind {
     JsonKey,
     JsonString,
     JsonNumber,
+    DotenvKey,
     DotenvValue,
+    DotenvComment,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CsvTerminator {
+    Comma,
+    Lf,
+    CrLf,
+    Eof,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LineEnding {
+    Lf,
+    CrLf,
+    Eof,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DotenvQuoting {
+    Empty,
+    Unquoted,
+    Single,
+    Double,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StructureEvent {
+    Bom(bool),
+    CsvCell {
+        quoted: bool,
+        terminator: CsvTerminator,
+    },
+    JsonOpenArray,
+    JsonCloseArray,
+    JsonOpenObject,
+    JsonCloseObject,
+    JsonLiteralTrue,
+    JsonLiteralFalse,
+    JsonLiteralNull,
+    DotenvBlankLine(LineEnding),
+    DotenvCommentLine(LineEnding),
+    DotenvAssignment {
+        exported: bool,
+        quoting: DotenvQuoting,
+        inline_comment: bool,
+        ending: LineEnding,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,6 +132,9 @@ pub(crate) trait SegmentSink {
     fn borrowed(&mut self, source: Range<usize>) -> ParseResult;
     fn decoded(&mut self, scalar: char, source: Range<usize>) -> ParseResult;
     fn end(&mut self, end: usize) -> ParseResult;
+    fn structure(&mut self, _event: StructureEvent) -> ParseResult {
+        Ok(())
+    }
 }
 
 /// Privacy-safe structured parsing failure category.

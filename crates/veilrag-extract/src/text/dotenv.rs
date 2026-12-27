@@ -5,7 +5,16 @@
 //! whitespace around `=` are syntax and are excluded from mapped value content.
 //! Expansion and command execution are intentionally not implemented.
 
-use super::{InputEnd, LimitKind, ParseError, ParseLimits, ParseResult, SegmentKind, SegmentSink};
+use super::{
+    DotenvQuoting, InputEnd, LimitKind, LineEnding, ParseError, ParseLimits, ParseResult,
+    SegmentKind, SegmentSink, StructureEvent,
+};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DotenvMode {
+    ValuesOnly,
+    AllFields,
+}
 
 /// Scans a dotenv document and emits each assignment value as `DotenvValue`.
 pub(crate) fn parse<S: SegmentSink + ?Sized>(
@@ -14,9 +23,30 @@ pub(crate) fn parse<S: SegmentSink + ?Sized>(
     limits: ParseLimits,
     sink: &mut S,
 ) -> ParseResult {
+    parse_with_mode(source, input_end, limits, DotenvMode::ValuesOnly, sink)
+}
+
+/// Scans a dotenv document and emits keys, values and comments in source order.
+pub(crate) fn parse_all_fields<S: SegmentSink + ?Sized>(
+    source: &str,
+    input_end: InputEnd,
+    limits: ParseLimits,
+    sink: &mut S,
+) -> ParseResult {
+    parse_with_mode(source, input_end, limits, DotenvMode::AllFields, sink)
+}
+
+fn parse_with_mode<S: SegmentSink + ?Sized>(
+    source: &str,
+    input_end: InputEnd,
+    limits: ParseLimits,
+    mode: DotenvMode,
+    sink: &mut S,
+) -> ParseResult {
     let mut parser = DotenvParser {
         input_end,
         limits,
+        mode,
         sink,
         segments: 0,
     };
@@ -26,6 +56,7 @@ pub(crate) fn parse<S: SegmentSink + ?Sized>(
 struct DotenvParser<'a, S: SegmentSink + ?Sized> {
     input_end: InputEnd,
     limits: ParseLimits,
+    mode: DotenvMode,
     sink: &'a mut S,
     segments: usize,
 }
@@ -50,51 +81,82 @@ fn is_ident_continue(byte: u8) -> bool {
 impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
     fn parse_document(&mut self, bytes: &[u8]) -> ParseResult {
         let len = bytes.len();
-        let mut pos = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            3
-        } else {
-            0
-        };
+        let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+        self.sink.structure(StructureEvent::Bom(has_bom))?;
+        let mut pos = if has_bom { 3 } else { 0 };
 
         'lines: loop {
             if pos >= len {
                 return self.end_of_input();
             }
 
+            let line_start = pos;
             while pos < len && is_horizontal_whitespace(bytes[pos]) {
                 pos += 1;
             }
             if pos >= len {
-                return self.end_of_input();
+                self.end_of_input()?;
+                if pos > line_start {
+                    self.sink
+                        .structure(StructureEvent::DotenvBlankLine(LineEnding::Eof))?;
+                }
+                return Ok(());
             }
 
             if bytes[pos] == b'\n' {
+                self.sink
+                    .structure(StructureEvent::DotenvBlankLine(LineEnding::Lf))?;
                 pos += 1;
                 continue 'lines;
             }
             if bytes[pos] == b'\r' {
                 pos = self.crlf_end(bytes, pos)?;
+                self.sink
+                    .structure(StructureEvent::DotenvBlankLine(LineEnding::CrLf))?;
                 continue 'lines;
             }
 
             if bytes[pos] == b'#' {
-                let mut i = pos + 1;
+                let comment_start = pos + 1;
+                let mut i = comment_start;
                 loop {
                     if i >= len {
-                        return self.end_of_input();
+                        self.end_of_input()?;
+                        if self.mode == DotenvMode::AllFields {
+                            self.emit_simple_segment(
+                                SegmentKind::DotenvComment,
+                                comment_start,
+                                len,
+                            )?;
+                        }
+                        self.sink
+                            .structure(StructureEvent::DotenvCommentLine(LineEnding::Eof))?;
+                        return Ok(());
                     }
                     if bytes[i] == b'\n' {
+                        if self.mode == DotenvMode::AllFields {
+                            self.emit_simple_segment(SegmentKind::DotenvComment, comment_start, i)?;
+                        }
+                        self.sink
+                            .structure(StructureEvent::DotenvCommentLine(LineEnding::Lf))?;
                         pos = i + 1;
                         continue 'lines;
                     }
                     if bytes[i] == b'\r' {
-                        pos = self.crlf_end(bytes, i)?;
+                        let next = self.crlf_end(bytes, i)?;
+                        if self.mode == DotenvMode::AllFields {
+                            self.emit_simple_segment(SegmentKind::DotenvComment, comment_start, i)?;
+                        }
+                        self.sink
+                            .structure(StructureEvent::DotenvCommentLine(LineEnding::CrLf))?;
+                        pos = next;
                         continue 'lines;
                     }
                     i += 1;
                 }
             }
 
+            let mut exported = false;
             if bytes[pos..].starts_with(b"export")
                 && pos + 6 < len
                 && is_horizontal_whitespace(bytes[pos + 6])
@@ -110,16 +172,19 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                 // when the next non-whitespace byte is not `=`.
                 if bytes[next] != b'=' {
                     pos = next;
+                    exported = true;
                 }
             }
 
             if !is_ident_start(bytes[pos]) {
                 return Err(ParseError::Syntax);
             }
+            let key_start = pos;
             pos += 1;
             while pos < len && is_ident_continue(bytes[pos]) {
                 pos += 1;
             }
+            let key_end = pos;
             while pos < len && is_horizontal_whitespace(bytes[pos]) {
                 pos += 1;
             }
@@ -134,12 +199,22 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                 pos += 1;
             }
 
+            if self.mode == DotenvMode::AllFields {
+                self.emit_simple_segment(SegmentKind::DotenvKey, key_start, key_end)?;
+            }
+
             if pos >= len {
                 return match self.input_end {
                     InputEnd::Truncated => Err(ParseError::Limit(LimitKind::FileBytes)),
                     InputEnd::Eof => {
                         self.begin_segment(SegmentKind::DotenvValue, pos)?;
-                        self.sink.end(pos)
+                        self.sink.end(pos)?;
+                        self.sink.structure(StructureEvent::DotenvAssignment {
+                            exported,
+                            quoting: DotenvQuoting::Empty,
+                            inline_comment: false,
+                            ending: LineEnding::Eof,
+                        })
                     }
                 };
             }
@@ -148,6 +223,12 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
             if first == b'\n' {
                 self.begin_segment(SegmentKind::DotenvValue, pos)?;
                 self.sink.end(pos)?;
+                self.sink.structure(StructureEvent::DotenvAssignment {
+                    exported,
+                    quoting: DotenvQuoting::Empty,
+                    inline_comment: false,
+                    ending: LineEnding::Lf,
+                })?;
                 pos += 1;
                 continue 'lines;
             }
@@ -155,14 +236,20 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                 let next = self.crlf_end(bytes, pos)?;
                 self.begin_segment(SegmentKind::DotenvValue, pos)?;
                 self.sink.end(pos)?;
+                self.sink.structure(StructureEvent::DotenvAssignment {
+                    exported,
+                    quoting: DotenvQuoting::Empty,
+                    inline_comment: false,
+                    ending: LineEnding::CrLf,
+                })?;
                 pos = next;
                 continue 'lines;
             }
 
             let outcome = if first == b'"' || first == b'\'' {
-                self.parse_quoted_value(bytes, pos, first)?
+                self.parse_quoted_value(bytes, pos, first, exported)?
             } else {
-                self.parse_unquoted_value(bytes, pos)?
+                self.parse_unquoted_value(bytes, pos, exported)?
             };
             match outcome {
                 LineOutcome::NextLine(next) => pos = next,
@@ -176,9 +263,15 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
         bytes: &[u8],
         quote_pos: usize,
         quote: u8,
+        exported: bool,
     ) -> Result<LineOutcome, ParseError> {
         let len = bytes.len();
         let content_start = quote_pos + 1;
+        let quoting = if quote == b'\'' {
+            DotenvQuoting::Single
+        } else {
+            DotenvQuoting::Double
+        };
         self.begin_segment(SegmentKind::DotenvValue, content_start)?;
 
         let mut i = content_start;
@@ -201,7 +294,7 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                     if run_start < value_end {
                         self.sink.borrowed(run_start..value_end)?;
                     }
-                    return self.finish_quoted_tail(bytes, value_end, i + 1);
+                    return self.finish_quoted_tail(bytes, value_end, i + 1, exported, quoting);
                 }
                 if byte == b'\n' {
                     return Err(ParseError::Syntax);
@@ -220,7 +313,7 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                 if run_start < value_end {
                     self.sink.borrowed(run_start..value_end)?;
                 }
-                return self.finish_quoted_tail(bytes, value_end, i + 1);
+                return self.finish_quoted_tail(bytes, value_end, i + 1, exported, quoting);
             }
             if byte == b'\\' {
                 if i + 1 >= len {
@@ -264,6 +357,8 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
         bytes: &[u8],
         value_end: usize,
         after_quote: usize,
+        exported: bool,
+        quoting: DotenvQuoting,
     ) -> Result<LineOutcome, ParseError> {
         let len = bytes.len();
         let mut j = after_quote;
@@ -275,30 +370,68 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                 InputEnd::Truncated => Err(ParseError::Limit(LimitKind::FileBytes)),
                 InputEnd::Eof => {
                     self.sink.end(value_end)?;
+                    self.sink.structure(StructureEvent::DotenvAssignment {
+                        exported,
+                        quoting,
+                        inline_comment: false,
+                        ending: LineEnding::Eof,
+                    })?;
                     Ok(LineOutcome::Finished)
                 }
             };
         }
 
         if bytes[j] == b'#' {
-            let mut k = j + 1;
+            let comment_start = j + 1;
+            let mut k = comment_start;
             loop {
                 if k >= len {
                     return match self.input_end {
                         InputEnd::Truncated => Err(ParseError::Limit(LimitKind::FileBytes)),
                         InputEnd::Eof => {
                             self.sink.end(value_end)?;
+                            if self.mode == DotenvMode::AllFields {
+                                self.emit_simple_segment(
+                                    SegmentKind::DotenvComment,
+                                    comment_start,
+                                    len,
+                                )?;
+                            }
+                            self.sink.structure(StructureEvent::DotenvAssignment {
+                                exported,
+                                quoting,
+                                inline_comment: true,
+                                ending: LineEnding::Eof,
+                            })?;
                             Ok(LineOutcome::Finished)
                         }
                     };
                 }
                 if bytes[k] == b'\n' {
                     self.sink.end(value_end)?;
+                    if self.mode == DotenvMode::AllFields {
+                        self.emit_simple_segment(SegmentKind::DotenvComment, comment_start, k)?;
+                    }
+                    self.sink.structure(StructureEvent::DotenvAssignment {
+                        exported,
+                        quoting,
+                        inline_comment: true,
+                        ending: LineEnding::Lf,
+                    })?;
                     return Ok(LineOutcome::NextLine(k + 1));
                 }
                 if bytes[k] == b'\r' {
                     let next = self.crlf_end(bytes, k)?;
                     self.sink.end(value_end)?;
+                    if self.mode == DotenvMode::AllFields {
+                        self.emit_simple_segment(SegmentKind::DotenvComment, comment_start, k)?;
+                    }
+                    self.sink.structure(StructureEvent::DotenvAssignment {
+                        exported,
+                        quoting,
+                        inline_comment: true,
+                        ending: LineEnding::CrLf,
+                    })?;
                     return Ok(LineOutcome::NextLine(next));
                 }
                 k += 1;
@@ -307,11 +440,23 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
 
         if bytes[j] == b'\n' {
             self.sink.end(value_end)?;
+            self.sink.structure(StructureEvent::DotenvAssignment {
+                exported,
+                quoting,
+                inline_comment: false,
+                ending: LineEnding::Lf,
+            })?;
             return Ok(LineOutcome::NextLine(j + 1));
         }
         if bytes[j] == b'\r' {
             let next = self.crlf_end(bytes, j)?;
             self.sink.end(value_end)?;
+            self.sink.structure(StructureEvent::DotenvAssignment {
+                exported,
+                quoting,
+                inline_comment: false,
+                ending: LineEnding::CrLf,
+            })?;
             return Ok(LineOutcome::NextLine(next));
         }
         Err(ParseError::Syntax)
@@ -321,6 +466,7 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
         &mut self,
         bytes: &[u8],
         start: usize,
+        exported: bool,
     ) -> Result<LineOutcome, ParseError> {
         let len = bytes.len();
         self.begin_segment(SegmentKind::DotenvValue, start)?;
@@ -333,6 +479,12 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
                     InputEnd::Truncated => Err(ParseError::Limit(LimitKind::FileBytes)),
                     InputEnd::Eof => {
                         self.commit_value(start, value_end)?;
+                        self.sink.structure(StructureEvent::DotenvAssignment {
+                            exported,
+                            quoting: DotenvQuoting::Unquoted,
+                            inline_comment: false,
+                            ending: LineEnding::Eof,
+                        })?;
                         Ok(LineOutcome::Finished)
                     }
                 };
@@ -341,33 +493,77 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
             let byte = bytes[i];
             if byte == b'\n' {
                 self.commit_value(start, value_end)?;
+                self.sink.structure(StructureEvent::DotenvAssignment {
+                    exported,
+                    quoting: DotenvQuoting::Unquoted,
+                    inline_comment: false,
+                    ending: LineEnding::Lf,
+                })?;
                 return Ok(LineOutcome::NextLine(i + 1));
             }
             if byte == b'\r' {
                 let next = self.crlf_end(bytes, i)?;
                 self.commit_value(start, value_end)?;
+                self.sink.structure(StructureEvent::DotenvAssignment {
+                    exported,
+                    quoting: DotenvQuoting::Unquoted,
+                    inline_comment: false,
+                    ending: LineEnding::CrLf,
+                })?;
                 return Ok(LineOutcome::NextLine(next));
             }
 
             if byte == b'#' && (i == start || is_horizontal_whitespace(bytes[i - 1])) {
-                let mut j = i + 1;
+                let comment_start = i + 1;
+                let mut j = comment_start;
                 loop {
                     if j >= len {
                         return match self.input_end {
                             InputEnd::Truncated => Err(ParseError::Limit(LimitKind::FileBytes)),
                             InputEnd::Eof => {
                                 self.commit_value(start, value_end)?;
+                                if self.mode == DotenvMode::AllFields {
+                                    self.emit_simple_segment(
+                                        SegmentKind::DotenvComment,
+                                        comment_start,
+                                        len,
+                                    )?;
+                                }
+                                self.sink.structure(StructureEvent::DotenvAssignment {
+                                    exported,
+                                    quoting: DotenvQuoting::Unquoted,
+                                    inline_comment: true,
+                                    ending: LineEnding::Eof,
+                                })?;
                                 Ok(LineOutcome::Finished)
                             }
                         };
                     }
                     if bytes[j] == b'\n' {
                         self.commit_value(start, value_end)?;
+                        if self.mode == DotenvMode::AllFields {
+                            self.emit_simple_segment(SegmentKind::DotenvComment, comment_start, j)?;
+                        }
+                        self.sink.structure(StructureEvent::DotenvAssignment {
+                            exported,
+                            quoting: DotenvQuoting::Unquoted,
+                            inline_comment: true,
+                            ending: LineEnding::Lf,
+                        })?;
                         return Ok(LineOutcome::NextLine(j + 1));
                     }
                     if bytes[j] == b'\r' {
                         let next = self.crlf_end(bytes, j)?;
                         self.commit_value(start, value_end)?;
+                        if self.mode == DotenvMode::AllFields {
+                            self.emit_simple_segment(SegmentKind::DotenvComment, comment_start, j)?;
+                        }
+                        self.sink.structure(StructureEvent::DotenvAssignment {
+                            exported,
+                            quoting: DotenvQuoting::Unquoted,
+                            inline_comment: true,
+                            ending: LineEnding::CrLf,
+                        })?;
                         return Ok(LineOutcome::NextLine(next));
                     }
                     j += 1;
@@ -381,6 +577,15 @@ impl<S: SegmentSink + ?Sized> DotenvParser<'_, S> {
             }
             i += 1;
         }
+    }
+
+    fn emit_simple_segment(&mut self, kind: SegmentKind, start: usize, end: usize) -> ParseResult {
+        self.begin_segment(kind, start)?;
+        self.check_decoded_len(end.saturating_sub(start))?;
+        if start < end {
+            self.sink.borrowed(start..end)?;
+        }
+        self.sink.end(end)
     }
 
     fn commit_value(&mut self, start: usize, end: usize) -> ParseResult {
