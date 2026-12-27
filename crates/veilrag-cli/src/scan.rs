@@ -1,3 +1,5 @@
+pub(crate) mod evidence;
+
 use core::fmt;
 use std::ops::Range;
 use std::path::Path;
@@ -9,7 +11,15 @@ use veilrag_core::detectors::spain::{
 use veilrag_core::{DetectorId, IncompleteReason, ScanBudget, ScanStatus, Scanner, Severity, Span};
 use veilrag_extract::{
     ExtractionConfig, ExtractionOutcome, IncompletenessSignals, StructuredError, StructuredFormat,
-    StructuredLimit, StructuredSegment, TraversalBudget, parse_structured, visit_root,
+    StructuredLimit, StructuredSegment, TraversalBudget, TraversalCounters, UnreadableReason,
+    parse_structured, visit_root, visit_root_with_evidence,
+};
+
+#[allow(unused_imports)]
+pub(crate) use evidence::{
+    BoundedEvidenceCollector, CollectedDocumentEvidence, ConsumerError, DocumentEvidenceConsumer,
+    DocumentFinding, DocumentScanEvidence, DocumentScanStatus, EvidenceLimits, EvidenceScanOutcome,
+    SourceEvidence,
 };
 
 /// Counts shown in the English scan summary.
@@ -30,6 +40,20 @@ pub(crate) struct Summary {
     pub(crate) nif: usize,
     pub(crate) nuss: usize,
     pub(crate) incomplete: bool,
+}
+
+impl Summary {
+    pub(crate) const fn total_findings(&self) -> u128 {
+        self.dni as u128
+            + self.email as u128
+            + self.es_phone as u128
+            + self.iban as u128
+            + self.nie as u128
+            + self.payment_card as u128
+            + self.cif as u128
+            + self.nif as u128
+            + self.nuss as u128
+    }
 }
 
 /// Active incompleteness reasons in contractual warning order.
@@ -59,6 +83,30 @@ pub(crate) struct IncompleteReasons {
 }
 
 impl IncompleteReasons {
+    fn merge(&mut self, other: Self) {
+        self.truncated_file |= other.truncated_file;
+        self.unreadable_file |= other.unreadable_file;
+        self.unsupported_file |= other.unsupported_file;
+        self.rejected_link |= other.rejected_link;
+        self.skipped_non_regular |= other.skipped_non_regular;
+        self.directory_read_failure |= other.directory_read_failure;
+        self.containment_violation |= other.containment_violation;
+        self.directory_cycle |= other.directory_cycle;
+        self.max_files_exceeded |= other.max_files_exceeded;
+        self.max_depth_exceeded |= other.max_depth_exceeded;
+        self.max_directory_entries_exceeded |= other.max_directory_entries_exceeded;
+        self.structured_syntax |= other.structured_syntax;
+        self.json_depth_exceeded |= other.json_depth_exceeded;
+        self.segments_exceeded |= other.segments_exceeded;
+        self.checkpoints_exceeded |= other.checkpoints_exceeded;
+        self.decoded_bytes_exceeded |= other.decoded_bytes_exceeded;
+        self.metadata_bytes_exceeded |= other.metadata_bytes_exceeded;
+        self.allocation_exceeded |= other.allocation_exceeded;
+        self.invalid_mapping |= other.invalid_mapping;
+        self.candidate_budget_exhausted |= other.candidate_budget_exhausted;
+        self.result_budget_exhausted |= other.result_budget_exhausted;
+    }
+
     fn apply_signals(&mut self, signals: IncompletenessSignals) {
         self.truncated_file |= signals.truncated_file;
         self.unreadable_file |= signals.unreadable_file;
@@ -146,7 +194,7 @@ impl IncompleteReasons {
         .filter_map(|(active, label)| active.then_some(label))
     }
 
-    fn is_incomplete(&self) -> bool {
+    pub(crate) fn is_incomplete(&self) -> bool {
         self.warnings().next().is_some()
     }
 }
@@ -188,6 +236,35 @@ impl fmt::Display for ScanFailure {
 
 impl std::error::Error for ScanFailure {}
 
+/// Maps a scan result to the contractual CLI status, preserving `--allow-incomplete`
+/// and mapping internal/consumer failures to [`crate::status::Status::Internal`] (4).
+#[allow(dead_code)]
+pub(crate) fn scan_status(
+    result: &Result<ScanOutcome, ScanFailure>,
+    fail_on: Option<Severity>,
+    allow_incomplete: bool,
+) -> crate::status::Status {
+    use crate::status::{Status, resolve};
+
+    match result {
+        Ok(outcome) => {
+            let threshold = if outcome.meets_threshold(fail_on) {
+                Status::Threshold
+            } else {
+                Status::Success
+            };
+            let completeness = if outcome.summary.incomplete && !allow_incomplete {
+                Status::Incomplete
+            } else {
+                Status::Success
+            };
+            resolve(completeness, threshold)
+        }
+        Err(ScanFailure::InvalidRoot) => Status::Usage,
+        Err(ScanFailure::Internal) => Status::Internal,
+    }
+}
+
 fn build_scanner(budget: ScanBudget) -> Result<Scanner, ScanFailure> {
     Scanner::builder()
         .with_budget(budget)
@@ -204,7 +281,8 @@ fn build_scanner(budget: ScanBudget) -> Result<Scanner, ScanFailure> {
         .map_err(|_| ScanFailure::Internal)
 }
 
-/// Scans one local file or directory with the standard limits.
+/// Scans one local file or directory with the standard limits using the legacy
+/// traversal path so normal CLI behavior is preserved on every platform.
 pub(crate) fn scan_root(root: &Path) -> Result<ScanOutcome, ScanFailure> {
     let scanner = build_scanner(ScanBudget::default())?;
     scan_root_with_scanner(
@@ -215,29 +293,71 @@ pub(crate) fn scan_root(root: &Path) -> Result<ScanOutcome, ScanFailure> {
     )
 }
 
-fn scan_root_with_scanner(
+/// Scans one local file or directory through T12.1 evidence-carrying traversal,
+/// delivering per-document evidence to `consumer` strictly before batch
+/// aggregation.
+///
+/// Any consumer error immediately aborts scanning and maps to
+/// [`ScanFailure::Internal`] (exit status 4) without advertising successful
+/// evidence.
+#[allow(dead_code)]
+pub(crate) fn scan_root_with_evidence<C: DocumentEvidenceConsumer>(
+    root: &Path,
+    consumer: &mut C,
+) -> Result<EvidenceScanOutcome, ScanFailure> {
+    let scanner = build_scanner(ScanBudget::default())?;
+    scan_root_with_evidence_and_scanner(
+        root,
+        ExtractionConfig::default(),
+        TraversalBudget::default(),
+        &scanner,
+        consumer,
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn scan_root_with_evidence_and_scanner<C: DocumentEvidenceConsumer>(
     root: &Path,
     extraction: ExtractionConfig,
     budget: TraversalBudget,
     scanner: &Scanner,
-) -> Result<ScanOutcome, ScanFailure> {
-    let mut summary = Summary::default();
-    let mut reasons = IncompleteReasons::default();
-    let mut scanner_incomplete_files = 0usize;
-    let mut max_severity = None;
+    consumer: &mut C,
+) -> Result<EvidenceScanOutcome, ScanFailure> {
+    let mut accumulator = BatchAccumulator::default();
     let mut internal_failure = false;
 
-    let traversal = visit_root(root, extraction, budget, |outcome| {
+    let traversal = visit_root_with_evidence(root, extraction, budget, |visit| {
         if internal_failure {
+            drop(visit);
             return;
         }
-        if record_outcome(
-            scanner,
-            &mut summary,
-            &mut reasons,
-            &mut scanner_incomplete_files,
-            &mut max_severity,
-            outcome,
+        let source = match SourceEvidence::from_visit(&visit) {
+            Ok(source) => source,
+            Err(_) => {
+                internal_failure = true;
+                drop(visit);
+                return;
+            }
+        };
+        let counted_analyzed = is_traversal_analyzed(visit.outcome());
+        let scanned = scan_extraction_outcome(scanner, visit.outcome());
+        // Drop owned `DocumentEvidence` / `SensitiveText` before invoking the
+        // consumer so extracted text is wiped immediately.
+        drop(visit);
+
+        let scanned = match scanned {
+            Ok(scanned) => scanned,
+            Err(_) => {
+                internal_failure = true;
+                return;
+            }
+        };
+        if deliver_and_aggregate(
+            source,
+            scanned,
+            counted_analyzed,
+            consumer,
+            &mut accumulator,
         )
         .is_err()
         {
@@ -248,110 +368,292 @@ fn scan_root_with_scanner(
     if internal_failure {
         return Err(ScanFailure::Internal);
     }
-    let (counters, signals) = traversal.map_err(|_| ScanFailure::InvalidRoot)?;
-    reasons.apply_signals(signals);
-    summary.discovered = counters.files_discovered();
-    summary.unreadable = counters.files_unreadable();
-    summary.unsupported = counters.files_unsupported();
-    summary.truncated = counters.files_truncated();
-    summary.analyzed = counters
-        .files_analyzed()
-        .checked_sub(scanner_incomplete_files)
-        .ok_or(ScanFailure::Internal)?;
-    summary.incomplete = reasons.is_incomplete();
-    Ok(ScanOutcome {
-        summary,
-        reasons,
-        max_severity,
-    })
+    let traversal = traversal.map_err(|_| ScanFailure::InvalidRoot)?;
+    let scan = accumulator.finish(traversal.counters(), traversal.signals())?;
+    Ok(EvidenceScanOutcome { scan, traversal })
 }
 
-fn record_outcome(
+#[allow(dead_code)]
+fn process_document_visit<C: DocumentEvidenceConsumer>(
     scanner: &Scanner,
-    summary: &mut Summary,
-    reasons: &mut IncompleteReasons,
-    scanner_incomplete_files: &mut usize,
-    max_severity: &mut Option<Severity>,
-    outcome: ExtractionOutcome,
+    source: SourceEvidence<'_>,
+    outcome: &ExtractionOutcome,
+    consumer: &mut C,
+    accumulator: &mut BatchAccumulator,
 ) -> Result<(), ScanFailure> {
-    let counted_analyzed = matches!(
-        &outcome,
-        ExtractionOutcome::Extracted(_) | ExtractionOutcome::Structured { .. }
-    );
-    let incomplete = match &outcome {
-        ExtractionOutcome::Extracted(text) => {
-            let report = scanner
-                .scan(text.as_str())
-                .map_err(|_| ScanFailure::Internal)?;
-            for finding in report.findings() {
-                record_finding(
-                    summary,
-                    max_severity,
-                    finding.detector_id(),
-                    finding.severity(),
-                )?;
+    let counted_analyzed = is_traversal_analyzed(outcome);
+    let scanned = scan_extraction_outcome(scanner, outcome)?;
+    deliver_and_aggregate(source, scanned, counted_analyzed, consumer, accumulator)
+}
+
+#[allow(dead_code)]
+fn deliver_and_aggregate<C: DocumentEvidenceConsumer>(
+    source: SourceEvidence<'_>,
+    scanned: ScannedDocument,
+    counted_analyzed: bool,
+    consumer: &mut C,
+    accumulator: &mut BatchAccumulator,
+) -> Result<(), ScanFailure> {
+    let evidence = DocumentScanEvidence::new(
+        source,
+        scanned.status,
+        scanned.reasons,
+        scanned.findings,
+        scanned.candidates_evaluated,
+    )?;
+    // Deliver per-document evidence strictly BEFORE aggregating into batch totals.
+    consumer
+        .consume(&evidence)
+        .map_err(|_| ScanFailure::Internal)?;
+    accumulator.aggregate_document(
+        evidence.status(),
+        evidence.reasons(),
+        evidence.findings(),
+        counted_analyzed,
+    )
+}
+
+fn scan_root_with_scanner(
+    root: &Path,
+    extraction: ExtractionConfig,
+    budget: TraversalBudget,
+    scanner: &Scanner,
+) -> Result<ScanOutcome, ScanFailure> {
+    let mut accumulator = BatchAccumulator::default();
+    let mut internal_failure = false;
+
+    let traversal = visit_root(root, extraction, budget, |outcome| {
+        if internal_failure {
+            drop(outcome);
+            return;
+        }
+        let counted_analyzed = is_traversal_analyzed(&outcome);
+        let scanned = scan_extraction_outcome(scanner, &outcome);
+        drop(outcome);
+
+        let scanned = match scanned {
+            Ok(scanned) => scanned,
+            Err(_) => {
+                internal_failure = true;
+                return;
             }
-            match report.status() {
-                ScanStatus::Complete => false,
-                ScanStatus::Incomplete(reason) => {
-                    reasons.mark_scanner_reason(reason);
-                    true
+        };
+        if accumulator
+            .aggregate_document(
+                scanned.status,
+                scanned.reasons,
+                &scanned.findings,
+                counted_analyzed,
+            )
+            .is_err()
+        {
+            internal_failure = true;
+        }
+    });
+
+    if internal_failure {
+        return Err(ScanFailure::Internal);
+    }
+    let (counters, signals) = traversal.map_err(|_| ScanFailure::InvalidRoot)?;
+    accumulator.finish(counters, signals)
+}
+
+fn is_traversal_analyzed(outcome: &ExtractionOutcome) -> bool {
+    matches!(
+        outcome,
+        ExtractionOutcome::Extracted(_) | ExtractionOutcome::Structured { .. }
+    )
+}
+
+#[derive(Default)]
+struct BatchAccumulator {
+    summary: Summary,
+    reasons: IncompleteReasons,
+    scanner_incomplete_files: usize,
+    complete_documents: usize,
+    documents_delivered: usize,
+    total_findings: u128,
+    max_severity: Option<Severity>,
+}
+
+impl BatchAccumulator {
+    fn aggregate_document(
+        &mut self,
+        status: DocumentScanStatus,
+        doc_reasons: IncompleteReasons,
+        findings: &[DocumentFinding],
+        counted_analyzed: bool,
+    ) -> Result<(), ScanFailure> {
+        self.documents_delivered = self
+            .documents_delivered
+            .checked_add(1)
+            .ok_or(ScanFailure::Internal)?;
+        for finding in findings {
+            record_finding(
+                &mut self.summary,
+                &mut self.max_severity,
+                finding.detector_id(),
+                finding.severity(),
+            )?;
+            self.total_findings = self
+                .total_findings
+                .checked_add(1)
+                .ok_or(ScanFailure::Internal)?;
+        }
+        self.reasons.merge(doc_reasons);
+        match status {
+            DocumentScanStatus::Complete => {
+                self.complete_documents = self
+                    .complete_documents
+                    .checked_add(1)
+                    .ok_or(ScanFailure::Internal)?;
+            }
+            DocumentScanStatus::Incomplete => {
+                if counted_analyzed {
+                    self.scanner_incomplete_files = self
+                        .scanner_incomplete_files
+                        .checked_add(1)
+                        .ok_or(ScanFailure::Internal)?;
                 }
             }
         }
-        ExtractionOutcome::Structured { text, format } => scan_structured(
-            scanner,
-            summary,
-            reasons,
-            max_severity,
-            text.as_str(),
-            *format,
-            false,
-        )?,
-        ExtractionOutcome::StructuredPrefix { text, format, .. } => scan_structured(
-            scanner,
-            summary,
-            reasons,
-            max_severity,
-            text.as_str(),
-            *format,
-            true,
-        )?,
-        ExtractionOutcome::Empty
-        | ExtractionOutcome::Truncated { .. }
-        | ExtractionOutcome::Unsupported
-        | ExtractionOutcome::Unreadable(_) => false,
-    };
-    drop(outcome);
-
-    if incomplete && counted_analyzed {
-        *scanner_incomplete_files = scanner_incomplete_files
-            .checked_add(1)
-            .ok_or(ScanFailure::Internal)?;
+        Ok(())
     }
-    Ok(())
+
+    fn finish(
+        mut self,
+        counters: TraversalCounters,
+        signals: IncompletenessSignals,
+    ) -> Result<ScanOutcome, ScanFailure> {
+        self.reasons.apply_signals(signals);
+        if self.documents_delivered != counters.files_discovered() {
+            return Err(ScanFailure::Internal);
+        }
+        self.summary.discovered = counters.files_discovered();
+        self.summary.unreadable = counters.files_unreadable();
+        self.summary.unsupported = counters.files_unsupported();
+        self.summary.truncated = counters.files_truncated();
+        self.summary.analyzed = counters
+            .files_analyzed()
+            .checked_sub(self.scanner_incomplete_files)
+            .ok_or(ScanFailure::Internal)?;
+        if self.summary.analyzed != self.complete_documents {
+            return Err(ScanFailure::Internal);
+        }
+        if self.summary.total_findings() != self.total_findings {
+            return Err(ScanFailure::Internal);
+        }
+        self.summary.incomplete = self.reasons.is_incomplete();
+        Ok(ScanOutcome {
+            summary: self.summary,
+            reasons: self.reasons,
+            max_severity: self.max_severity,
+        })
+    }
+}
+
+struct ScannedDocument {
+    status: DocumentScanStatus,
+    reasons: IncompleteReasons,
+    findings: Vec<DocumentFinding>,
+    candidates_evaluated: usize,
+}
+
+fn scan_extraction_outcome(
+    scanner: &Scanner,
+    outcome: &ExtractionOutcome,
+) -> Result<ScannedDocument, ScanFailure> {
+    match outcome {
+        ExtractionOutcome::Extracted(text) => {
+            let source = text.as_str();
+            let report = scanner.scan(source).map_err(|_| ScanFailure::Internal)?;
+            if report.findings().len() > scanner.budget().max_results() {
+                return Err(ScanFailure::Internal);
+            }
+            let mut findings = Vec::with_capacity(report.findings().len());
+            for finding in report.findings() {
+                if !is_known_detector_id(finding.detector_id()) {
+                    return Err(ScanFailure::Internal);
+                }
+                let span = finding
+                    .span()
+                    .validate(source)
+                    .map_err(|_| ScanFailure::Internal)?;
+                findings.push(DocumentFinding::new(
+                    finding.detector_id(),
+                    span,
+                    finding.severity(),
+                ));
+            }
+            findings.sort();
+
+            let mut reasons = IncompleteReasons::default();
+            let status = match report.status() {
+                ScanStatus::Complete => DocumentScanStatus::Complete,
+                ScanStatus::Incomplete(reason) => {
+                    reasons.mark_scanner_reason(reason);
+                    DocumentScanStatus::Incomplete
+                }
+            };
+            Ok(ScannedDocument {
+                status,
+                reasons,
+                findings,
+                candidates_evaluated: report.candidates_evaluated(),
+            })
+        }
+        ExtractionOutcome::Structured { text, format } => {
+            scan_structured(scanner, text.as_str(), *format, false)
+        }
+        ExtractionOutcome::StructuredPrefix { text, format, .. } => {
+            scan_structured(scanner, text.as_str(), *format, true)
+        }
+        ExtractionOutcome::Empty => Ok(ScannedDocument {
+            status: DocumentScanStatus::Complete,
+            reasons: IncompleteReasons::default(),
+            findings: Vec::new(),
+            candidates_evaluated: 0,
+        }),
+        ExtractionOutcome::Truncated { .. } => Ok(ScannedDocument {
+            status: DocumentScanStatus::Incomplete,
+            reasons: IncompleteReasons {
+                truncated_file: true,
+                ..IncompleteReasons::default()
+            },
+            findings: Vec::new(),
+            candidates_evaluated: 0,
+        }),
+        ExtractionOutcome::Unsupported => Ok(ScannedDocument {
+            status: DocumentScanStatus::Incomplete,
+            reasons: IncompleteReasons {
+                unsupported_file: true,
+                ..IncompleteReasons::default()
+            },
+            findings: Vec::new(),
+            candidates_evaluated: 0,
+        }),
+        ExtractionOutcome::Unreadable(reason) => Ok(ScannedDocument {
+            status: DocumentScanStatus::Incomplete,
+            reasons: IncompleteReasons {
+                unreadable_file: true,
+                rejected_link: matches!(reason, UnreadableReason::RejectedLink),
+                ..IncompleteReasons::default()
+            },
+            findings: Vec::new(),
+            candidates_evaluated: 0,
+        }),
+    }
 }
 
 fn scan_structured(
     scanner: &Scanner,
-    summary: &mut Summary,
-    reasons: &mut IncompleteReasons,
-    max_severity: &mut Option<Severity>,
     source: &str,
     format: StructuredFormat,
     truncated: bool,
-) -> Result<bool, ScanFailure> {
-    scan_structured_with(
-        scanner,
-        summary,
-        reasons,
-        max_severity,
-        source,
-        truncated,
-        |source, truncated, consumer| {
-            parse_structured(format, source, truncated, &mut |segment| consumer(segment))
-        },
-    )
+) -> Result<ScannedDocument, ScanFailure> {
+    scan_structured_with(scanner, source, truncated, |source, truncated, consumer| {
+        parse_structured(format, source, truncated, &mut |segment| consumer(segment))
+    })
 }
 
 trait SegmentView {
@@ -371,13 +673,10 @@ impl SegmentView for StructuredSegment {
 
 fn scan_structured_with<P>(
     scanner: &Scanner,
-    summary: &mut Summary,
-    reasons: &mut IncompleteReasons,
-    max_severity: &mut Option<Severity>,
     source: &str,
     truncated: bool,
     parse: P,
-) -> Result<bool, ScanFailure>
+) -> Result<ScannedDocument, ScanFailure>
 where
     P: FnOnce(
         &str,
@@ -386,7 +685,11 @@ where
     ) -> Result<(), StructuredError>,
 {
     let mut session = scanner.scan_session();
+    let mut findings = Vec::new();
+    let mut segment_findings = Vec::new();
     let mut internal_failure = None;
+    let max_results = scanner.budget().max_results();
+
     let result = {
         let mut consumer = |segment: &dyn SegmentView| {
             let report = match session.scan_segment(segment.decoded()) {
@@ -398,27 +701,40 @@ where
             };
             // Validate the complete field mapping before making any of its
             // findings visible, so an invalid atom discards the whole field.
+            segment_findings.clear();
             for finding in report.findings() {
                 let Some(original) = segment.map_range(finding.span().as_range()) else {
+                    segment_findings.clear();
                     return Err(StructuredError::InvalidMapping);
                 };
-                if Span::new(source, original.start, original.end).is_err() {
+                let Ok(span) = Span::new(source, original.start, original.end) else {
+                    segment_findings.clear();
                     return Err(StructuredError::InvalidMapping);
-                }
-            }
-            for finding in report.findings() {
-                if record_finding(
-                    summary,
-                    max_severity,
+                };
+                segment_findings.push(DocumentFinding::new(
                     finding.detector_id(),
+                    span,
                     finding.severity(),
-                )
-                .is_err()
-                {
+                ));
+            }
+            for finding in &segment_findings {
+                if !is_known_detector_id(finding.detector_id()) {
+                    segment_findings.clear();
                     internal_failure = Some(ScanFailure::Internal);
                     return Err(StructuredError::ConsumerStopped);
                 }
             }
+            let Some(next_len) = findings.len().checked_add(segment_findings.len()) else {
+                segment_findings.clear();
+                internal_failure = Some(ScanFailure::Internal);
+                return Err(StructuredError::ConsumerStopped);
+            };
+            if next_len > max_results {
+                segment_findings.clear();
+                internal_failure = Some(ScanFailure::Internal);
+                return Err(StructuredError::ConsumerStopped);
+            }
+            findings.append(&mut segment_findings);
             if report.is_complete() {
                 Ok(())
             } else {
@@ -431,24 +747,47 @@ where
     if let Some(failure) = internal_failure {
         return Err(failure);
     }
-    match (result, session.status()) {
-        (Ok(()), ScanStatus::Complete) if !truncated => Ok(false),
+
+    let mut reasons = IncompleteReasons::default();
+    if truncated {
+        reasons.truncated_file = true;
+    }
+
+    let status = match (result, session.status()) {
+        (Ok(()), ScanStatus::Complete) if !truncated => DocumentScanStatus::Complete,
         (Err(StructuredError::ConsumerStopped), ScanStatus::Incomplete(reason)) => {
             reasons.mark_scanner_reason(reason);
-            Ok(true)
+            DocumentScanStatus::Incomplete
         }
-        (Err(StructuredError::ConsumerStopped), ScanStatus::Complete) => Err(ScanFailure::Internal),
+        (Err(StructuredError::ConsumerStopped), ScanStatus::Complete) => {
+            return Err(ScanFailure::Internal);
+        }
         (Err(error), status) => {
             reasons.mark_structured_reason(error);
             if let ScanStatus::Incomplete(reason) = status {
                 reasons.mark_scanner_reason(reason);
             }
-            Ok(true)
+            DocumentScanStatus::Incomplete
         }
         (Ok(()), ScanStatus::Incomplete(_)) | (Ok(()), ScanStatus::Complete) => {
-            Err(ScanFailure::Internal)
+            return Err(ScanFailure::Internal);
         }
-    }
+    };
+
+    findings.sort();
+    Ok(ScannedDocument {
+        status,
+        reasons,
+        findings,
+        candidates_evaluated: session.candidates_evaluated(),
+    })
+}
+
+fn is_known_detector_id(detector_id: DetectorId) -> bool {
+    matches!(
+        detector_id.as_str(),
+        "dni" | "email" | "es_phone" | "iban" | "nie" | "payment_card" | "cif" | "nif" | "nuss"
+    )
 }
 
 fn record_finding(
@@ -765,41 +1104,32 @@ mod tests {
     fn controlled_structured_producer_retains_prefix_findings_and_stops_on_shared_budget()
     -> Result<(), Box<dyn Error>> {
         let scanner = build_scanner(ScanBudget::new(100, 1))?;
-        let mut summary = Summary::default();
-        let mut reasons = IncompleteReasons::default();
-        let mut max_severity = None;
         let source = "12345678Z 12345678Z trailing";
         let mut produced = 0usize;
 
-        let incomplete = scan_structured_with(
-            &scanner,
-            &mut summary,
-            &mut reasons,
-            &mut max_severity,
-            source,
-            false,
-            |_, _, consumer| {
-                produced += 1;
-                consumer(&StubSegment {
-                    decoded: "12345678Z",
-                    source_start: 0,
-                })?;
-                produced += 1;
-                consumer(&StubSegment {
-                    decoded: "12345678Z",
-                    source_start: 9,
-                })?;
-                produced += 1;
-                Ok(())
-            },
-        )?;
+        let doc = scan_structured_with(&scanner, source, false, |_, _, consumer| {
+            produced += 1;
+            consumer(&StubSegment {
+                decoded: "12345678Z",
+                source_start: 0,
+            })?;
+            produced += 1;
+            consumer(&StubSegment {
+                decoded: "12345678Z",
+                source_start: 10,
+            })?;
+            produced += 1;
+            Ok(())
+        })?;
 
-        assert!(incomplete);
+        assert!(doc.status.is_incomplete());
         assert_eq!(produced, 2);
-        assert_eq!(summary.dni, 1);
-        assert_eq!(max_severity, Some(Severity::High));
-        assert!(reasons.result_budget_exhausted);
-        assert!(!reasons.structured_syntax);
+        assert_eq!(doc.findings.len(), 1);
+        assert_eq!(doc.findings[0].detector_id().as_str(), "dni");
+        assert_eq!(doc.findings[0].range(), 0..9);
+        assert_eq!(doc.findings[0].severity(), Severity::High);
+        assert!(doc.reasons.result_budget_exhausted);
+        assert!(!doc.reasons.structured_syntax);
         Ok(())
     }
 
@@ -809,60 +1139,126 @@ mod tests {
         let scanner = build_scanner(ScanBudget::default())?;
         let source = "12345678Z";
 
-        let mut summary = Summary::default();
-        let mut reasons = IncompleteReasons::default();
-        let mut max_severity = None;
-        let incomplete = scan_structured_with(
-            &scanner,
-            &mut summary,
-            &mut reasons,
-            &mut max_severity,
-            source,
-            false,
-            |_, _, consumer| {
-                consumer(&StubSegment {
-                    decoded: "12345678Z",
-                    source_start: 0,
-                })?;
-                Err(StructuredError::Syntax)
-            },
-        )?;
-        assert!(incomplete);
-        assert_eq!(summary.dni, 1);
-        assert!(reasons.structured_syntax);
+        let doc = scan_structured_with(&scanner, source, false, |_, _, consumer| {
+            consumer(&StubSegment {
+                decoded: "12345678Z",
+                source_start: 0,
+            })?;
+            Err(StructuredError::Syntax)
+        })?;
+        assert!(doc.status.is_incomplete());
+        assert_eq!(doc.findings.len(), 1);
+        assert_eq!(doc.findings[0].range(), 0..9);
+        assert!(doc.reasons.structured_syntax);
 
-        let mut reasons = IncompleteReasons::default();
-        let incomplete = scan_structured_with(
+        let doc = scan_structured_with(
             &scanner,
-            &mut Summary::default(),
-            &mut reasons,
-            &mut None,
             source,
             false,
             |_, _, _: &mut dyn FnMut(&dyn SegmentView) -> Result<(), StructuredError>| {
                 Err(StructuredError::Limit(StructuredLimit::JsonDepth))
             },
         )?;
-        assert!(incomplete);
-        assert!(reasons.json_depth_exceeded);
+        assert!(doc.status.is_incomplete());
+        assert!(doc.reasons.json_depth_exceeded);
 
-        let mut reasons = IncompleteReasons::default();
-        let incomplete = scan_structured_with(
-            &scanner,
-            &mut Summary::default(),
-            &mut reasons,
-            &mut None,
-            source,
-            false,
-            |_, _, consumer| {
-                consumer(&StubSegment {
-                    decoded: "12345678Z",
-                    source_start: usize::MAX,
-                })
-            },
-        )?;
-        assert!(incomplete);
-        assert!(reasons.invalid_mapping);
+        let doc = scan_structured_with(&scanner, source, false, |_, _, consumer| {
+            consumer(&StubSegment {
+                decoded: "12345678Z",
+                source_start: usize::MAX,
+            })
+        })?;
+        assert!(doc.status.is_incomplete());
+        assert!(doc.findings.is_empty());
+        assert!(doc.reasons.invalid_mapping);
+        Ok(())
+    }
+
+    #[test]
+    fn field_atomic_mapping_discards_entire_bad_field_while_retaining_prior_fields()
+    -> Result<(), Box<dyn Error>> {
+        struct PartialBadSegment<'a> {
+            decoded: &'a str,
+            valid_prefix_len: usize,
+            source_start: usize,
+            bad_range: Option<Range<usize>>,
+        }
+
+        impl SegmentView for PartialBadSegment<'_> {
+            fn decoded(&self) -> &str {
+                self.decoded
+            }
+
+            fn map_range(&self, decoded: Range<usize>) -> Option<Range<usize>> {
+                if decoded.end <= self.valid_prefix_len {
+                    let start = self.source_start.checked_add(decoded.start)?;
+                    let end = self.source_start.checked_add(decoded.end)?;
+                    Some(start..end)
+                } else {
+                    self.bad_range.clone()
+                }
+            }
+        }
+
+        let scanner = build_scanner(ScanBudget::default())?;
+        // Include multibyte 'é' (2 bytes at 10..12) to test UTF-8 boundary rejection too.
+        let source = "12345678Z é 00123456S 00000000T";
+
+        // Case 1: second finding in field 2 returns None from map_range -> whole field 2 discarded.
+        let doc_none = scan_structured_with(&scanner, source, false, |_, _, consumer| {
+            consumer(&StubSegment {
+                decoded: "12345678Z",
+                source_start: 0,
+            })?;
+            consumer(&PartialBadSegment {
+                decoded: "00123456S 00000000T",
+                valid_prefix_len: 9,
+                source_start: 13,
+                bad_range: None,
+            })
+        })?;
+        assert!(doc_none.status.is_incomplete());
+        assert!(doc_none.reasons.invalid_mapping);
+        assert_eq!(doc_none.findings.len(), 1);
+        assert_eq!(doc_none.findings[0].range(), 0..9);
+
+        // Case 2: second finding in field 2 maps into middle of UTF-8 'é' (byte 11) -> whole field 2 discarded.
+        let doc_mid_utf8 = scan_structured_with(&scanner, source, false, |_, _, consumer| {
+            consumer(&StubSegment {
+                decoded: "12345678Z",
+                source_start: 0,
+            })?;
+            consumer(&PartialBadSegment {
+                decoded: "00123456S 00000000T",
+                valid_prefix_len: 9,
+                source_start: 13,
+                bad_range: Some(11..22),
+            })
+        })?;
+        assert!(doc_mid_utf8.status.is_incomplete());
+        assert!(doc_mid_utf8.reasons.invalid_mapping);
+        assert_eq!(doc_mid_utf8.findings.len(), 1);
+        assert_eq!(doc_mid_utf8.findings[0].range(), 0..9);
+
+        // Case 3: field hits budget exhaustion AND invalid mapping in the same segment -> both reasons recorded, field discarded.
+        let tiny_scanner = build_scanner(ScanBudget::new(100, 2))?;
+        let doc_combined = scan_structured_with(&tiny_scanner, source, false, |_, _, consumer| {
+            consumer(&StubSegment {
+                decoded: "12345678Z",
+                source_start: 0,
+            })?;
+            consumer(&PartialBadSegment {
+                decoded: "00123456S 00000000T",
+                valid_prefix_len: 0,
+                source_start: 13,
+                bad_range: None,
+            })
+        })?;
+        assert!(doc_combined.status.is_incomplete());
+        assert!(doc_combined.reasons.invalid_mapping);
+        assert!(doc_combined.reasons.result_budget_exhausted);
+        assert_eq!(doc_combined.findings.len(), 1);
+        assert_eq!(doc_combined.findings[0].range(), 0..9);
         Ok(())
     }
 

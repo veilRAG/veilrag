@@ -20,20 +20,52 @@
 //! static symbolic links, Windows junctions/reparse points and non-regular
 //! entries before open, but a concurrent path replacement between the metadata
 //! check and open/walk remains a documented TOCTOU residual risk.
+//!
+//! # Stable-root assumption and original-byte evidence limits
+//!
+//! Evidence-carrying reads ([`extract_file_with_evidence`] and
+//! [`visit_root_with_evidence`]) require a stable source root and directories
+//! not modified by untrusted concurrent actors for the duration of the
+//! operation. Within that assumption, each supported regular file is opened at
+//! most once: path and opened-handle metadata and reliable platform file
+//! identity are checked before reading, at most `max_file_bytes + 1` bytes are
+//! read through that same handle while incrementally computing SHA-256, and
+//! handle and path metadata/identity plus the read byte count are rechecked
+//! afterwards. Files are never reopened for their scan digest, and partial,
+//! truncated, failed, inconsistent or platform-identity-unavailable reads never
+//! emit a digest.
+//!
+//! These checks detect only some concurrent changes. In-place modification with
+//! restored metadata, coarse timestamp resolution, unverified network or
+//! overlay filesystem behavior, path swaps outside the checked windows or
+//! writes after checking can remain undetected. No race-proof guarantee is
+//! claimed. On platforms where safe standard-library metadata does not expose
+//! reliable file identity (non-Unix targets under `#![forbid(unsafe_code)]`),
+//! evidence-carrying reads explicitly report
+//! [`ReadConsistency::PlatformIdentityUnavailable`] with no digest while legacy
+//! extraction and traversal APIs remain unchanged.
 
 mod buffer;
 mod fs;
+mod output;
 mod read;
 mod text;
 mod traverse;
 
 pub use buffer::SensitiveText;
-pub use fs::extract_file;
+pub use fs::{extract_file, extract_file_with_evidence, platform_file_identity_supported};
+pub use output::{
+    ArtifactDestination, ArtifactOutputConfig, CommittedReceipt, CommittedState, OutputDirectory,
+    OutputDirectoryConfig, OutputPreflightError, OutputRuntimeError, OutputRuntimeErrorKind,
+    PreflightedOutputDir, PublishedOutput, StagedOutput,
+};
 pub use read::{
-    ExtractionConfig, ExtractionOutcome, StructuredFormat, UnreadableReason, extract_reader,
+    DocumentEvidence, DocumentFormat, ExtractionConfig, ExtractionOutcome, InconsistencyReason,
+    ReadConsistency, StructuredFormat, UnreadableReason, extract_reader,
 };
 pub use text::{StructuredError, StructuredLimit, StructuredSegment, parse_structured};
 pub use traverse::{
-    IncompletenessSignals, RootError, TraversalBudget, TraversalCounters, TraversalReport,
-    traverse_root, visit_root,
+    DocumentVisit, EvidenceTraversalSummary, IncompletenessSignals, RelativeDocumentPath,
+    RootError, TraversalBudget, TraversalCounters, TraversalReport, traverse_root, visit_root,
+    visit_root_with_evidence,
 };
