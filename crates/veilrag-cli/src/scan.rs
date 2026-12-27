@@ -84,6 +84,8 @@ impl Summary {
 /// Active incompleteness reasons in contractual warning order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IncompleteReasons {
+    pub(crate) omitted_paths: bool,
+    pub(crate) missing_digest: bool,
     pub(crate) truncated_file: bool,
     pub(crate) unreadable_file: bool,
     pub(crate) unsupported_file: bool,
@@ -109,6 +111,8 @@ pub(crate) struct IncompleteReasons {
 
 impl IncompleteReasons {
     fn merge(&mut self, other: Self) {
+        self.omitted_paths |= other.omitted_paths;
+        self.missing_digest |= other.missing_digest;
         self.truncated_file |= other.truncated_file;
         self.unreadable_file |= other.unreadable_file;
         self.unsupported_file |= other.unsupported_file;
@@ -178,6 +182,11 @@ impl IncompleteReasons {
 
     pub(crate) fn warnings(&self) -> impl Iterator<Item = &'static str> {
         [
+            (
+                self.omitted_paths,
+                "unrepresentable or conflicting source paths omitted",
+            ),
+            (self.missing_digest, "original digest unavailable"),
             (self.truncated_file, "truncated file"),
             (self.unreadable_file, "unreadable file"),
             (self.unsupported_file, "unsupported file"),
@@ -883,6 +892,55 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_round_trip_and_redacted_projection() -> Result<(), Box<dyn Error>> {
+        use crate::manifest::ArtifactOptions;
+        use std::os::unix::fs::PermissionsExt;
+        use veilrag_core::manifest::{TargetAiSystem, parse_manifest_bytes};
+
+        let tree = TempTree::new("artifacts")?;
+        tree.write("source/path-marker.txt", b"content-marker@example.org")?;
+        tree.write("source/con.txt", b"omitted")?;
+        let root = tree.path().join("source");
+        for redact in [false, true] {
+            let output = tree
+                .path()
+                .join(if redact { "report" } else { "inventory" });
+            let options = ArtifactOptions {
+                output: output.clone(),
+                redact,
+                target: if redact {
+                    None
+                } else {
+                    Some(TargetAiSystem::new("label-marker")?)
+                },
+            };
+            let destination = options.preflight(&root).map_err(|_| "preflight failed")?;
+            let scan = options.publish(&root, destination)?;
+            assert!(scan.summary.incomplete && scan.reasons.omitted_paths);
+            assert!(scan.meets_threshold(Some(Severity::Medium)));
+            assert_eq!(fs::metadata(&output)?.permissions().mode() & 0o777, 0o600);
+            let wire = fs::read_to_string(output)?;
+            assert_eq!(
+                parse_manifest_bytes(wire.as_bytes())?.to_json_string()?,
+                wire
+            );
+            assert!(wire.contains(r#""omitted_documents":1"#));
+            assert!(!wire.contains("content-marker") && !wire.contains("con.txt"));
+            for field in [
+                "path-marker",
+                "label-marker",
+                "sha256_original",
+                r#""documents""#,
+                r#""start""#,
+            ] {
+                assert_eq!(wire.contains(field), !redact);
+            }
+        }
+        Ok(())
     }
 
     struct FixedDetector {
