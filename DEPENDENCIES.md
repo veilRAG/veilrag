@@ -5,12 +5,18 @@ and their locked graph under the
 [dependency policy](docs/supply-chain-security.md#21-dependency-policy).
 
 `veilrag-cli` has no direct third-party dependencies. `veilrag-core` declares
-`serde_core 1.0.230` and `serde_json 1.0.157` for future filesystem-free
-manifest parsing and serialization (T16). `veilrag-extract` declares `zeroize
-1.9.2` and `sha2 0.11.3` for wiping extraction buffers and future bounded
-SHA-256 identity (T12/T17). T11.2 only updates manifests, the lockfile and
-dependency/security records; no production or test source code consumes the new
-dependencies yet.
+Cargo requirements `serde_core = "1.0.230"` (semver caret `^1.0.230`) and
+`serde_json = "1.0.157"` (`^1.0.157`) for future filesystem-free manifest
+parsing and serialization (T16). `veilrag-extract` declares `zeroize = "1.9.2"`
+(`^1.9.2`) and `sha2 = "0.11.3"` (`^0.11.3`, compatible `<0.12.0`) for wiping
+extraction buffers and future bounded SHA-256 identity (T12/T17). `Cargo.toml`
+requirements are caret-compatible semver ranges, not exact pins; `Cargo.lock`
+fixes the exact resolved versions recorded below. T11.2 only updates manifests,
+the lockfile and dependency/security records; no production or test source code
+consumes the new dependencies yet. Planned T15 sanitizer clearing keeps
+`veilrag-core` on borrowed ranges where possible and reuses this existing
+workspace `zeroize` dependency for any core-owned sensitive storage subject to
+dependency policy; no new third-party crate is required under T11.
 
 Review date: 2026-12-27. Toolchain: Rust 1.100.1 (pinned by
 `rust-toolchain.toml`). Snapshot:
@@ -29,10 +35,9 @@ Review date: 2026-12-27. Toolchain: Rust 1.100.1 (pinned by
 ## `zeroize` 1.9.2
 
 - **Declared in:** `crates/veilrag-extract/Cargo.toml`
-- **Requirement:** `zeroize = { version = "1.9.2", default-features = false }`
-- **Locked version:** `1.9.2` with checksum
-  `85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa` in
-  `Cargo.lock`.
+- **Requirement (Cargo semver):** `zeroize = { version = "1.9.2", default-features = false }`, caret-compatible `^1.9.2` (`>=1.9.2, <2.0.0`), not an exact pin.
+- **Locked version:** exact `1.9.2` resolved in `Cargo.lock` with checksum
+  `85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa`.
 
 ### Purpose and std alternative
 
@@ -71,10 +76,9 @@ implementations and derive macros are not used.
 ## `sha2` 0.11.3
 
 - **Declared in:** `crates/veilrag-extract/Cargo.toml`
-- **Requirement:** `sha2 = { version = "0.11.3", default-features = false }`
-- **Locked version:** `0.11.3` with checksum
-  `820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c` in
-  `Cargo.lock`.
+- **Requirement (Cargo semver):** `sha2 = { version = "0.11.3", default-features = false }`, caret-compatible `^0.11.3` (`>=0.11.3, <0.12.0`), not an exact pin.
+- **Locked version:** exact `0.11.3` resolved in `Cargo.lock` with checksum
+  `820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c`.
 
 ### Purpose and std alternative
 
@@ -112,10 +116,9 @@ behavior.
 ## `serde_core` 1.0.230
 
 - **Declared in:** `crates/veilrag-core/Cargo.toml`
-- **Requirement:** `serde_core = { version = "1.0.230", default-features = false, features = ["alloc"] }`
-- **Locked version:** `1.0.230` with checksum
-  `10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28` in
-  `Cargo.lock`.
+- **Requirement (Cargo semver):** `serde_core = { version = "1.0.230", default-features = false, features = ["alloc"] }`, a caret-compatible range `^1.0.230` (`>=1.0.230, <2.0.0`), not an exact pin.
+- **Locked version:** exact `1.0.230` resolved in `Cargo.lock` with checksum
+  `10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28`.
 
 ### Purpose and std alternative
 
@@ -148,10 +151,9 @@ exact version, so declaring it directly adds no additional locked package.
 ## `serde_json` 1.0.157
 
 - **Declared in:** `crates/veilrag-core/Cargo.toml`
-- **Requirement:** `serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }`
-- **Locked version:** `1.0.157` with checksum
-  `debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc` in
-  `Cargo.lock`.
+- **Requirement (Cargo semver):** `serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }`, caret-compatible `^1.0.157` (`>=1.0.157, <2.0.0`), not an exact pin.
+- **Locked version:** exact `1.0.157` resolved in `Cargo.lock` with checksum
+  `debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc`.
 
 ### Purpose and std alternative
 

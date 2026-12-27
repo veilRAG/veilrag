@@ -8,9 +8,9 @@ This document establishes precise regulatory terminology, detection categories, 
 
 Following [AEPD guidance on pseudonymized data](https://www.aepd.es/preguntas-frecuentes/0-conceptos-basicos/FAQ-0006-sobre-los-datos-seudonimizados) and GDPR Article 4(5):
 
-- Replacing detected identifiers (e.g., replacing a Spanish DNI with `[DNI_1]` or an IBAN with `[IBAN_1]`) performs **document sanitization and pseudonymization**, **not** legally guaranteed anonymization.
+- Replacing detected identifiers (for example replacing a Spanish DNI with fixed-mask `[REDACTED]`, or with a per-document pseudonym such as `[REDACTED_00001]`) performs **document sanitization and pseudonymization**, **not** legally guaranteed anonymization.
 - Surrounding narrative text, job titles, rare dates, or unparsed indirect identifiers may still allow re-identification of a natural person.
-- Accordingly, the CLI, manifests, and reports consistently use terms such as *sanitization*, *pseudonymization*, *processed document*, `sanitize --output-dir`, and `sha256_sanitized` rather than claiming "guaranteed anonymized copies."
+- Accordingly, the CLI, manifests, and reports consistently use terms such as *sanitization*, *pseudonymization*, *processed document*, `sanitize --output-dir`, and original/optional processed digests rather than claiming "guaranteed anonymized copies."
 
 ---
 
@@ -28,7 +28,7 @@ Detectors are grouped into four distinct categories so confidential business/emp
 ### Note on EU AI Act Applicability
 - Detection of a personal identifier (such as a DNI) does **not** automatically trigger EU AI Act Article 10 obligations.
 - Applicability of EU AI Act articles (e.g., Art. 10 data governance for high-risk systems, Art. 12 logging, Art. 15 robustness, Art. 50 transparency) depends on the **AI system's risk classification, role (provider vs. deployer), and intended purpose**.
-- Regulatory mappings in manifests and reports are presented as **contextual engineering references**, never as automated legal determinations.
+- The table above is background engineering context only. v0.2.0 inventories, manifests and reports contain no per-artifact regulatory-context or legal-classification fields, and no mapping is an automated legal determination.
 
 ---
 
@@ -38,7 +38,7 @@ To be strictly transparent about what the tool proves at each stage of the roadm
 
 | Level | What It Proves | Evidence Produced | Target Version |
 | :--- | :--- | :--- | :---: |
-| **1. Declared Lineage** | The operator declared which AI/RAG system a scanned/sanitized document batch is intended for. | JSON manifest linking `sha256_original`, `sha256_sanitized`, findings, disposition, and declared `target_ai_system`. | `v0.2.0` |
+| **1. Declared Lineage** | The operator declared which AI/RAG system a scanned/sanitized document batch is intended for. | JSON inventory linking original and optional processed digests, findings, disposition, and declared target. | `v0.2.0` |
 | **2. Verified Lineage** | Opt-in connectors checked which documents are actually present/indexed inside a source repository or vector store. | Diff between approved manifests and live indexed documents, flagging unauthorized or over-permissioned files. | `v2.0.0` |
 | **3. Observed Traceability** | A runtime LLM/MCP proxy recorded which documents, chunks, or fields an AI model/agent actually accessed during live execution. | Append-only runtime audit trail of tool calls, retrieved document references, and blocked/masked PII leaks. | `v3.0.0` |
 
@@ -46,7 +46,7 @@ To be strictly transparent about what the tool proves at each stage of the roadm
 
 ## 4. Illustrative v0.2.0 artifacts
 
-A private processed inventory can record a copy that passed validation and still requires human review. Keep it private because relative paths, labels, byte ranges and digests can be sensitive. The [command contract](v0.2.0-contract.md#evidence-artifacts) defines the permitted field groups. T16.1 freezes the serialization and T18.3 replaces illustrative digests with fingerprints generated from synthetic fixtures.
+A private processed inventory can record a copy that passed validation and still requires human review. Keep it private because relative paths, labels, byte ranges and digests can be sensitive. The inventory records that review requirement only; it does not verify or enforce that review or ingestion occurred. The [command contract](v0.2.0-contract.md#evidence-artifacts) defines the permitted field groups; artifacts contain no per-finding regulatory-context fields. T16.1 freezes the serialization and T18.3 replaces illustrative digests with fingerprints generated from synthetic fixtures.
 
 ```json
 {

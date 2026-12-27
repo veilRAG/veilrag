@@ -55,9 +55,9 @@ La salida protege la privacidad: stdout solo contiene recuentos del resumen y `S
 
 ### Artefactos y revisión previstos para v0.2.0
 
-Las opciones previstas para crear artefactos usan un directorio de origen y rutas de salida nuevas. El inventario privado registra las huellas de los archivos originales y guarda las rutas relativas en campos separados de los hallazgos. Una exportación con `--redact-paths` contiene recuentos agregados y queda excluida de la verificación. Si se alcanza el umbral, se puede generar el inventario igualmente.
+Las opciones previstas para crear artefactos usan un directorio de origen y rutas de salida nuevas creadas con acceso privado (archivos `0600` y directorios nuevos `0700` en Unix durante la creación exclusiva; Windows sigue deshabilitado hasta verificar un comportamiento equivalente de ACL/creación privada). El inventario privado registra las huellas originales y las huellas procesadas opcionales y guarda las rutas relativas en campos separados de los hallazgos. Una exportación con `--redact-paths` contiene recuentos agregados y queda excluida de la verificación. Si se alcanza el umbral, se puede generar el inventario igualmente. Las rutas de origen que no puedan representarse sin pérdida como UTF-8 seguro se omiten con cobertura incompleta observable y sin ruta degradada; `scan --allow-incomplete` en modo artefacto conserva la cobertura incompleta registrada y solo suprime el código `3`, y `sanitize` no publica copia para esa entrada.
 
-`sanitize` escribe copias validadas en un directorio nuevo, aplica enmascaramiento fijo por defecto y crea un inventario nuevo cuando se indica `--manifest`. El contexto indicativo de datos sensibles sigue visible. Las copias con avisos se pueden publicar tras la validación y requieren revisión humana antes de incorporarlas al sistema RAG (generación aumentada por recuperación). Los avisos de revisión por sí solos permiten el código 0. Consulta el [contrato de comandos de v0.2.0](docs/v0.2.0-contract.md).
+`sanitize` escribe copias validadas en un directorio nuevo, aplica enmascaramiento fijo (`[REDACTED]`) por defecto y seudónimos por documento `[REDACTED_00001]`–`[REDACTED_99999]` en modo seudonimización, y crea un inventario nuevo cuando se indica `--manifest`. El contexto indicativo de datos sensibles sigue visible. Las copias con avisos se pueden publicar tras la validación y requieren revisión humana antes de incorporarlas al sistema RAG (generación aumentada por recuperación). Los avisos de revisión por sí solos permiten el código 0. La CLI informa del indicador y del recuento de revisión, pero no aplica, verifica ni registra la revisión humana ni la ingesta, y ningún comando se conecta al destino declarado. Consulta el [contrato de comandos de v0.2.0](docs/v0.2.0-contract.md).
 
 ### Alcance de la primera versión (`v0.1.0`)
 
@@ -160,7 +160,7 @@ La precedencia es `4 > 2 > 3 > 0` para `sanitize` y `4 > 2 > 1 > 0` para `verify
 3. **Categorías especiales del RGPD (heurísticas contextuales Art. 9 — planificadas para `v0.2.0`):** Indicadores de salud, afiliación sindical o referencias genéticas/biométricas.
 4. **Secretos técnicos (planificados para `v0.2.0`):** API keys y tokens (OpenAI, Anthropic, AWS, Stripe, GitHub, JWT, claves privadas PEM, *connection strings*) + análisis de entropía de Shannon.
 
-> **Nota terminológica (AEPD / RGPD):** Sustituir identificadores detectados como `[DNI_1]` constituye **saneamiento y seudonimización**, no anonimización legal garantizada, ya que el texto circundante puede permitir la reidentificación. Ver [docs/compliance-mapping.md](docs/compliance-mapping.md).
+> **Nota terminológica (AEPD / RGPD):** Sustituir identificadores detectados con la máscara fija `[REDACTED]` o con un seudónimo por documento como `[REDACTED_00001]` constituye **saneamiento y seudonimización**, no anonimización legal garantizada, ya que el texto circundante puede permitir la reidentificación. Ver [docs/compliance-mapping.md](docs/compliance-mapping.md).
 
 ---
 

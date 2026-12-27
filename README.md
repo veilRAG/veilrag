@@ -55,9 +55,9 @@ Output is privacy-safe: stdout contains only summary counts and `Status` (`COMPL
 
 ### Planned v0.2.0 artifacts and review
 
-The planned artifact options use a directory source and fresh output locations. A private inventory records original-file fingerprints and keeps relative paths separate from findings. An explicit `--redact-paths` export contains aggregate counts and is ineligible for verification. A threshold hit can still produce an inventory.
+The planned artifact options use a directory source and fresh output locations created with private access (Unix `0600` files and `0700` new directories at exclusive creation; Windows remains disabled until equivalent private ACL/creation behavior is verified). A private inventory records original digests and optional processed digests and keeps relative paths separate from findings. An explicit `--redact-paths` export contains aggregate counts and is ineligible for verification. A threshold hit can still produce an inventory. Source paths that cannot be represented losslessly as safe UTF-8 are omitted with observable incomplete coverage and no lossy path; artifact-mode `scan --allow-incomplete` preserves recorded incomplete coverage while suppressing only exit `3`, and `sanitize` publishes no copy for such an entry.
 
-`sanitize` writes validated copies to a fresh directory, uses fixed masking by default and creates a fresh inventory when `--manifest` is supplied. Advisory context remains visible. Copies with advisory findings can be published after validation and require human review before ingestion into a retrieval-augmented generation (RAG) system. Review warnings alone allow status 0. See the [v0.2.0 command contract](docs/v0.2.0-contract.md).
+`sanitize` writes validated copies to a fresh directory, uses fixed masking (`[REDACTED]`) by default and per-document pseudonyms `[REDACTED_00001]`–`[REDACTED_99999]` in pseudonymize mode, and creates a fresh inventory when `--manifest` is supplied. Advisory context remains visible. Copies with advisory findings can be published after validation and require human review before ingestion into a retrieval-augmented generation (RAG) system. Review warnings alone allow status 0. The CLI reports the review flag and count but does not enforce, verify or record human review or ingestion, and no command connects to the declared target. See the [v0.2.0 command contract](docs/v0.2.0-contract.md).
 
 ### First Release Scope (`v0.1.0`)
 
@@ -160,7 +160,7 @@ Precedence is `4 > 2 > 3 > 0` for `sanitize` and `4 > 2 > 1 > 0` for `verify`. V
 3. **GDPR Special Categories (Art. 9 contextual heuristics — planned for `v0.2.0`):** Health/medical indicators, union membership, genetic/biometric references.
 4. **Technical Secrets (planned for `v0.2.0`):** API keys & tokens (OpenAI, Anthropic, AWS, Stripe, GitHub, JWT, PEM private keys, connection strings) + Shannon entropy scoring.
 
-> **Terminology note (AEPD / GDPR):** Replacing detected identifiers such as `[DNI_1]` performs **sanitization and pseudonymization**, not legally guaranteed anonymization, because indirect identifiers may remain in surrounding text. See [docs/compliance-mapping.md](docs/compliance-mapping.md).
+> **Terminology note (AEPD / GDPR):** Replacing detected identifiers with fixed-mask `[REDACTED]` or a per-document pseudonym such as `[REDACTED_00001]` performs **sanitization and pseudonymization**, not legally guaranteed anonymization, because indirect identifiers may remain in surrounding text. See [docs/compliance-mapping.md](docs/compliance-mapping.md).
 
 ---
 
