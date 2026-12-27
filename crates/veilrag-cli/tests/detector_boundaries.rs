@@ -17,6 +17,8 @@ const FILENAME_MARKER: &str = "SYNTH_FILENAME_MARKER_DETECTOR_BOUNDARIES_THETA";
 const PARENT_MARKER: &str = "SYNTH_PARENT_MARKER_DETECTOR_BOUNDARIES_OMEGA";
 
 const CARD_A: &str = "4532 0151 1283 0366";
+const CARD_A_COMPACT: &str = "4532015112830366";
+const CARD_A_HYPHENATED: &str = "4532-0151-1283-0366";
 const IBAN_ES: &str = "ES91 2100 0418 4502 0005 1332";
 const PHONE_GROUPED: &str = "612 345 678";
 const PHONE_COMPACT: &str = "612345678";
@@ -229,6 +231,48 @@ fn financial_grouped_card_and_iban_plain_text_and_json_exit_one() -> Result<(), 
         ExpectedCounts::new(1, 2, 0, 0),
         &[CARD_A, IBAN_ES, card_suffix_iban.as_str()],
     )?;
+    Ok(())
+}
+
+#[test]
+fn financial_card_expiry_controls_exit_one_and_stay_private() -> Result<(), Box<dyn Error>> {
+    let cases = [
+        ("card_exp_right", format!("{CARD_A} exp 12/28"), CARD_A),
+        ("card_exp_left", format!("12/28 exp {CARD_A}"), CARD_A),
+        (
+            "compact_exp_right",
+            format!("{CARD_A_COMPACT} 12/28"),
+            CARD_A_COMPACT,
+        ),
+        (
+            "compact_exp_left",
+            format!("12/28 {CARD_A_COMPACT}"),
+            CARD_A_COMPACT,
+        ),
+        (
+            "hyphen_exp_right",
+            format!("{CARD_A_HYPHENATED} 12/28"),
+            CARD_A_HYPHENATED,
+        ),
+        (
+            "hyphen_exp_left",
+            format!("12/28 {CARD_A_HYPHENATED}"),
+            CARD_A_HYPHENATED,
+        ),
+    ];
+
+    for (case_id, row, card) in cases {
+        let source = format!("{CONTENT_MARKER}\n{row}\n");
+        exercise_case(
+            case_id,
+            "txt",
+            &source,
+            "critical",
+            1,
+            ExpectedCounts::new(1, 0, 0, 0),
+            &[card],
+        )?;
+    }
     Ok(())
 }
 

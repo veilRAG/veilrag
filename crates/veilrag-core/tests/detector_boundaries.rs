@@ -25,6 +25,7 @@ use veilrag_core::{
 // phone/cases.txt, and the grouped form of the standard valid NUSS control.
 const CARD_A: &str = "4532 0151 1283 0366";
 const CARD_A_COMPACT: &str = "4532015112830366";
+const CARD_A_HYPHENATED: &str = "4532-0151-1283-0366";
 const IBAN_ES: &str = "ES91 2100 0418 4502 0005 1332";
 const PHONE_GROUPED: &str = "612 345 678";
 const PHONE_COMPACT: &str = "612345678";
@@ -558,6 +559,80 @@ fn financial_grouped_card_slash_token_boundaries_are_symmetric_and_complete()
         )],
     )?;
     assert_eq!(report.candidates_evaluated(), 1);
+    Ok(())
+}
+
+#[test]
+fn financial_card_expiry_controls_keep_exact_card_spans_across_scanners()
+-> Result<(), Box<dyn Error>> {
+    let card_only = card_scanner()?;
+    let (forward, reverse) = financial_scanners()?;
+
+    let cases = [
+        (format!("{CARD_A} exp 12/28"), 0usize, 19usize, CARD_A),
+        (format!("12/28 exp {CARD_A}"), 10, 29, CARD_A),
+        (format!("{CARD_A_COMPACT} 12/28"), 0, 16, CARD_A_COMPACT),
+        (format!("12/28 {CARD_A_COMPACT}"), 6, 22, CARD_A_COMPACT),
+        (
+            format!("{CARD_A_HYPHENATED} 12/28"),
+            0,
+            19,
+            CARD_A_HYPHENATED,
+        ),
+        (
+            format!("12/28 {CARD_A_HYPHENATED}"),
+            6,
+            25,
+            CARD_A_HYPHENATED,
+        ),
+    ];
+
+    for (input, start, end, card) in cases {
+        let expected = [ExpectedFinding::new(
+            start,
+            end,
+            PaymentCardDetector::ID,
+            Severity::Critical,
+        )];
+        for (label, scanner) in [
+            ("card", &card_only),
+            ("financial_forward", &forward),
+            ("financial_reverse", &reverse),
+        ] {
+            let report = assert_findings(scanner, &input, &expected)?;
+            assert_eq!(
+                report.status(),
+                ScanStatus::Complete,
+                "scanner={label} input={input:?}"
+            );
+            let finding = report.findings().first().ok_or("missing card finding")?;
+            assert_eq!(
+                finding.span().as_range(),
+                start..end,
+                "scanner={label} input={input:?}"
+            );
+            assert_eq!(
+                finding.span().slice(&input),
+                Some(card),
+                "scanner={label} input={input:?}"
+            );
+            assert_eq!(
+                finding.detector_id(),
+                PaymentCardDetector::ID,
+                "scanner={label} input={input:?}"
+            );
+            assert_eq!(
+                finding.severity(),
+                Severity::Critical,
+                "scanner={label} input={input:?}"
+            );
+            assert_eq!(
+                report.candidates_evaluated(),
+                1,
+                "scanner={label} input={input:?}"
+            );
+        }
+    }
     Ok(())
 }
 
