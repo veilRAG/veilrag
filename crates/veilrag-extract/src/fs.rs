@@ -191,10 +191,13 @@ pub(crate) fn structured_format(path: &Path) -> Option<StructuredFormat> {
 
 /// Reads one supported local UTF-8 file and returns a self-wiping outcome.
 ///
-/// The path is checked with `symlink_metadata` before open so a static
-/// symlink, junction or other reparse point is rejected without following it.
-/// A concurrent replacement after this check remains a documented residual
-/// risk under the crate's `forbid(unsafe_code)` policy.
+/// The final meaningful root component is checked with `symlink_metadata`
+/// without trailing redundant separators or `.` components that could make the
+/// OS dereference a terminal link, then the supplied path is evaluated with its
+/// original spelling so a static symlink, junction or other reparse point at the
+/// root is rejected without following it and file-versus-directory path errors
+/// are preserved. A concurrent replacement after these checks remains a
+/// documented residual risk under the crate's `forbid(unsafe_code)` policy.
 pub fn extract_file(path: &Path, config: ExtractionConfig) -> ExtractionOutcome {
     extract_file_with_fs(&StdFileSystem, path, config)
 }
@@ -204,7 +207,7 @@ pub(crate) fn extract_file_with_fs<F: FileSystem>(
     path: &Path,
     config: ExtractionConfig,
 ) -> ExtractionOutcome {
-    match fs.symlink_metadata(path) {
+    match root_metadata(fs, path) {
         Err(error) => ExtractionOutcome::Unreadable(UnreadableReason::Io(error.kind())),
         Ok(metadata) => match metadata.kind {
             EntryKind::LinkOrReparse => {
@@ -216,6 +219,110 @@ pub(crate) fn extract_file_with_fs<F: FileSystem>(
             }
         },
     }
+}
+
+/// Finds the byte or UTF-16 prefix ending at the final meaningful component.
+///
+/// Only trailing redundant separators and trailing `.` components are removed;
+/// preceding components, native spelling, non-Unicode names, relative
+/// prefixes, drive/UNC roots and `..` components are left untouched.
+#[cfg(any(unix, windows))]
+fn root_probe_trim_len<T: Copy + Eq>(
+    units: &[T],
+    is_separator: impl Fn(T) -> bool,
+    dot: T,
+    has_meaningful_component: impl Fn(&[T]) -> bool,
+) -> usize {
+    let mut end = units.len();
+    loop {
+        if end == 0 {
+            break;
+        }
+        let mut without_separators = end;
+        while without_separators > 0 && is_separator(units[without_separators - 1]) {
+            without_separators -= 1;
+        }
+        if without_separators != end {
+            if has_meaningful_component(&units[..without_separators]) {
+                end = without_separators;
+                continue;
+            }
+            break;
+        }
+        if end > 1 && units[end - 1] == dot && is_separator(units[end - 2]) {
+            end -= 1;
+            continue;
+        }
+        break;
+    }
+    end
+}
+
+#[cfg(unix)]
+fn root_probe_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::path::Component;
+
+    let bytes = path.as_os_str().as_bytes();
+    let end = root_probe_trim_len(
+        bytes,
+        |unit| unit == b'/',
+        b'.',
+        |candidate| {
+            Path::new(OsStr::from_bytes(candidate))
+                .components()
+                .any(|component| !matches!(component, Component::RootDir))
+        },
+    );
+    if end == bytes.len() {
+        None
+    } else {
+        Some(PathBuf::from(OsString::from_vec(bytes[..end].to_vec())))
+    }
+}
+
+#[cfg(windows)]
+fn root_probe_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::Component;
+
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let end = root_probe_trim_len(
+        &units,
+        |unit| unit == u16::from(b'\\') || unit == u16::from(b'/'),
+        u16::from(b'.'),
+        |candidate| {
+            PathBuf::from(OsString::from_wide(candidate))
+                .components()
+                .any(|component| !matches!(component, Component::Prefix(_) | Component::RootDir))
+        },
+    );
+    if end == units.len() {
+        None
+    } else {
+        Some(PathBuf::from(OsString::from_wide(&units[..end])))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn root_probe_path(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// Classifies a supplied root path while rejecting a static link or reparse
+/// point at its final meaningful component. Trailing separators and `.`
+/// components can make the OS metadata lookup follow a terminal link, so that
+/// component is probed first; every other result still evaluates the original
+/// spelling so file-versus-directory path errors and counters are unchanged.
+pub(crate) fn root_metadata<F: FileSystem>(fs: &F, path: &Path) -> io::Result<EntryMetadata> {
+    if let Some(probe) = root_probe_path(path)
+        && let Ok(metadata) = fs.symlink_metadata(&probe)
+        && metadata.kind == EntryKind::LinkOrReparse
+    {
+        return Ok(metadata);
+    }
+    fs.symlink_metadata(path)
 }
 
 pub(crate) fn extract_regular_file<F: FileSystem>(
@@ -239,11 +346,26 @@ pub(crate) fn extract_regular_file<F: FileSystem>(
 #[cfg(test)]
 mod tests {
     #[cfg(any(unix, windows))]
+    use std::cell::RefCell;
+    #[cfg(any(unix, windows))]
+    use std::collections::BTreeMap;
+    #[cfg(any(unix, windows))]
     use std::ffi::{OsStr, OsString};
+    #[cfg(any(unix, windows))]
+    use std::io::{self, ErrorKind, Read};
     use std::path::Path;
+    #[cfg(any(unix, windows))]
+    use std::path::PathBuf;
 
+    #[cfg(any(unix, windows))]
+    use super::{
+        DirectoryListing, EntryKind, EntryMetadata, FileSystem, extract_file_with_fs,
+        root_probe_path,
+    };
     use super::{has_supported_extension, structured_format};
     use crate::read::StructuredFormat;
+    #[cfg(any(unix, windows))]
+    use crate::read::{ExtractionConfig, ExtractionOutcome, UnreadableReason};
 
     #[cfg(windows)]
     fn non_unicode_name(prefix: &str, suffix: &str) -> OsString {
@@ -400,6 +522,230 @@ mod tests {
             ),
         ] {
             assert_non_unicode_classification(case, &name, format, supported);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+        let mut spelled = path.as_os_str().to_os_string();
+        spelled.push(suffix);
+        PathBuf::from(spelled)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn assert_root_probe(path: &Path, expected: Option<&OsStr>) {
+        assert_eq!(
+            root_probe_path(path).as_deref().map(Path::as_os_str),
+            expected,
+            "unexpected root probe for {path:?}"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn t05_6_root_probe_lexical_policy_preserves_component_semantics() {
+        let separator = std::path::MAIN_SEPARATOR;
+        let root = Path::new("root");
+        assert_root_probe(root, None);
+        assert_root_probe(
+            &with_suffix(root, &separator.to_string()),
+            Some(OsStr::new("root")),
+        );
+        assert_root_probe(
+            &with_suffix(root, &format!("{separator}{separator}")),
+            Some(OsStr::new("root")),
+        );
+        assert_root_probe(
+            &with_suffix(root, &format!("{separator}.")),
+            Some(OsStr::new("root")),
+        );
+        assert_root_probe(
+            &with_suffix(root, &format!("{separator}.{separator}")),
+            Some(OsStr::new("root")),
+        );
+        assert_root_probe(
+            &with_suffix(root, &format!("{separator}.{separator}.{separator}")),
+            Some(OsStr::new("root")),
+        );
+        assert_root_probe(&with_suffix(root, &format!("{separator}..")), None);
+        let parent = with_suffix(root, &format!("{separator}.."));
+        let parent_trailing = with_suffix(&parent, &separator.to_string());
+        assert_root_probe(&parent_trailing, Some(parent.as_os_str()));
+        let parent_dot = with_suffix(&parent, &format!("{separator}."));
+        assert_root_probe(&parent_dot, Some(parent.as_os_str()));
+        let internal_parent = with_suffix(
+            &with_suffix(root, &format!("{separator}.")),
+            &format!("{separator}.."),
+        );
+        assert_root_probe(&internal_parent, None);
+        let lexical = root.join("missing").join("..").join("link");
+        let lexical_variant = with_suffix(&lexical, &format!("{separator}.{separator}"));
+        assert_root_probe(&lexical_variant, Some(lexical.as_os_str()));
+        assert_root_probe(Path::new("."), None);
+        assert_root_probe(
+            &with_suffix(Path::new("."), &separator.to_string()),
+            Some(OsStr::new(".")),
+        );
+        assert_root_probe(
+            &with_suffix(Path::new("."), &format!("{separator}.")),
+            Some(OsStr::new(".")),
+        );
+        assert_root_probe(Path::new(".."), None);
+        assert_root_probe(
+            &with_suffix(Path::new(".."), &format!("{separator}.")),
+            Some(OsStr::new("..")),
+        );
+        assert_root_probe(
+            &with_suffix(Path::new("..."), &format!("{separator}.")),
+            Some(OsStr::new("...")),
+        );
+        let relative = Path::new(".").join("root");
+        let relative_dot = with_suffix(&relative, &format!("{separator}."));
+        assert_root_probe(&relative_dot, Some(relative.as_os_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t05_6_root_probe_preserves_unix_roots_double_slash_and_non_unicode() {
+        use std::os::unix::ffi::OsStringExt;
+
+        assert_root_probe(Path::new("/"), None);
+        assert_root_probe(Path::new("//"), None);
+        assert_root_probe(Path::new("///"), None);
+        let absolute = Path::new("/root/link");
+        assert_root_probe(&with_suffix(absolute, "/./"), Some(absolute.as_os_str()));
+        let double_slash = Path::new("//server/share/link");
+        assert_root_probe(
+            &with_suffix(double_slash, "/./"),
+            Some(double_slash.as_os_str()),
+        );
+        let name = OsString::from_vec(b"root_\xFF/missing/../link_\xFE".to_vec());
+        let non_unicode = PathBuf::from(&name);
+        assert_root_probe(
+            &with_suffix(&non_unicode, "/./"),
+            Some(non_unicode.as_os_str()),
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn t05_6_root_probe_preserves_windows_drive_unc_and_non_unicode() {
+        use std::os::windows::ffi::OsStringExt;
+
+        assert_root_probe(Path::new(r"C:\"), None);
+        assert_root_probe(Path::new(r"C:\root"), None);
+        let drive = Path::new(r"C:\root\missing\..\link");
+        assert_root_probe(&with_suffix(drive, r"\.\"), Some(drive.as_os_str()));
+        let forward = Path::new(r"C:/root/link");
+        assert_root_probe(&with_suffix(forward, "/./"), Some(forward.as_os_str()));
+        let unc = Path::new(r"\\server\share\root\link");
+        assert_root_probe(&with_suffix(unc, r"\.\"), Some(unc.as_os_str()));
+        assert_root_probe(Path::new(r"\\server\share\"), None);
+        assert_root_probe(Path::new(r"\\?\C:\"), None);
+        let name = OsString::from_wide(&[0x72, 0x6F, 0x6F, 0x74, 0xD800]);
+        let non_unicode = PathBuf::from(&name);
+        assert_root_probe(&with_suffix(&non_unicode, r"\.\"), Some(name.as_os_str()));
+    }
+
+    #[cfg(any(unix, windows))]
+    struct RootClassificationFs {
+        metadata: BTreeMap<OsString, Result<EntryKind, ErrorKind>>,
+        opened: RefCell<Vec<PathBuf>>,
+    }
+
+    #[cfg(any(unix, windows))]
+    impl RootClassificationFs {
+        fn new() -> Self {
+            Self {
+                metadata: BTreeMap::new(),
+                opened: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn set(&mut self, path: &Path, result: Result<EntryKind, ErrorKind>) {
+            self.metadata
+                .insert(path.as_os_str().to_os_string(), result);
+        }
+
+        fn opened(&self) -> Vec<PathBuf> {
+            self.opened.borrow().clone()
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    impl FileSystem for RootClassificationFs {
+        fn symlink_metadata(&self, path: &Path) -> io::Result<EntryMetadata> {
+            match self.metadata.get(path.as_os_str()) {
+                Some(Ok(kind)) => Ok(EntryMetadata { kind: *kind }),
+                Some(Err(kind)) => Err((*kind).into()),
+                None => Err(ErrorKind::NotFound.into()),
+            }
+        }
+
+        fn read_directory(
+            &self,
+            _path: &Path,
+            _max_entries: usize,
+        ) -> io::Result<DirectoryListing> {
+            Err(ErrorKind::Unsupported.into())
+        }
+
+        fn canonicalize(&self, _path: &Path) -> io::Result<PathBuf> {
+            Err(ErrorKind::Unsupported.into())
+        }
+
+        fn open_reader(&self, path: &Path) -> io::Result<Box<dyn Read>> {
+            self.opened.borrow_mut().push(path.to_path_buf());
+            Err(ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn t05_6_direct_extraction_rejects_link_probe_for_trailing_root_suffixes() {
+        let separator = std::path::MAIN_SEPARATOR;
+        let link = Path::new("link");
+        let variants = [
+            PathBuf::from(link),
+            with_suffix(link, &separator.to_string()),
+            with_suffix(link, &format!("{separator}.")),
+            with_suffix(link, &format!("{separator}.{separator}")),
+            with_suffix(link, &format!("{separator}{separator}")),
+        ];
+        for variant in variants {
+            let mut fs = RootClassificationFs::new();
+            // Simulate the OS reporting a directory for a link when the
+            // supplied root spelling ends in separators or a `.` component.
+            fs.set(&variant, Ok(EntryKind::Directory));
+            fs.set(link, Ok(EntryKind::LinkOrReparse));
+            assert_eq!(
+                extract_file_with_fs(&fs, &variant, ExtractionConfig::default()),
+                ExtractionOutcome::Unreadable(UnreadableReason::RejectedLink),
+                "variant={variant:?}"
+            );
+            assert!(fs.opened().is_empty(), "variant={variant:?}");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn t05_6_direct_extraction_keeps_original_file_semantics_for_directory_spelling() {
+        let separator = std::path::MAIN_SEPARATOR;
+        let file = Path::new("SYNTH_FILE_ROOT.txt");
+        let variants = [
+            with_suffix(file, &separator.to_string()),
+            with_suffix(file, &format!("{separator}.")),
+        ];
+        for variant in variants {
+            let mut fs = RootClassificationFs::new();
+            fs.set(file, Ok(EntryKind::File));
+            fs.set(&variant, Err(ErrorKind::NotADirectory));
+            assert_eq!(
+                extract_file_with_fs(&fs, &variant, ExtractionConfig::default()),
+                ExtractionOutcome::Unreadable(UnreadableReason::Io(ErrorKind::NotADirectory)),
+                "variant={variant:?}"
+            );
+            assert!(fs.opened().is_empty(), "variant={variant:?}");
         }
     }
 }

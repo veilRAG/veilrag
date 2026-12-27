@@ -6,6 +6,7 @@ mod common;
 use std::error::Error;
 use std::fs;
 use std::io::ErrorKind;
+use std::path::{MAIN_SEPARATOR, PathBuf};
 
 use common::TestDir;
 use veilrag_extract::{
@@ -15,6 +16,18 @@ use veilrag_extract::{
 
 fn default_budget() -> TraversalBudget {
     TraversalBudget::default()
+}
+
+fn assert_root_error_private(error: RootError, markers: &[&str]) {
+    let debug = format!("{error:?}");
+    let display = format!("{error}");
+    for marker in markers {
+        assert!(!debug.contains(marker), "root error debug disclosed marker");
+        assert!(
+            !display.contains(marker),
+            "root error display disclosed marker"
+        );
+    }
 }
 
 fn texts(report: &TraversalReport) -> Vec<Option<&str>> {
@@ -68,6 +81,252 @@ fn t05_1_root_file_traversal_and_root_errors_do_not_leak_paths() -> Result<(), B
     assert!(report.is_complete());
     assert_eq!(report.counters().directories_visited(), 1);
 
+    Ok(())
+}
+
+#[test]
+fn t05_6_ordinary_directory_root_spellings_retain_traversal_behavior() -> Result<(), Box<dyn Error>>
+{
+    const PARENT_MARKER: &str = "SYNTH_ROOT_PARENT_MARKER";
+    let dir = TestDir::new()?;
+    dir.create_dir(PARENT_MARKER)?;
+    let alpha_bytes = b"ID 12345678Z\nSYNTH_ROOT_ALPHA_CONTENT";
+    let beta_bytes = b"ID 00123456S\nSYNTH_ROOT_BETA_CONTENT";
+    let alpha_text = std::str::from_utf8(alpha_bytes)?;
+    let beta_text = std::str::from_utf8(beta_bytes)?;
+    let alpha = dir.write(
+        &format!("{PARENT_MARKER}/root/SYNTH_ALPHA.txt"),
+        alpha_bytes,
+    )?;
+    let beta = dir.write(
+        &format!("{PARENT_MARKER}/root/nested/SYNTH_BETA.txt"),
+        beta_bytes,
+    )?;
+    let root = dir.path(&format!("{PARENT_MARKER}/root"));
+
+    let baseline = traverse_root(&root, ExtractionConfig::default(), default_budget())?;
+    assert_eq!(texts(&baseline), vec![Some(alpha_text), Some(beta_text)]);
+    assert!(baseline.is_complete());
+    assert!(baseline.signals().is_complete());
+    let counters = baseline.counters();
+    assert_eq!(counters.files_discovered(), 2);
+    assert_eq!(counters.files_extracted(), 2);
+    assert_eq!(counters.files_analyzed(), 2);
+    assert_eq!(counters.directories_visited(), 2);
+    assert_eq!(counters.directory_entries(), 3);
+    let privacy_markers = [
+        PARENT_MARKER,
+        "SYNTH_ALPHA",
+        "SYNTH_BETA",
+        alpha_text,
+        beta_text,
+        "12345678Z",
+        "00123456S",
+    ];
+    let debug = format!("{baseline:?}");
+    for marker in privacy_markers {
+        assert!(
+            !debug.contains(marker),
+            "baseline report debug disclosed a marker"
+        );
+    }
+
+    let mut trailing = root.as_os_str().to_os_string();
+    trailing.push(MAIN_SEPARATOR.to_string());
+    let repeated = {
+        #[cfg(unix)]
+        {
+            let mut repeated = root.as_os_str().to_os_string();
+            repeated.push("//");
+            Some(("repeated-separator", PathBuf::from(repeated)))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    };
+    let variants = [
+        ("trailing-separator", PathBuf::from(trailing)),
+        ("dot-component", root.join(".")),
+        ("child-parent", root.join("nested").join("..")),
+        ("parent-roundtrip", root.join("..").join("root")),
+    ]
+    .into_iter()
+    .chain(repeated);
+    for (case_id, variant) in variants {
+        let report = traverse_root(&variant, ExtractionConfig::default(), default_budget())?;
+        assert_eq!(report, baseline, "unexpected root behavior case={case_id}");
+        let debug = format!("{report:?}");
+        for marker in privacy_markers {
+            assert!(
+                !debug.contains(marker),
+                "report debug disclosed a marker case={case_id}"
+            );
+        }
+        assert_eq!(
+            fs::read(&alpha)?,
+            alpha_bytes,
+            "root variant changed alpha bytes case={case_id}"
+        );
+        assert_eq!(
+            fs::read(&beta)?,
+            beta_bytes,
+            "root variant changed beta bytes case={case_id}"
+        );
+    }
+
+    let lexical = root.join("missing").join("..");
+    let Err(error) = traverse_root(&lexical, ExtractionConfig::default(), default_budget()) else {
+        return Err("expected missing lexical directory component to fail".into());
+    };
+    assert!(matches!(error, RootError::Io(_)));
+    assert_root_error_private(error, &privacy_markers);
+    assert_eq!(fs::read(&alpha)?, alpha_bytes);
+    assert_eq!(fs::read(&beta)?, beta_bytes);
+    Ok(())
+}
+
+#[test]
+fn t05_6_ordinary_file_roots_require_real_path_semantics() -> Result<(), Box<dyn Error>> {
+    const FILENAME: &str = "SYNTH_FILE_ROOT_NAME.txt";
+    const CONTENT: &str = "SYNTH_FILE_ROOT_MARKER";
+    let dir = TestDir::new()?;
+    let bytes = format!("ID 12345678Z\n{CONTENT}").into_bytes();
+    let file = dir.write(&format!("root/{FILENAME}"), &bytes)?;
+    let markers = [FILENAME, CONTENT, "12345678Z"];
+    let root = dir.path("root");
+
+    for (case_id, valid) in [
+        ("exact", file.clone()),
+        ("dot-component", root.join(".").join(FILENAME)),
+    ] {
+        let report = traverse_root(&valid, ExtractionConfig::default(), default_budget())?;
+        assert_eq!(
+            texts(&report),
+            vec![Some(std::str::from_utf8(&bytes)?)],
+            "valid file root case={case_id}"
+        );
+        assert!(report.is_complete(), "valid file root case={case_id}");
+        assert_eq!(report.counters().files_discovered(), 1);
+        assert_eq!(report.counters().files_extracted(), 1);
+        assert_eq!(report.counters().directories_visited(), 0);
+        let debug = format!("{report:?}");
+        for marker in markers {
+            assert!(
+                !debug.contains(marker),
+                "valid file root debug disclosed a marker case={case_id}"
+            );
+        }
+        assert_eq!(fs::read(&file)?, bytes, "valid file root changed bytes");
+    }
+
+    let mut trailing = file.as_os_str().to_os_string();
+    trailing.push(MAIN_SEPARATOR.to_string());
+    let invalid = [
+        ("trailing-separator", PathBuf::from(trailing)),
+        ("dot-component", file.join(".")),
+        ("parent-component", file.join("..")),
+        ("child-component", file.join("child.txt")),
+        (
+            "missing-intermediate",
+            root.join("missing").join("..").join(FILENAME),
+        ),
+    ];
+    for (case_id, path) in invalid {
+        let Err(error) = traverse_root(&path, ExtractionConfig::default(), default_budget()) else {
+            return Err(format!("expected invalid file-root spelling case={case_id}").into());
+        };
+        assert!(
+            matches!(error, RootError::Io(_)),
+            "expected path error case={case_id}"
+        );
+        assert_root_error_private(error, &markers);
+        assert_eq!(
+            fs::read(&file)?,
+            bytes,
+            "invalid file root changed bytes case={case_id}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn t05_6_supported_non_utf8_unix_root_names_are_preserved() -> Result<(), Box<dyn Error>> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    fn non_utf8(bytes: &[u8]) -> OsString {
+        let name = OsString::from_vec(bytes.to_vec());
+        assert!(name.to_str().is_none());
+        name
+    }
+
+    fn sorted_names(path: &std::path::Path) -> Result<Vec<OsString>, Box<dyn Error>> {
+        let mut names: Vec<_> = fs::read_dir(path)?
+            .map(|entry| entry.map(|value| value.file_name()))
+            .collect::<Result<Vec<_>, _>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    const PARENT_MARKER: &str = "SYNTH_NON_UTF8_ROOT_PARENT";
+    let dir = TestDir::new()?;
+    let parent = dir.create_dir(PARENT_MARKER)?;
+    let root_name = non_utf8(b"root_\xFF");
+    let root = parent.join(&root_name);
+    fs::create_dir(&root)?;
+    let child_name = non_utf8(b"child_\xFE.txt");
+    let child = root.join(&child_name);
+    let dir_bytes = b"ID 12345678Z\nSYNTH_NON_UTF8_ROOT_CONTENT";
+    fs::write(&child, dir_bytes)?;
+    let direct_name = non_utf8(b"direct_\xFF.txt");
+    let direct = parent.join(&direct_name);
+    let file_bytes = b"SYNTH_NON_UTF8_FILE_CONTENT";
+    fs::write(&direct, file_bytes)?;
+
+    assert!(root.to_str().is_none());
+    assert!(child.to_str().is_none());
+    assert!(direct.to_str().is_none());
+    let root_names_before = sorted_names(&root)?;
+    let parent_names_before = sorted_names(&parent)?;
+    assert_eq!(root_names_before, vec![child_name]);
+    assert!(parent_names_before.contains(&root_name));
+    assert!(parent_names_before.contains(&direct_name));
+
+    let markers = [
+        PARENT_MARKER,
+        "SYNTH_NON_UTF8_ROOT_CONTENT",
+        "SYNTH_NON_UTF8_FILE_CONTENT",
+        "12345678Z",
+    ];
+    let report = traverse_root(&root, ExtractionConfig::default(), default_budget())?;
+    assert_eq!(texts(&report), vec![Some(std::str::from_utf8(dir_bytes)?)]);
+    assert!(report.is_complete());
+    assert_eq!(report.counters().files_discovered(), 1);
+    assert_eq!(report.counters().files_extracted(), 1);
+    assert_eq!(report.counters().directories_visited(), 1);
+    let debug = format!("{report:?}");
+    for marker in markers {
+        assert!(!debug.contains(marker), "non-UTF-8 directory report leaked");
+    }
+    assert_eq!(fs::read(&child)?, dir_bytes);
+    assert_eq!(sorted_names(&root)?, root_names_before);
+    assert_eq!(sorted_names(&parent)?, parent_names_before);
+
+    let report = traverse_root(&direct, ExtractionConfig::default(), default_budget())?;
+    assert_eq!(texts(&report), vec![Some(std::str::from_utf8(file_bytes)?)]);
+    assert!(report.is_complete());
+    assert_eq!(report.counters().files_discovered(), 1);
+    assert_eq!(report.counters().files_extracted(), 1);
+    assert_eq!(report.counters().directories_visited(), 0);
+    let debug = format!("{report:?}");
+    for marker in markers {
+        assert!(!debug.contains(marker), "non-UTF-8 file report leaked");
+    }
+    assert_eq!(fs::read(&direct)?, file_bytes);
+    assert_eq!(sorted_names(&root)?, root_names_before);
+    assert_eq!(sorted_names(&parent)?, parent_names_before);
     Ok(())
 }
 
