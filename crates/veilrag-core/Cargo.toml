@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+serde_core = { version = "1.0.230", default-features = false, features = ["alloc"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }
 
 [lints]
 workspace = true
