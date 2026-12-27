@@ -2,6 +2,7 @@ use std::io::{self, Write};
 
 use veilrag_core::registry::{BUILTIN_DETECTOR_COUNT, BuiltinDetector};
 
+use crate::sanitize::evidence::SanitizeBatchSummary;
 use crate::scan::Summary;
 
 const ALWAYS_SHOWN_DETECTORS: [BuiltinDetector; 6] = [
@@ -150,6 +151,29 @@ fn write_row(out: &mut impl Write, label: &str, value: impl std::fmt::Display) -
     out.write_all(b"\n")
 }
 
+pub(crate) fn render_sanitize(
+    out: &mut impl Write,
+    summary: &SanitizeBatchSummary,
+) -> io::Result<()> {
+    if summary.review_required > summary.published {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "review required count exceeds published copy count",
+        ));
+    }
+
+    write_row(out, "Published", summary.published)?;
+    write_row(out, "Withheld", summary.withheld)?;
+    write_row(out, "Review required", summary.review_required)?;
+    write_row(
+        out,
+        "Incomplete",
+        if summary.incomplete { "yes" } else { "no" },
+    )?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
@@ -157,7 +181,8 @@ mod tests {
 
     use veilrag_core::registry::{BUILTIN_DETECTOR_COUNT, BuiltinDetector};
 
-    use super::{OPTIONAL_DETECTORS, detector_label, render};
+    use super::{OPTIONAL_DETECTORS, detector_label, render, render_sanitize};
+    use crate::sanitize::evidence::SanitizeBatchSummary;
     use crate::scan::Summary;
 
     const SAMPLE_OUTPUT: &str = "\
@@ -510,6 +535,55 @@ Status: COMPLETE
             Ok(()) => return Err("expected BrokenPipe from failing sink".into()),
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn renders_sanitize_summary_with_exact_frozen_format() -> Result<(), Box<dyn Error>> {
+        let mut out = Vec::new();
+        let complete = SanitizeBatchSummary {
+            published: 3,
+            withheld: 0,
+            review_required: 2,
+            incomplete: false,
+        };
+        render_sanitize(&mut out, &complete)?;
+        assert_eq!(
+            String::from_utf8(out)?,
+            "Published: 3\nWithheld: 0\nReview required: 2\nIncomplete: no\n"
+        );
+
+        let mut incomplete_out = Vec::new();
+        let incomplete = SanitizeBatchSummary {
+            published: 2,
+            withheld: 1,
+            review_required: 1,
+            incomplete: true,
+        };
+        render_sanitize(&mut incomplete_out, &incomplete)?;
+        assert_eq!(
+            String::from_utf8(incomplete_out)?,
+            "Published: 2\nWithheld: 1\nReview required: 1\nIncomplete: yes\n"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_sanitize_review_count_above_published_without_writing() -> Result<(), Box<dyn Error>>
+    {
+        let invalid = SanitizeBatchSummary {
+            published: 1,
+            withheld: 2,
+            review_required: 2,
+            incomplete: true,
+        };
+        let mut out = Vec::new();
+        match render_sanitize(&mut out, &invalid) {
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::InvalidData),
+            Ok(()) => return Err("expected InvalidData for inconsistent sanitize counts".into()),
+        }
+        assert!(out.is_empty());
         Ok(())
     }
 

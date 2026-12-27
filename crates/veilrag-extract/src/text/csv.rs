@@ -7,7 +7,10 @@
 //! carriage return is valid only as the first half of CRLF: a bare CR is a
 //! syntax error, while a truncated input cut just after CR waits for its LF.
 
-use super::{InputEnd, LimitKind, ParseError, ParseLimits, ParseResult, SegmentKind, SegmentSink};
+use super::{
+    CsvTerminator, InputEnd, LimitKind, ParseError, ParseLimits, ParseResult, SegmentKind,
+    SegmentSink, StructureEvent,
+};
 
 /// Scans a CSV document and emits each cell as a `CsvCell` segment.
 pub(crate) fn parse<S: SegmentSink + ?Sized>(
@@ -40,11 +43,9 @@ enum CellOutcome {
 impl<S: SegmentSink + ?Sized> CsvParser<'_, S> {
     fn parse_document(&mut self, bytes: &[u8]) -> ParseResult {
         let len = bytes.len();
-        let mut pos = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            3
-        } else {
-            0
-        };
+        let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+        self.sink.structure(StructureEvent::Bom(has_bom))?;
+        let mut pos = if has_bom { 3 } else { 0 };
         let mut at_record_start = true;
 
         loop {
@@ -56,6 +57,10 @@ impl<S: SegmentSink + ?Sized> CsvParser<'_, S> {
                     InputEnd::Truncated => Err(ParseError::Limit(LimitKind::FileBytes)),
                     InputEnd::Eof => {
                         self.begin_segment(SegmentKind::CsvCell, pos)?;
+                        self.sink.structure(StructureEvent::CsvCell {
+                            quoted: false,
+                            terminator: CsvTerminator::Eof,
+                        })?;
                         self.sink.end(pos)
                     }
                 };
@@ -130,21 +135,33 @@ impl<S: SegmentSink + ?Sized> CsvParser<'_, S> {
                 if run_start < cell_end {
                     self.sink.borrowed(run_start..cell_end)?;
                 }
+                self.sink.structure(StructureEvent::CsvCell {
+                    quoted: true,
+                    terminator: CsvTerminator::Eof,
+                })?;
                 self.sink.end(cell_end)?;
                 return Ok(CellOutcome::Finished);
             }
 
             let next = bytes[after_quote];
-            let (next_pos, next_record_start) = match next {
-                b',' => (after_quote + 1, false),
-                b'\n' => (after_quote + 1, true),
-                b'\r' => (self.crlf_tail(bytes, after_quote)?, true),
+            let (next_pos, next_record_start, terminator) = match next {
+                b',' => (after_quote + 1, false, CsvTerminator::Comma),
+                b'\n' => (after_quote + 1, true, CsvTerminator::Lf),
+                b'\r' => (
+                    self.crlf_tail(bytes, after_quote)?,
+                    true,
+                    CsvTerminator::CrLf,
+                ),
                 _ => return Err(ParseError::Syntax),
             };
 
             if run_start < cell_end {
                 self.sink.borrowed(run_start..cell_end)?;
             }
+            self.sink.structure(StructureEvent::CsvCell {
+                quoted: true,
+                terminator,
+            })?;
             self.sink.end(cell_end)?;
             return Ok(CellOutcome::Next {
                 pos: next_pos,
@@ -171,6 +188,10 @@ impl<S: SegmentSink + ?Sized> CsvParser<'_, S> {
                         if start < i {
                             self.sink.borrowed(start..i)?;
                         }
+                        self.sink.structure(StructureEvent::CsvCell {
+                            quoted: false,
+                            terminator: CsvTerminator::Eof,
+                        })?;
                         self.sink.end(i)?;
                         Ok(CellOutcome::Finished)
                     }
@@ -182,6 +203,10 @@ impl<S: SegmentSink + ?Sized> CsvParser<'_, S> {
                     if start < i {
                         self.sink.borrowed(start..i)?;
                     }
+                    self.sink.structure(StructureEvent::CsvCell {
+                        quoted: false,
+                        terminator: CsvTerminator::Comma,
+                    })?;
                     self.sink.end(i)?;
                     return Ok(CellOutcome::Next {
                         pos: i + 1,
@@ -192,6 +217,10 @@ impl<S: SegmentSink + ?Sized> CsvParser<'_, S> {
                     if start < i {
                         self.sink.borrowed(start..i)?;
                     }
+                    self.sink.structure(StructureEvent::CsvCell {
+                        quoted: false,
+                        terminator: CsvTerminator::Lf,
+                    })?;
                     self.sink.end(i)?;
                     return Ok(CellOutcome::Next {
                         pos: i + 1,
@@ -205,6 +234,10 @@ impl<S: SegmentSink + ?Sized> CsvParser<'_, S> {
                     if start < i {
                         self.sink.borrowed(start..i)?;
                     }
+                    self.sink.structure(StructureEvent::CsvCell {
+                        quoted: false,
+                        terminator: CsvTerminator::CrLf,
+                    })?;
                     self.sink.end(i)?;
                     return Ok(CellOutcome::Next {
                         pos: next,

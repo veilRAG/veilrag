@@ -9,6 +9,7 @@ mod finding;
 pub mod manifest;
 pub mod policy;
 pub mod registry;
+pub mod sanitizer;
 mod scanner;
 mod span;
 

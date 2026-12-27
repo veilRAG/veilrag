@@ -6,6 +6,9 @@ use zeroize::Zeroize;
 pub(crate) type DropObserver = Box<dyn FnMut(&[u8])>;
 
 #[cfg(test)]
+pub(crate) type FullDropObserver = Box<dyn FnMut(&[u8], usize)>;
+
+#[cfg(test)]
 pub(crate) type GrowthObserver = Box<dyn FnMut(&[u8], usize)>;
 
 #[cfg(test)]
@@ -70,6 +73,8 @@ pub(crate) struct SensitiveBuffer {
     #[cfg(test)]
     observer: Option<DropObserver>,
     #[cfg(test)]
+    full_drop_observer: Option<FullDropObserver>,
+    #[cfg(test)]
     growth_observer: Option<GrowthObserver>,
     #[cfg(test)]
     reset_observer: Option<ResetObserver>,
@@ -83,6 +88,8 @@ impl SensitiveBuffer {
             #[cfg(test)]
             observer: None,
             #[cfg(test)]
+            full_drop_observer: None,
+            #[cfg(test)]
             growth_observer: None,
             #[cfg(test)]
             reset_observer: None,
@@ -95,6 +102,7 @@ impl SensitiveBuffer {
             storage: Vec::new(),
             len: 0,
             observer,
+            full_drop_observer: None,
             growth_observer: None,
             reset_observer: None,
         }
@@ -110,6 +118,7 @@ impl SensitiveBuffer {
             storage: Vec::new(),
             len: 0,
             observer,
+            full_drop_observer: None,
             growth_observer,
             reset_observer,
         }
@@ -125,6 +134,38 @@ impl SensitiveBuffer {
         self.observer = observer;
         self.growth_observer = growth_observer;
         self.reset_observer = reset_observer;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_full_drop_observer(&mut self, observer: Option<FullDropObserver>) {
+        self.full_drop_observer = observer;
+    }
+
+    /// Fallibly reserves at least `exact_capacity` bytes in a single
+    /// zero-initialized allocation, wiping any previous buffer before release.
+    pub(crate) fn try_reserve_exact(&mut self, exact_capacity: usize) -> Result<(), ()> {
+        if exact_capacity <= self.storage.len() {
+            return Ok(());
+        }
+        let mut replacement = Vec::new();
+        replacement
+            .try_reserve_exact(exact_capacity)
+            .map_err(|_| ())?;
+        let allocated = replacement.capacity();
+        replacement.resize(allocated, 0);
+        replacement[..self.len].copy_from_slice(&self.storage[..self.len]);
+
+        #[cfg(test)]
+        let old_len = self.len;
+        let mut old = core::mem::replace(&mut self.storage, replacement);
+        old.as_mut_slice().zeroize();
+        old.spare_capacity_mut().zeroize();
+        #[cfg(test)]
+        if let Some(observer) = self.growth_observer.as_mut() {
+            observer(&old, old_len);
+        }
+        drop(old);
+        Ok(())
     }
 
     /// Fallibly grows the protected allocation by first allocating and filling
@@ -238,53 +279,12 @@ impl SensitiveBuffer {
 
     /// Converts accumulated bytes to text without lossy conversion.
     ///
-    /// On invalid UTF-8, the recovered `FromUtf8Error::into_bytes()` buffer is
-    /// returned in a sensitive wrapper so the caller drops and wipes it.
-    pub(crate) fn into_text(mut self) -> Result<SensitiveText, Self> {
-        let len = self.len;
-        self.len = 0;
-        let mut storage = core::mem::take(&mut self.storage);
-        storage.truncate(len);
-        #[cfg(test)]
-        let observer = self.observer.take();
-
-        match String::from_utf8(storage) {
-            Ok(text) => {
-                let validated = text.into_bytes();
-                let validated_len = validated.len();
-                #[cfg(test)]
-                let buffer = Self {
-                    storage: validated,
-                    len: validated_len,
-                    observer,
-                    growth_observer: None,
-                    reset_observer: None,
-                };
-                #[cfg(not(test))]
-                let buffer = Self {
-                    storage: validated,
-                    len: validated_len,
-                };
-                Ok(SensitiveText { buffer })
-            }
-            Err(error) => {
-                let recovered = error.into_bytes();
-                let recovered_len = recovered.len();
-                #[cfg(test)]
-                let buffer = Self {
-                    storage: recovered,
-                    len: recovered_len,
-                    observer,
-                    growth_observer: None,
-                    reset_observer: None,
-                };
-                #[cfg(not(test))]
-                let buffer = Self {
-                    storage: recovered,
-                    len: recovered_len,
-                };
-                Err(buffer)
-            }
+    /// Keeps `storage.len() == storage.capacity()` so both initialized content
+    /// and trailing spare bytes remain zeroized and observable on drop.
+    pub(crate) fn into_text(self) -> Result<SensitiveText, Self> {
+        match core::str::from_utf8(self.as_bytes()) {
+            Ok(_) => Ok(SensitiveText { buffer: self }),
+            Err(_) => Err(self),
         }
     }
 }
@@ -299,6 +299,10 @@ impl Drop for SensitiveBuffer {
         #[cfg(test)]
         if let Some(mut observer) = self.observer.take() {
             observer(&self.storage[..observed_len]);
+        }
+        #[cfg(test)]
+        if let Some(mut observer) = self.full_drop_observer.take() {
+            observer(&self.storage, observed_len);
         }
     }
 }
