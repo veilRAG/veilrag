@@ -448,3 +448,142 @@ impl fmt::Display for ManifestSerializeError {
 }
 
 impl Error for ManifestSerializeError {}
+
+/// Privacy-safe error returned when a parsed manifest is not eligible for
+/// independent source verification.
+///
+/// `Debug` and `Display` never interpolate paths, labels, digests, or content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationEligibilityError {
+    /// Redacted reports omit per-document identities and digests and cannot be verified.
+    RedactedReport,
+    /// Only complete inventories without omissions or incomplete/withheld documents can be verified.
+    IncompleteCoverage,
+    /// An inventory with zero listed documents cannot be verified.
+    EmptyInventory,
+    /// A listed document lacks an original-byte SHA-256 digest.
+    MissingOriginalDigest,
+}
+
+impl fmt::Display for VerificationEligibilityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::RedactedReport => {
+                f.write_str("redacted reports are not eligible for source verification")
+            }
+            Self::IncompleteCoverage => {
+                f.write_str("incomplete inventories are not eligible for source verification")
+            }
+            Self::EmptyInventory => {
+                f.write_str("empty inventories are not eligible for source verification")
+            }
+            Self::MissingOriginalDigest => f.write_str(
+                "inventory documents without original digests are not eligible for verification",
+            ),
+        }
+    }
+}
+
+impl Error for VerificationEligibilityError {}
+
+/// Privacy-safe error returned during incremental bounded manifest parsing and
+/// validation (T16.2).
+///
+/// `Debug` and `Display` never interpolate raw JSON text, field names, paths,
+/// declared target labels, SHA-256 digests, or raw document content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestParseError {
+    /// Input exceeds `max_artifact_bytes`.
+    ByteLimitExceeded,
+    /// Input bytes are not valid UTF-8.
+    InvalidUtf8,
+    /// Input violates RFC 8259 JSON syntax.
+    InvalidJson,
+    /// Non-whitespace trailing data appeared after the root JSON value.
+    TrailingData,
+    /// Container nesting depth exceeded `max_nesting_depth` (root container = 1).
+    NestingDepthExceeded,
+    /// A decoded JSON object key or string value exceeded `max_decoded_string_bytes`.
+    StringLimitExceeded,
+    /// A JSON object contained duplicate decoded keys.
+    DuplicateKey,
+    /// A JSON object contained an unknown or disallowed field.
+    UnknownField,
+    /// A required field was missing from a JSON object.
+    MissingField,
+    /// A JSON value had the wrong JSON type for its schema field.
+    InvalidType,
+    /// A JSON number was negative, fractional, exponent-formatted, or overflowed `u64`.
+    InvalidNumber,
+    /// `manifest_schema_version` is not supported (expected `"1.0"`).
+    UnsupportedSchemaVersion,
+    /// `artifact_kind` is not a supported manifest artifact kind.
+    UnsupportedArtifactKind,
+    /// A closed-set string field contained an unrecognized value.
+    InvalidEnumValue,
+    /// A manifest domain, path, digest, cap, or state-combination invariant failed.
+    Validation(ManifestError),
+    /// A parsed manifest failed verification eligibility checks.
+    NotVerifiable(VerificationEligibilityError),
+}
+
+impl From<ManifestError> for ManifestParseError {
+    fn from(error: ManifestError) -> Self {
+        Self::Validation(error)
+    }
+}
+
+impl From<VerificationEligibilityError> for ManifestParseError {
+    fn from(error: VerificationEligibilityError) -> Self {
+        Self::NotVerifiable(error)
+    }
+}
+
+impl fmt::Display for ManifestParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::ByteLimitExceeded => {
+                f.write_str("manifest input exceeds maximum encoded byte limit")
+            }
+            Self::InvalidUtf8 => f.write_str("manifest input contains invalid UTF-8"),
+            Self::InvalidJson => f.write_str("manifest input is not valid JSON"),
+            Self::TrailingData => {
+                f.write_str("manifest input contains trailing data after root JSON value")
+            }
+            Self::NestingDepthExceeded => {
+                f.write_str("manifest JSON exceeds maximum container nesting depth")
+            }
+            Self::StringLimitExceeded => {
+                f.write_str("manifest JSON key or string exceeds maximum decoded byte limit")
+            }
+            Self::DuplicateKey => {
+                f.write_str("manifest JSON object contains duplicate decoded keys")
+            }
+            Self::UnknownField => {
+                f.write_str("manifest JSON object contains an unknown or disallowed field")
+            }
+            Self::MissingField => f.write_str("manifest JSON object is missing a required field"),
+            Self::InvalidType => f.write_str("manifest JSON field has an unexpected value type"),
+            Self::InvalidNumber => {
+                f.write_str("manifest JSON integer field is negative, non-integer, or out of range")
+            }
+            Self::UnsupportedSchemaVersion => f.write_str("manifest schema version is unsupported"),
+            Self::UnsupportedArtifactKind => f.write_str("manifest artifact kind is unsupported"),
+            Self::InvalidEnumValue => {
+                f.write_str("manifest field contains an unrecognized enum value")
+            }
+            Self::Validation(err) => fmt::Display::fmt(&err, f),
+            Self::NotVerifiable(err) => fmt::Display::fmt(&err, f),
+        }
+    }
+}
+
+impl Error for ManifestParseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Validation(err) => Some(err),
+            Self::NotVerifiable(err) => Some(err),
+            _ => None,
+        }
+    }
+}

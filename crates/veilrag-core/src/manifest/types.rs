@@ -117,6 +117,16 @@ impl ArtifactKind {
             Self::ScanInventory => "scan_inventory",
         }
     }
+
+    /// Parses a canonical wire string into an [`ArtifactKind`].
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "processed_inventory" => Some(Self::ProcessedInventory),
+            "redacted_report" => Some(Self::RedactedReport),
+            "scan_inventory" => Some(Self::ScanInventory),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ArtifactKind {
@@ -170,6 +180,15 @@ impl BatchCoverage {
         match self {
             Self::Complete => "complete",
             Self::Incomplete => "incomplete",
+        }
+    }
+
+    /// Parses a canonical wire string into a [`BatchCoverage`].
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "complete" => Some(Self::Complete),
+            "incomplete" => Some(Self::Incomplete),
+            _ => None,
         }
     }
 }
@@ -307,6 +326,15 @@ impl DocumentStatus {
             Self::Incomplete => "incomplete",
         }
     }
+
+    /// Parses a canonical wire string into a [`DocumentStatus`].
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "complete" => Some(Self::Complete),
+            "incomplete" => Some(Self::Incomplete),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for DocumentStatus {
@@ -336,6 +364,16 @@ impl Disposition {
             Self::Published => "published",
             Self::Scanned => "scanned",
             Self::Withheld => "withheld",
+        }
+    }
+
+    /// Parses a canonical wire string into a [`Disposition`].
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "published" => Some(Self::Published),
+            "scanned" => Some(Self::Scanned),
+            "withheld" => Some(Self::Withheld),
+            _ => None,
         }
     }
 }

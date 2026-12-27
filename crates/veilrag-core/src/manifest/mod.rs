@@ -1,10 +1,12 @@
-//! Declared-lineage manifest schema types, invariants, canonicalization, and
-//! incremental bounded compact JSON serialization (T16.1).
+//! Declared-lineage manifest schema types, invariants, canonicalization,
+//! incremental bounded compact JSON serialization (T16.1), and incremental
+//! bounded parsing and verification eligibility validation (T16.2).
 //!
 //! This module is synchronous, filesystem-free, and privacy-safe: `Debug` and
 //! `Display` implementations never interpolate source paths, declared target
 //! labels, SHA-256 digests, or raw document content.
 
+mod de;
 mod error;
 mod path;
 mod ser;
@@ -17,8 +19,9 @@ use crate::finding::Severity;
 use crate::registry::BuiltinDetector;
 
 pub use error::{
-    EngineVersionError, ManifestError, ManifestPathError, ManifestSerializeError,
-    ProcessedNameError, Sha256DigestError, TargetAiSystemError,
+    EngineVersionError, ManifestError, ManifestParseError, ManifestPathError,
+    ManifestSerializeError, ProcessedNameError, Sha256DigestError, TargetAiSystemError,
+    VerificationEligibilityError,
 };
 pub use path::RelativeManifestPath;
 pub use types::{
@@ -403,6 +406,24 @@ impl RedactedCounts {
                     || advisory_review_required > advisory_findings
                     || u128::from(advisory_findings) > max_advisory_from_flagged
                 {
+                    return Err(ManifestError::InconsistentCounts);
+                }
+            }
+        } else {
+            let mut advisory_findings = 0u64;
+            for (&detector, &count) in &detectors {
+                if detector.is_advisory() {
+                    advisory_findings = advisory_findings
+                        .checked_add(count)
+                        .ok_or(ManifestError::InconsistentCounts)?;
+                }
+            }
+            if advisory_findings > 0 {
+                let docs_able_to_hold_advisory =
+                    u128::from(advisory_review_required).saturating_add(u128::from(withheld));
+                let max_advisory = docs_able_to_hold_advisory
+                    .saturating_mul(u128::from(limits.max_findings_per_document() as u64));
+                if u128::from(advisory_findings) > max_advisory {
                     return Err(ManifestError::InconsistentCounts);
                 }
             }
@@ -799,6 +820,52 @@ impl PrivateInventory {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_validated_parsed(
+        engine_version: EngineVersion,
+        artifact_kind: PrivateArtifactKind,
+        coverage: BatchCoverage,
+        omitted_documents: u64,
+        target_ai_system: Option<TargetAiSystem>,
+        mut documents: Vec<ManifestDocument>,
+        any_incomplete_or_withheld: bool,
+        limits: ManifestLimits,
+    ) -> Result<Self, ManifestError> {
+        validate_header_string_caps(&engine_version, target_ai_system.as_ref(), limits)?;
+        if coverage == BatchCoverage::Complete
+            && (omitted_documents > 0 || any_incomplete_or_withheld)
+        {
+            return Err(ManifestError::CoverageMustBeIncomplete);
+        }
+
+        documents.sort_by(|left, right| {
+            left.metadata()
+                .source_path()
+                .cmp(right.metadata().source_path())
+        });
+
+        Ok(Self {
+            engine_version,
+            artifact_kind,
+            coverage,
+            omitted_documents,
+            target_ai_system,
+            documents,
+        })
+    }
+
+    /// Checks whether this private inventory is eligible for independent
+    /// source verification without consuming it.
+    pub fn check_verification_eligibility(&self) -> Result<(), VerificationEligibilityError> {
+        validate_private_inventory_for_verification(self).map(|_| ())
+    }
+
+    /// Converts this private inventory into a [`VerifiableInventory`] if it is
+    /// complete, nonempty, and every listed document carries an original digest.
+    pub fn into_verifiable(self) -> Result<VerifiableInventory, VerificationEligibilityError> {
+        VerifiableInventory::from_private_inventory(self)
+    }
+
     /// Returns the independent manifest schema version (`"1.0"`).
     pub const fn manifest_schema_version(&self) -> &'static str {
         MANIFEST_SCHEMA_VERSION
@@ -1059,6 +1126,53 @@ pub enum ManifestArtifact {
 }
 
 impl ManifestArtifact {
+    /// Parses and validates a manifest artifact from JSON bytes under default
+    /// [`ManifestLimits`].
+    pub fn from_json_bytes(input: &[u8]) -> Result<Self, ManifestParseError> {
+        parse_manifest_bytes(input)
+    }
+
+    /// Parses and validates a manifest artifact from JSON bytes under explicit
+    /// [`ManifestLimits`].
+    pub fn from_json_bytes_with_limits(
+        input: &[u8],
+        limits: ManifestLimits,
+    ) -> Result<Self, ManifestParseError> {
+        parse_manifest_bytes_with_limits(input, limits)
+    }
+
+    /// Parses and validates a manifest artifact from a JSON string under default
+    /// [`ManifestLimits`].
+    pub fn from_json_str(input: &str) -> Result<Self, ManifestParseError> {
+        parse_manifest_str(input)
+    }
+
+    /// Parses and validates a manifest artifact from a JSON string under explicit
+    /// [`ManifestLimits`].
+    pub fn from_json_str_with_limits(
+        input: &str,
+        limits: ManifestLimits,
+    ) -> Result<Self, ManifestParseError> {
+        parse_manifest_str_with_limits(input, limits)
+    }
+
+    /// Checks whether this artifact is eligible for independent source
+    /// verification (must be a complete, nonempty private inventory).
+    pub fn check_verification_eligibility(&self) -> Result<(), VerificationEligibilityError> {
+        match self {
+            Self::Private(inventory) => inventory.check_verification_eligibility(),
+            Self::Redacted(_) => Err(VerificationEligibilityError::RedactedReport),
+        }
+    }
+
+    /// Converts this artifact into a [`VerifiableInventory`] if it is a
+    /// complete, nonempty private inventory.
+    pub fn into_verifiable_inventory(
+        self,
+    ) -> Result<VerifiableInventory, VerificationEligibilityError> {
+        VerifiableInventory::from_artifact(self)
+    }
+
     /// Returns the top-level [`ArtifactKind`].
     pub const fn artifact_kind(&self) -> ArtifactKind {
         match self {
@@ -1098,6 +1212,239 @@ impl ManifestArtifact {
             Self::Redacted(report) => report.to_json_string_with_limits(limits),
         }
     }
+}
+
+/// Borrowed verification target for one listed original document.
+///
+/// `Debug` omits `source_path` text and SHA-256 digest bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VerificationEntry<'a> {
+    source_path: &'a RelativeManifestPath,
+    sha256_original: Sha256Digest,
+    size_bytes: u64,
+}
+
+impl<'a> VerificationEntry<'a> {
+    /// Returns the validated portable relative source path.
+    pub const fn source_path(&self) -> &'a RelativeManifestPath {
+        self.source_path
+    }
+
+    /// Returns the expected original-byte SHA-256 digest.
+    pub const fn sha256_original(&self) -> Sha256Digest {
+        self.sha256_original
+    }
+
+    /// Returns the recorded original byte length.
+    pub const fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+}
+
+impl fmt::Debug for VerificationEntry<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerificationEntry")
+            .field("source_path", self.source_path)
+            .field("size_bytes", &self.size_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A parsed, validated, complete, nonempty [`PrivateInventory`] that satisfied
+/// all verification eligibility checks before any filesystem access (T16.2).
+///
+/// Rejects redacted reports, incomplete inventories, and empty inventories.
+/// `Debug` omits paths, target labels, and digests.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiableInventory {
+    inventory: PrivateInventory,
+    original_digests: Vec<Sha256Digest>,
+}
+
+impl VerifiableInventory {
+    /// Parses, validates, and checks verification eligibility from raw JSON
+    /// bytes under default [`ManifestLimits`].
+    pub fn from_json_bytes(input: &[u8]) -> Result<Self, ManifestParseError> {
+        parse_verifiable_inventory_bytes(input)
+    }
+
+    /// Parses, validates, and checks verification eligibility from raw JSON
+    /// bytes under explicit [`ManifestLimits`].
+    pub fn from_json_bytes_with_limits(
+        input: &[u8],
+        limits: ManifestLimits,
+    ) -> Result<Self, ManifestParseError> {
+        parse_verifiable_inventory_bytes_with_limits(input, limits)
+    }
+
+    /// Parses, validates, and checks verification eligibility from a JSON
+    /// string under default [`ManifestLimits`].
+    pub fn from_json_str(input: &str) -> Result<Self, ManifestParseError> {
+        parse_verifiable_inventory_str(input)
+    }
+
+    /// Parses, validates, and checks verification eligibility from a JSON
+    /// string under explicit [`ManifestLimits`].
+    pub fn from_json_str_with_limits(
+        input: &str,
+        limits: ManifestLimits,
+    ) -> Result<Self, ManifestParseError> {
+        parse_verifiable_inventory_str_with_limits(input, limits)
+    }
+
+    /// Validates that a parsed [`ManifestArtifact`] is eligible for
+    /// verification (complete, nonempty private inventory).
+    pub fn from_artifact(artifact: ManifestArtifact) -> Result<Self, VerificationEligibilityError> {
+        match artifact {
+            ManifestArtifact::Private(inventory) => Self::from_private_inventory(inventory),
+            ManifestArtifact::Redacted(_) => Err(VerificationEligibilityError::RedactedReport),
+        }
+    }
+
+    /// Validates that a [`PrivateInventory`] is eligible for verification
+    /// (complete, nonempty, and every listed document carries an original digest).
+    pub fn from_private_inventory(
+        inventory: PrivateInventory,
+    ) -> Result<Self, VerificationEligibilityError> {
+        let original_digests = validate_private_inventory_for_verification(&inventory)?;
+        Ok(Self {
+            inventory,
+            original_digests,
+        })
+    }
+
+    /// Returns a reference to the underlying validated [`PrivateInventory`].
+    pub const fn inventory(&self) -> &PrivateInventory {
+        &self.inventory
+    }
+
+    /// Consumes this wrapper and returns the underlying [`PrivateInventory`].
+    pub fn into_inner(self) -> PrivateInventory {
+        self.inventory
+    }
+
+    /// Returns the number of verifiable documents (always at least 1).
+    pub fn len(&self) -> usize {
+        self.inventory.documents().len()
+    }
+
+    /// Always returns `false` because empty inventories are rejected at construction.
+    pub fn is_empty(&self) -> bool {
+        self.inventory.documents().is_empty()
+    }
+
+    /// Iterates over verifiable document targets in canonical UTF-8 `source_path` order.
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = VerificationEntry<'_>> + '_ {
+        self.inventory
+            .documents()
+            .iter()
+            .zip(self.original_digests.iter().copied())
+            .map(|(document, sha256_original)| VerificationEntry {
+                source_path: document.metadata().source_path(),
+                sha256_original,
+                size_bytes: document.metadata().size_bytes(),
+            })
+    }
+}
+
+impl fmt::Debug for VerifiableInventory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiableInventory")
+            .field("inventory", &self.inventory)
+            .finish()
+    }
+}
+
+/// Parses and validates any declared-lineage manifest artifact (`scan_inventory`,
+/// `processed_inventory`, or `redacted_report`) from JSON bytes under default
+/// [`ManifestLimits`].
+pub fn parse_manifest_bytes(input: &[u8]) -> Result<ManifestArtifact, ManifestParseError> {
+    parse_manifest_bytes_with_limits(input, ManifestLimits::default())
+}
+
+/// Parses and validates any declared-lineage manifest artifact from JSON bytes
+/// with incremental enforcement of explicit [`ManifestLimits`].
+pub fn parse_manifest_bytes_with_limits(
+    input: &[u8],
+    limits: ManifestLimits,
+) -> Result<ManifestArtifact, ManifestParseError> {
+    de::parse_manifest_bytes_with_limits(input, limits)
+}
+
+/// Parses and validates any declared-lineage manifest artifact from a JSON
+/// string under default [`ManifestLimits`].
+pub fn parse_manifest_str(input: &str) -> Result<ManifestArtifact, ManifestParseError> {
+    parse_manifest_bytes(input.as_bytes())
+}
+
+/// Parses and validates any declared-lineage manifest artifact from a JSON
+/// string with incremental enforcement of explicit [`ManifestLimits`].
+pub fn parse_manifest_str_with_limits(
+    input: &str,
+    limits: ManifestLimits,
+) -> Result<ManifestArtifact, ManifestParseError> {
+    parse_manifest_bytes_with_limits(input.as_bytes(), limits)
+}
+
+/// Parses, validates, and verifies verification eligibility of a manifest from
+/// JSON bytes under default [`ManifestLimits`], rejecting empty, incomplete,
+/// and redacted artifacts strictly before any filesystem access.
+pub fn parse_verifiable_inventory_bytes(
+    input: &[u8],
+) -> Result<VerifiableInventory, ManifestParseError> {
+    parse_verifiable_inventory_bytes_with_limits(input, ManifestLimits::default())
+}
+
+/// Parses, validates, and verifies verification eligibility of a manifest from
+/// JSON bytes under explicit [`ManifestLimits`], rejecting empty, incomplete,
+/// and redacted artifacts strictly before any filesystem access.
+pub fn parse_verifiable_inventory_bytes_with_limits(
+    input: &[u8],
+    limits: ManifestLimits,
+) -> Result<VerifiableInventory, ManifestParseError> {
+    let artifact = parse_manifest_bytes_with_limits(input, limits)?;
+    VerifiableInventory::from_artifact(artifact).map_err(ManifestParseError::from)
+}
+
+/// Parses, validates, and verifies verification eligibility of a manifest from
+/// a JSON string under default [`ManifestLimits`].
+pub fn parse_verifiable_inventory_str(
+    input: &str,
+) -> Result<VerifiableInventory, ManifestParseError> {
+    parse_verifiable_inventory_bytes(input.as_bytes())
+}
+
+/// Parses, validates, and verifies verification eligibility of a manifest from
+/// a JSON string under explicit [`ManifestLimits`].
+pub fn parse_verifiable_inventory_str_with_limits(
+    input: &str,
+    limits: ManifestLimits,
+) -> Result<VerifiableInventory, ManifestParseError> {
+    parse_verifiable_inventory_bytes_with_limits(input.as_bytes(), limits)
+}
+
+fn validate_private_inventory_for_verification(
+    inventory: &PrivateInventory,
+) -> Result<Vec<Sha256Digest>, VerificationEligibilityError> {
+    if inventory.coverage() != BatchCoverage::Complete || inventory.omitted_documents() > 0 {
+        return Err(VerificationEligibilityError::IncompleteCoverage);
+    }
+    if inventory.documents().is_empty() {
+        return Err(VerificationEligibilityError::EmptyInventory);
+    }
+    let mut digests = Vec::with_capacity(inventory.documents().len());
+    for document in inventory.documents() {
+        if document.status() != DocumentStatus::Complete
+            || document.disposition() == Disposition::Withheld
+        {
+            return Err(VerificationEligibilityError::IncompleteCoverage);
+        }
+        let Some(digest) = document.integrity().sha256_original() else {
+            return Err(VerificationEligibilityError::MissingOriginalDigest);
+        };
+        digests.push(digest);
+    }
+    Ok(digests)
 }
 
 fn validate_disposition_for_kind(
