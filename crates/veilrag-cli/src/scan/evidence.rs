@@ -3,6 +3,8 @@ use std::ffi::OsString;
 use std::ops::Range;
 use std::path::PathBuf;
 
+use veilrag_core::policy::is_advisory;
+use veilrag_core::registry::is_builtin;
 use veilrag_core::{DetectorId, Severity, Span};
 use veilrag_extract::{
     DocumentFormat, DocumentVisit, EvidenceTraversalSummary, ReadConsistency, RelativeDocumentPath,
@@ -187,6 +189,7 @@ pub(crate) struct DocumentScanEvidence<'a> {
     reasons: IncompleteReasons,
     findings: Vec<DocumentFinding>,
     max_severity: Option<Severity>,
+    requires_advisory_review: bool,
     candidates_evaluated: usize,
 }
 
@@ -207,13 +210,23 @@ impl<'a> DocumentScanEvidence<'a> {
         if status != expected_status {
             return Err(ScanFailure::Internal);
         }
+        if findings
+            .iter()
+            .any(|finding| !is_builtin(finding.detector_id()))
+        {
+            return Err(ScanFailure::Internal);
+        }
         let max_severity = findings.iter().map(|finding| finding.severity()).max();
+        let requires_advisory_review = findings
+            .iter()
+            .any(|finding| is_advisory(finding.detector_id()));
         Ok(Self {
             source,
             status,
             reasons,
             findings,
             max_severity,
+            requires_advisory_review,
             candidates_evaluated,
         })
     }
@@ -270,6 +283,10 @@ impl<'a> DocumentScanEvidence<'a> {
         self.max_severity
     }
 
+    pub(crate) const fn requires_advisory_review(&self) -> bool {
+        self.requires_advisory_review
+    }
+
     pub(crate) const fn candidates_evaluated(&self) -> usize {
         self.candidates_evaluated
     }
@@ -284,6 +301,7 @@ impl fmt::Debug for DocumentScanEvidence<'_> {
             .field("reasons", &self.reasons)
             .field("finding_count", &self.findings.len())
             .field("max_severity", &self.max_severity)
+            .field("requires_advisory_review", &self.requires_advisory_review)
             .field("candidates_evaluated", &self.candidates_evaluated)
             .finish()
     }
@@ -394,6 +412,7 @@ pub(crate) struct CollectedDocumentEvidence {
     reasons: IncompleteReasons,
     findings: Vec<DocumentFinding>,
     max_severity: Option<Severity>,
+    requires_advisory_review: bool,
     candidates_evaluated: usize,
 }
 
@@ -410,6 +429,7 @@ impl CollectedDocumentEvidence {
             reasons: evidence.reasons(),
             findings: evidence.findings().to_vec(),
             max_severity: evidence.max_severity(),
+            requires_advisory_review: evidence.requires_advisory_review(),
             candidates_evaluated: evidence.candidates_evaluated(),
         }
     }
@@ -472,6 +492,10 @@ impl CollectedDocumentEvidence {
         self.max_severity
     }
 
+    pub(crate) const fn requires_advisory_review(&self) -> bool {
+        self.requires_advisory_review
+    }
+
     pub(crate) const fn candidates_evaluated(&self) -> usize {
         self.candidates_evaluated
     }
@@ -491,6 +515,7 @@ impl fmt::Debug for CollectedDocumentEvidence {
             .field("reasons", &self.reasons)
             .field("finding_count", &self.findings.len())
             .field("max_severity", &self.max_severity)
+            .field("requires_advisory_review", &self.requires_advisory_review)
             .field("candidates_evaluated", &self.candidates_evaluated)
             .finish()
     }
@@ -638,6 +663,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use veilrag_core::registry::BuiltinDetector;
     use veilrag_core::{
         Detector, DetectorId, ScanBudget, ScanContext, ScanStop, Scanner, Severity, Span,
     };
@@ -783,7 +809,7 @@ mod tests {
         assert!(outcome.is_scan_complete());
         assert_eq!(outcome.scan.summary.discovered, 5);
         assert_eq!(outcome.scan.summary.analyzed, 5);
-        assert_eq!(outcome.scan.summary.dni, 8);
+        assert_eq!(outcome.scan.summary.detector_count(BuiltinDetector::Dni), 8);
         assert_eq!(outcome.scan.summary.total_findings(), 8);
 
         let records = collector.records()?;
@@ -866,7 +892,7 @@ mod tests {
         let mut collector = BoundedEvidenceCollector::default();
         let outcome = scan_root_with_evidence(tree.path(), &mut collector)?;
         assert!(outcome.is_scan_complete());
-        assert_eq!(outcome.scan.summary.dni, 6);
+        assert_eq!(outcome.scan.summary.detector_count(BuiltinDetector::Dni), 6);
         assert_eq!(outcome.scan.summary.total_findings(), 6);
 
         let records = collector.records()?;
@@ -968,7 +994,7 @@ mod tests {
 
         assert_eq!(outcome.scan.summary.discovered, 4);
         assert_eq!(outcome.scan.summary.analyzed, 1);
-        assert_eq!(outcome.scan.summary.dni, 4);
+        assert_eq!(outcome.scan.summary.detector_count(BuiltinDetector::Dni), 4);
         assert!(outcome.scan.summary.incomplete);
         assert_eq!(
             outcome.scan.reasons.warnings().collect::<Vec<_>>(),
@@ -1037,7 +1063,13 @@ mod tests {
         assert_eq!(prefix_outcome.scan.summary.discovered, 4);
         assert_eq!(prefix_outcome.scan.summary.analyzed, 0);
         assert_eq!(prefix_outcome.scan.summary.truncated, 4);
-        assert_eq!(prefix_outcome.scan.summary.dni, 4);
+        assert_eq!(
+            prefix_outcome
+                .scan
+                .summary
+                .detector_count(BuiltinDetector::Dni),
+            4
+        );
         assert_eq!(
             prefix_outcome.scan.reasons.warnings().collect::<Vec<_>>(),
             vec!["truncated file"]
@@ -1175,7 +1207,7 @@ mod tests {
         assert!(!o3.is_scan_complete());
         assert!(o3.scan.reasons.result_budget_exhausted);
         assert_eq!(o3.scan.summary.analyzed, 0);
-        assert_eq!(o3.scan.summary.dni, 2);
+        assert_eq!(o3.scan.summary.detector_count(BuiltinDetector::Dni), 2);
         let r3 = &c3.records()?[0];
         assert!(r3.is_incomplete());
         assert!(r3.reasons().result_budget_exhausted);
@@ -1219,7 +1251,7 @@ mod tests {
         )?;
         assert!(!co3.is_scan_complete());
         assert!(co3.scan.reasons.candidate_budget_exhausted);
-        assert_eq!(co3.scan.summary.dni, 2);
+        assert_eq!(co3.scan.summary.detector_count(BuiltinDetector::Dni), 2);
         assert_eq!(cc3.records()?[0].findings().len(), 2);
         assert!(cc3.records()?[0].reasons().candidate_budget_exhausted);
 
@@ -1238,7 +1270,13 @@ mod tests {
         )?;
         assert_eq!(dir_outcome.scan.summary.discovered, 2);
         assert_eq!(dir_outcome.scan.summary.analyzed, 1);
-        assert_eq!(dir_outcome.scan.summary.dni, 2);
+        assert_eq!(
+            dir_outcome
+                .scan
+                .summary
+                .detector_count(BuiltinDetector::Dni),
+            2
+        );
         assert!(dir_outcome.scan.reasons.candidate_budget_exhausted);
         let dir_records = dir_collector.records()?;
         assert!(dir_records[0].is_incomplete());
@@ -1258,7 +1296,10 @@ mod tests {
         let o_exact = scan_root_with_evidence(&f_exact, &mut c_exact)?;
         assert!(o_exact.is_scan_complete());
         assert_eq!(o_exact.scan.summary.analyzed, 1);
-        assert_eq!(o_exact.scan.summary.dni, 10_000);
+        assert_eq!(
+            o_exact.scan.summary.detector_count(BuiltinDetector::Dni),
+            10_000
+        );
         assert_eq!(c_exact.records()?[0].findings().len(), 10_000);
 
         let mut c_over = BoundedEvidenceCollector::default();
@@ -1266,7 +1307,10 @@ mod tests {
         assert!(!o_over.is_scan_complete());
         assert!(o_over.scan.reasons.result_budget_exhausted);
         assert_eq!(o_over.scan.summary.analyzed, 0);
-        assert_eq!(o_over.scan.summary.dni, 10_000);
+        assert_eq!(
+            o_over.scan.summary.detector_count(BuiltinDetector::Dni),
+            10_000
+        );
         assert_eq!(c_over.records()?[0].findings().len(), 10_000);
         assert!(c_over.records()?[0].reasons().result_budget_exhausted);
 
@@ -1601,14 +1645,15 @@ mod tests {
         }
 
         // Verify scan_status for complete/threshold/incomplete + --allow-incomplete.
+        let mut complete_high_summary = Summary {
+            discovered: 1,
+            analyzed: 1,
+            incomplete: false,
+            ..Summary::default()
+        };
+        complete_high_summary.findings.set(BuiltinDetector::Dni, 1);
         let complete_high = Ok(ScanOutcome {
-            summary: Summary {
-                discovered: 1,
-                analyzed: 1,
-                dni: 1,
-                incomplete: false,
-                ..Summary::default()
-            },
+            summary: complete_high_summary,
             reasons: IncompleteReasons::default(),
             max_severity: Some(Severity::High),
         });
@@ -1626,14 +1671,17 @@ mod tests {
             Threshold
         );
 
+        let mut incomplete_high_summary = Summary {
+            discovered: 1,
+            analyzed: 0,
+            incomplete: true,
+            ..Summary::default()
+        };
+        incomplete_high_summary
+            .findings
+            .set(BuiltinDetector::Dni, 1);
         let incomplete_high = Ok(ScanOutcome {
-            summary: Summary {
-                discovered: 1,
-                analyzed: 0,
-                dni: 1,
-                incomplete: true,
-                ..Summary::default()
-            },
+            summary: incomplete_high_summary,
             reasons: IncompleteReasons {
                 structured_syntax: true,
                 ..IncompleteReasons::default()
@@ -1719,9 +1767,27 @@ mod tests {
                 }
             }
         }
-        assert_eq!(dni, evidence_outcome.scan.summary.dni);
-        assert_eq!(email, evidence_outcome.scan.summary.email);
-        assert_eq!(iban, evidence_outcome.scan.summary.iban);
+        assert_eq!(
+            dni,
+            evidence_outcome
+                .scan
+                .summary
+                .detector_count(BuiltinDetector::Dni)
+        );
+        assert_eq!(
+            email,
+            evidence_outcome
+                .scan
+                .summary
+                .detector_count(BuiltinDetector::Email)
+        );
+        assert_eq!(
+            iban,
+            evidence_outcome
+                .scan
+                .summary
+                .detector_count(BuiltinDetector::Iban)
+        );
 
         // Verify empty file SHA-256 independently.
         assert_expected_consistency(
@@ -1840,6 +1906,287 @@ mod tests {
         assert_eq!(records[0].findings().len(), 1);
         assert_eq!(records[0].findings()[0].range(), 7..16);
         assert!(!format!("{:?}", records[0]).contains("SYNTH_NONUTF8_"));
+        Ok(())
+    }
+
+    #[test]
+    fn t14_2_advisory_provenance_escape_mapping_and_borrowed_collected_flags_across_five_formats()
+    -> Result<(), Box<dyn Error>> {
+        let tree = TempTree::new("t142-provenance-five-formats")?;
+
+        // 1. TXT with overlapping connection string + email + two advisory employment lines.
+        let txt_source = "salary: postgres://user:pass@example.com/example\npayroll: sample\n";
+        tree.write("01_overlap.txt", txt_source.as_bytes())?;
+
+        // 2. Markdown with CRLF and leading space before accented Spanish label.
+        let md_source = "heading\r\n diagn\u{00F3}stico: sample\r\n";
+        let md_label = "diagn\u{00F3}stico";
+        let md_start = md_source.find(md_label).ok_or("missing md label")?;
+        tree.write("02_doc.md", md_source.as_bytes())?;
+
+        // 3. CSV with quoted multiline CRLF cell containing Spanish biometric label.
+        let csv_source = "\"heading\r\nplantilla biom\u{00E9}trica: sample\",memo\r\n";
+        let csv_label = "plantilla biom\u{00E9}trica";
+        let csv_start = csv_source.find(csv_label).ok_or("missing csv label")?;
+        tree.write("03_cells.csv", csv_source.as_bytes())?;
+
+        // 4. JSON with embedded \n and Unicode escape \u00e9 inside Spanish genetic label,
+        //    plus a malformed tail in another file to verify incomplete advisory retention.
+        let json_label_raw = r"prueba gen\u00e9tica";
+        let json_source = format!(r#"{{"cell":"first\n{json_label_raw}: sample"}}"#);
+        let json_start = json_source
+            .find(json_label_raw)
+            .ok_or("missing json label")?;
+        tree.write("04_escaped.json", json_source.as_bytes())?;
+
+        // 5. Dotenv with double-quoted embedded \n and uppercase accented union label.
+        let env_label = "Afiliaci\u{00F3}n sindical";
+        let env_source = format!("NOTE=\"first\\n{env_label}: sample\"\nSALARY=unpaired\n");
+        let env_start = env_source.find(env_label).ok_or("missing env label")?;
+        tree.write("05_vars.env", env_source.as_bytes())?;
+
+        // 6. Malformed JSON retaining an advisory finding before syntax error.
+        let partial_json = r#"{"note":"salary: sample","repeat":"diagnosis: ok","broken":"#;
+        tree.write("06_partial.json", partial_json.as_bytes())?;
+
+        // 7. Secret-only file (must NOT set requires_advisory_review).
+        let secret_txt = "AKIAABCDEFGHIJKLMNOP\n";
+        tree.write("07_secret.txt", secret_txt.as_bytes())?;
+
+        let mut borrowed_flags = Vec::new();
+        let mut collector = BoundedEvidenceCollector::default();
+        let outcome =
+            scan_root_with_evidence(tree.path(), &mut |evidence: &DocumentScanEvidence<'_>| {
+                borrowed_flags.push((
+                    evidence.relative_path().to_path_buf(),
+                    evidence.requires_advisory_review(),
+                    evidence.is_complete(),
+                ));
+                collector.consume(evidence)
+            })?;
+        let legacy = scan_root(tree.path())?;
+        assert_eq!(outcome.scan, legacy);
+
+        // 6 of 7 documents have advisory findings (including incomplete 06_partial.json);
+        // 07_secret.txt does not.
+        assert_eq!(outcome.scan.summary.discovered, 7);
+        assert_eq!(outcome.scan.summary.analyzed, 6);
+        assert_eq!(outcome.scan.summary.advisory_review, 6);
+        assert_eq!(
+            borrowed_flags,
+            vec![
+                (PathBuf::from("01_overlap.txt"), true, true),
+                (PathBuf::from("02_doc.md"), true, true),
+                (PathBuf::from("03_cells.csv"), true, true),
+                (PathBuf::from("04_escaped.json"), true, true),
+                (PathBuf::from("05_vars.env"), true, true),
+                (PathBuf::from("06_partial.json"), true, false),
+                (PathBuf::from("07_secret.txt"), false, true),
+            ]
+        );
+
+        let records = collector.records()?;
+        assert_eq!(records.len(), 7);
+        for (record, (_, expected_advisory, expected_complete)) in
+            records.iter().zip(borrowed_flags.iter())
+        {
+            assert_eq!(record.requires_advisory_review(), *expected_advisory);
+            assert_eq!(record.is_complete(), *expected_complete);
+        }
+
+        // Exact original-byte spans for 01_overlap.txt (canonical sort, all overlaps retained).
+        let overlap_actual: Vec<(&str, &str, Severity)> = records[0]
+            .findings()
+            .iter()
+            .map(|f| {
+                (
+                    f.detector_id().as_str(),
+                    &txt_source[f.range()],
+                    f.severity(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            overlap_actual,
+            vec![
+                ("context_employment", "salary", Severity::Low),
+                (
+                    "secret_connection_string",
+                    "postgres://user:pass@example.com/example",
+                    Severity::Critical,
+                ),
+                ("email", "pass@example.com", Severity::Medium),
+                ("context_employment", "payroll", Severity::Low),
+            ]
+        );
+
+        // Exact original-byte label-only spans in .md, .csv, .json (escaped), .env.
+        assert_eq!(records[1].findings().len(), 1);
+        assert_eq!(
+            records[1].findings()[0].range(),
+            md_start..md_start + md_label.len()
+        );
+        assert_eq!(&md_source[records[1].findings()[0].range()], md_label);
+
+        assert_eq!(records[2].findings().len(), 1);
+        assert_eq!(
+            records[2].findings()[0].range(),
+            csv_start..csv_start + csv_label.len()
+        );
+        assert_eq!(&csv_source[records[2].findings()[0].range()], csv_label);
+
+        assert_eq!(records[3].findings().len(), 1);
+        assert_eq!(
+            records[3].findings()[0].range(),
+            json_start..json_start + json_label_raw.len()
+        );
+        assert_eq!(
+            &json_source[records[3].findings()[0].range()],
+            json_label_raw
+        );
+
+        assert_eq!(records[4].findings().len(), 1);
+        assert_eq!(
+            records[4].findings()[0].range(),
+            env_start..env_start + env_label.len()
+        );
+        assert_eq!(&env_source[records[4].findings()[0].range()], env_label);
+
+        // Incomplete 06_partial.json retains both label spans and sets requires_advisory_review.
+        let partial_actual: Vec<(&str, &str)> = records[5]
+            .findings()
+            .iter()
+            .map(|f| (f.detector_id().as_str(), &partial_json[f.range()]))
+            .collect();
+        assert_eq!(
+            partial_actual,
+            vec![
+                ("context_employment", "salary"),
+                ("context_health", "diagnosis"),
+            ]
+        );
+        assert!(records[5].requires_advisory_review());
+        assert!(records[5].reasons().structured_syntax);
+
+        // Secret-only file has AWS finding and requires_advisory_review == false.
+        assert_eq!(records[6].findings().len(), 1);
+        assert_eq!(
+            records[6].findings()[0].detector_id().as_str(),
+            "secret_aws_access_key_id"
+        );
+        assert_eq!(records[6].findings()[0].severity(), Severity::High);
+        assert!(!records[6].requires_advisory_review());
+        Ok(())
+    }
+
+    #[test]
+    fn t14_2_cumulative_mixed_detector_limits_retain_partial_advisory_evidence()
+    -> Result<(), Box<dyn Error>> {
+        let tree = TempTree::new("t142-cumulative-limits")?;
+        // Three JSON segments: suppressed context (1 candidate, 0 findings),
+        // matched advisory (1 candidate, 1 finding), secret AWS key (1 candidate, 1 finding).
+        let mixed_json = br#"["salary: none","diagnosis: sample","AKIAABCDEFGHIJKLMNOP"]"#;
+        let path = tree.write("mixed.json", mixed_json)?;
+
+        // Candidate limit = 2: segment 1 (1 cand) + segment 2 (2nd cand, 1 finding) succeed,
+        // segment 3 exhausts candidate budget while retaining the advisory finding.
+        let cand_scanner = build_scanner(ScanBudget::new(2, 100))?;
+        let mut cand_collector = BoundedEvidenceCollector::default();
+        let cand_outcome = scan_root_with_evidence_and_scanner(
+            &path,
+            ExtractionConfig::default(),
+            TraversalBudget::default(),
+            &cand_scanner,
+            &mut cand_collector,
+        )?;
+        assert!(!cand_outcome.is_scan_complete());
+        assert!(cand_outcome.scan.reasons.candidate_budget_exhausted);
+        assert_eq!(cand_outcome.scan.summary.advisory_review, 1);
+        assert_eq!(
+            cand_outcome
+                .scan
+                .summary
+                .detector_count(BuiltinDetector::ContextHealth),
+            1
+        );
+        assert_eq!(
+            cand_outcome
+                .scan
+                .summary
+                .detector_count(BuiltinDetector::SecretAwsAccessKeyId),
+            0
+        );
+        assert_eq!(cand_outcome.scan.max_severity, Some(Severity::Low));
+        let cand_records = cand_collector.records()?;
+        assert!(cand_records[0].is_incomplete());
+        assert!(cand_records[0].requires_advisory_review());
+        assert_eq!(cand_records[0].findings().len(), 1);
+        assert_eq!(cand_records[0].candidates_evaluated(), 2);
+
+        // Result limit = 1: segment 1 (0 findings) + segment 2 (1 finding) succeed,
+        // segment 3 exhausts result budget while retaining the advisory finding.
+        let res_scanner = build_scanner(ScanBudget::new(100, 1))?;
+        let mut res_collector = BoundedEvidenceCollector::default();
+        let res_outcome = scan_root_with_evidence_and_scanner(
+            &path,
+            ExtractionConfig::default(),
+            TraversalBudget::default(),
+            &res_scanner,
+            &mut res_collector,
+        )?;
+        assert!(!res_outcome.is_scan_complete());
+        assert!(res_outcome.scan.reasons.result_budget_exhausted);
+        assert_eq!(res_outcome.scan.summary.advisory_review, 1);
+        assert_eq!(res_outcome.scan.max_severity, Some(Severity::Low));
+        let res_records = res_collector.records()?;
+        assert!(res_records[0].requires_advisory_review());
+        assert_eq!(res_records[0].findings().len(), 1);
+
+        // Candidate limit = 3 & result limit = 2: exact fit completes cleanly.
+        let exact_scanner = build_scanner(ScanBudget::new(3, 2))?;
+        let mut exact_collector = BoundedEvidenceCollector::default();
+        let exact_outcome = scan_root_with_evidence_and_scanner(
+            &path,
+            ExtractionConfig::default(),
+            TraversalBudget::default(),
+            &exact_scanner,
+            &mut exact_collector,
+        )?;
+        assert!(exact_outcome.is_scan_complete());
+        assert_eq!(exact_outcome.scan.summary.advisory_review, 1);
+        assert_eq!(exact_outcome.scan.summary.total_findings(), 2);
+        assert_eq!(exact_outcome.scan.max_severity, Some(Severity::High));
+        assert!(exact_collector.records()?[0].requires_advisory_review());
+        Ok(())
+    }
+
+    #[test]
+    fn t14_2_document_scan_evidence_rejects_unknown_detector_id() -> Result<(), Box<dyn Error>> {
+        let tree = TempTree::new("t142-unknown-evidence-id")?;
+        let sample = tree.write("sample.txt", b"abc")?;
+        let mut check_result = Ok(());
+        let _ = visit_root_with_evidence(
+            &sample,
+            ExtractionConfig::default(),
+            TraversalBudget::default(),
+            |visit| {
+                if let Ok(source) = SourceEvidence::from_visit(&visit)
+                    && let Ok(unknown_id) = DetectorId::new("unknown_id")
+                    && let Ok(span) = Span::new("abc", 0, 3)
+                {
+                    let bad_finding = DocumentFinding::new(unknown_id, span, Severity::Low);
+                    check_result = DocumentScanEvidence::new(
+                        source,
+                        DocumentScanStatus::Complete,
+                        IncompleteReasons::default(),
+                        vec![bad_finding],
+                        1,
+                    )
+                    .map(|_| ());
+                }
+            },
+        )?;
+        assert_eq!(check_result, Err(ScanFailure::Internal));
         Ok(())
     }
 }
