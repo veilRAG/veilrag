@@ -100,6 +100,8 @@ impl std::fmt::Debug for Invocation {
             Self::Help => "Help",
             Self::ScanHelp => "ScanHelp",
             Self::Scan { .. } => "Scan { .. }",
+            Self::SanitizeHelp => "SanitizeHelp",
+            Self::Sanitize { .. } => "Sanitize { .. }",
         })
     }
 }
