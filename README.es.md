@@ -30,11 +30,12 @@ veilrag scan --help
 # v0.2.0 (planificado) — Secretos, manifiesto con IA destino declarada, saneamiento Pre-RAG y verificación
 veilrag scan ./documentos \
   --target-ai "soporte-rag-v1" \
-  --output ./manifest.json \
+  --output ./escaneo.json \
   --fail-on high
 
-veilrag sanitize ./documentos --output-dir ./procesados --manifest ./manifest.json
-veilrag verify ./manifest.json --source ./documentos
+veilrag verify ./escaneo.json --source ./documentos
+veilrag sanitize ./documentos --output-dir ./procesados --manifest ./procesados.json
+veilrag verify ./procesados.json --source ./documentos
 ```
 
 Compila el binario de pre-lanzamiento con `cargo build --workspace --locked`; los ejemplos con `veilrag` suponen que el binario resultante está en el `PATH` (por ejemplo `target/debug/veilrag`, `.exe` en Windows). Los ejemplos de `v0.2.0` son interfaces planificadas y no están disponibles en `v0.1.0`.
@@ -52,33 +53,11 @@ Los archivos estructurados se procesan campo a campo. Si un error de sintaxis o 
 
 La salida protege la privacidad: stdout solo contiene recuentos del resumen y `Status` (`COMPLETE` o `INCOMPLETE`), mientras que stderr solo contiene advertencias y diagnósticos fijos. Ningún flujo imprime identificadores en bruto, texto coincidente ni rutas escaneadas. Las filas `CIF`, `NIF` y `NUSS` del resumen aparecen solo cuando su recuento es distinto de cero; el resto de filas de hallazgos permanece presente, incluidos los recuentos en cero.
 
-### Ejemplo de salida *(Solo ilustrativo — opciones planificadas de `v0.2.0`+ y alcance documental de `v0.3.0`+; no lo produce la CLI actual de `v0.1.0`)*
+### Artefactos y revisión previstos para v0.2.0
 
-Invocación: `veilrag scan ./documentos --target-ai "soporte-rag-v1" --output ./manifest.json --fail-on high`
+Las opciones previstas para crear artefactos usan un directorio de origen y rutas de salida nuevas creadas con acceso privado (archivos `0600` y directorios nuevos `0700` en Unix durante la creación exclusiva; Windows sigue deshabilitado hasta verificar un comportamiento equivalente de ACL/creación privada). El inventario privado registra las huellas originales y las huellas procesadas opcionales y guarda las rutas relativas en campos separados de los hallazgos. Una exportación con `--redact-paths` contiene recuentos agregados y queda excluida de la verificación. Si se alcanza el umbral, se puede generar el inventario igualmente. Las rutas de origen que no puedan representarse sin pérdida como UTF-8 seguro se omiten con cobertura incompleta observable y sin ruta degradada; `scan --allow-incomplete` en modo artefacto conserva la cobertura incompleta registrada y solo suprime el código `3`, y `sanitize` no publica copia para esa entrada.
 
-```text
-  DOCUMENT SECURITY SCAN
-  ──────────────────────────────────────────
-  Target AI (declared)     soporte-rag-v1
-  Files discovered         128
-  Files analyzed           124
-  Files requiring review     4  (ilegibles / PDFs escaneados sin capa de texto)
-
-  FINDINGS
-  ──────────────────────────────────────────
-  Datos personales (DNI/NIE, email, tel.)   426
-  Financieros y laborales (IBAN, tarjetas)   38
-  Heurísticas Art. 9 RGPD                     3
-  Secretos técnicos (API keys, tokens)        7
-
-  Hallazgos críticos                          7
-  Total hallazgos                           474
-
-  STATUS                   INCOMPLETE SCAN (exit code 3)
-  Manifest                 manifest.json
-```
-
-> Por defecto, una cobertura incompleta (como archivos ilegibles, PDF solo imagen o entrada estructurada mal formada) devuelve el código **`3`**, que prevalece sobre los hallazgos de umbral (`1`) para que los puntos ciegos nunca queden ocultos. Pasar `--allow-incomplete` suprime solo el código `3`: las advertencias permanecen, el código de salida pasa a `1` si se alcanza el umbral configurado o a `0` en caso contrario, mientras que los errores de argumentos/raíz (`2`) e internos/salida (`4`) no cambian.
+`sanitize` escribe copias validadas en un directorio nuevo, aplica enmascaramiento fijo (`[REDACTED]`) por defecto y seudónimos por documento `[REDACTED_00001]`–`[REDACTED_99999]` en modo seudonimización, y crea un inventario nuevo cuando se indica `--manifest`. El contexto indicativo de datos sensibles sigue visible. Las copias con avisos se pueden publicar tras la validación y requieren revisión humana antes de incorporarlas al sistema RAG (generación aumentada por recuperación). Los avisos de revisión por sí solos permiten el código 0. La CLI informa del indicador y del recuento de revisión, pero no aplica, verifica ni registra la revisión humana ni la ingesta, y ningún comando se conecta al destino declarado. Consulta el [contrato de comandos de v0.2.0](docs/v0.2.0-contract.md).
 
 ### Alcance de la primera versión (`v0.1.0`)
 
@@ -119,14 +98,17 @@ El orden de severidad es `low < medium < high < critical`. Los niveles aceptan m
 
 `cif` es el detector de NIF/CIF de entidad (`medium`); `nif` cubre el NIF personal numérico `K/L/M` (`high`, subconjunto numérico de siete dígitos); y `nuss` cubre el NUSS (`high`).
 
-### Códigos de salida en `verify` (`v0.2.0`)
+### Códigos de salida previstos de `sanitize` y `verify` (v0.2.0)
 
-| Código | Significado |
-| ---: | :--- |
-| `0` | Todos los archivos del manifiesto existen y coinciden con su huella SHA-256 |
-| `1` | Discrepancia de hash, archivo ausente o modificación inesperada detectada |
-| `2` | Argumentos inválidos o manifiesto malformado |
-| `4` | Error interno |
+| Código | `sanitize` | `verify` |
+| ---: | :--- | :--- |
+| `0` | Se validaron y publicaron todas las copias. Los avisos pueden requerir revisión humana. | Todos los originales enumerados coinciden con las huellas del inventario privado completo. |
+| `1` | — | Un original enumerado cambió o falta. |
+| `2` | Argumentos inválidos o ubicación de origen o salida insegura. | Argumentos, origen o inventario inválidos, incluido un inventario vacío, parcial o con rutas suprimidas. |
+| `3` | Se retuvo una copia o la cobertura fue incompleta. | — |
+| `4` | Error interno o de salida. | Error interno, de entrada/salida o de escritura del resultado. |
+
+La precedencia es `4 > 2 > 3 > 0` para `sanitize` y `4 > 2 > 1 > 0` para `verify`. La verificación cubre únicamente los originales enumerados en el inventario. Los archivos adicionales y las huellas de las copias procesadas quedan fuera de la comparación.
 
 ---
 
@@ -178,7 +160,7 @@ El orden de severidad es `low < medium < high < critical`. Los niveles aceptan m
 3. **Categorías especiales del RGPD (heurísticas contextuales Art. 9 — planificadas para `v0.2.0`):** Indicadores de salud, afiliación sindical o referencias genéticas/biométricas.
 4. **Secretos técnicos (planificados para `v0.2.0`):** API keys y tokens (OpenAI, Anthropic, AWS, Stripe, GitHub, JWT, claves privadas PEM, *connection strings*) + análisis de entropía de Shannon.
 
-> **Nota terminológica (AEPD / RGPD):** Sustituir identificadores detectados como `[DNI_1]` constituye **saneamiento y seudonimización**, no anonimización legal garantizada, ya que el texto circundante puede permitir la reidentificación. Ver [docs/compliance-mapping.md](docs/compliance-mapping.md).
+> **Nota terminológica (AEPD / RGPD):** Sustituir identificadores detectados con la máscara fija `[REDACTED]` o con un seudónimo por documento como `[REDACTED_00001]` constituye **saneamiento y seudonimización**, no anonimización legal garantizada, ya que el texto circundante puede permitir la reidentificación. Ver [docs/compliance-mapping.md](docs/compliance-mapping.md).
 
 ---
 

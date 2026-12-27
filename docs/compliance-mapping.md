@@ -8,9 +8,9 @@ This document establishes precise regulatory terminology, detection categories, 
 
 Following [AEPD guidance on pseudonymized data](https://www.aepd.es/preguntas-frecuentes/0-conceptos-basicos/FAQ-0006-sobre-los-datos-seudonimizados) and GDPR Article 4(5):
 
-- Replacing detected identifiers (e.g., replacing a Spanish DNI with `[DNI_1]` or an IBAN with `[IBAN_1]`) performs **document sanitization and pseudonymization**, **not** legally guaranteed anonymization.
+- Replacing detected identifiers (for example replacing a Spanish DNI with fixed-mask `[REDACTED]`, or with a per-document pseudonym such as `[REDACTED_00001]`) performs **document sanitization and pseudonymization**, **not** legally guaranteed anonymization.
 - Surrounding narrative text, job titles, rare dates, or unparsed indirect identifiers may still allow re-identification of a natural person.
-- Accordingly, the CLI, manifests, and reports consistently use terms such as *sanitization*, *pseudonymization*, *processed document*, `sanitize --output-dir`, and `sha256_sanitized` rather than claiming "guaranteed anonymized copies."
+- Accordingly, the CLI, manifests, and reports consistently use terms such as *sanitization*, *pseudonymization*, *processed document*, `sanitize --output-dir`, and original/optional processed digests rather than claiming "guaranteed anonymized copies."
 
 ---
 
@@ -28,7 +28,7 @@ Detectors are grouped into four distinct categories so confidential business/emp
 ### Note on EU AI Act Applicability
 - Detection of a personal identifier (such as a DNI) does **not** automatically trigger EU AI Act Article 10 obligations.
 - Applicability of EU AI Act articles (e.g., Art. 10 data governance for high-risk systems, Art. 12 logging, Art. 15 robustness, Art. 50 transparency) depends on the **AI system's risk classification, role (provider vs. deployer), and intended purpose**.
-- Regulatory mappings in manifests and reports are presented as **contextual engineering references**, never as automated legal determinations.
+- The table above is background engineering context only. v0.2.0 inventories, manifests and reports contain no per-artifact regulatory-context or legal-classification fields, and no mapping is an automated legal determination.
 
 ---
 
@@ -38,78 +38,65 @@ To be strictly transparent about what the tool proves at each stage of the roadm
 
 | Level | What It Proves | Evidence Produced | Target Version |
 | :--- | :--- | :--- | :---: |
-| **1. Declared Lineage** | The operator declared which AI/RAG system a scanned/sanitized document batch is intended for. | JSON manifest linking `sha256_original`, `sha256_sanitized`, findings, disposition, and declared `target_ai_system`. | `v0.2.0` |
+| **1. Declared Lineage** | The operator declared which AI/RAG system a scanned/sanitized document batch is intended for. | JSON inventory linking original and optional processed digests, findings, disposition, and declared target. | `v0.2.0` |
 | **2. Verified Lineage** | Opt-in connectors checked which documents are actually present/indexed inside a source repository or vector store. | Diff between approved manifests and live indexed documents, flagging unauthorized or over-permissioned files. | `v2.0.0` |
 | **3. Observed Traceability** | A runtime LLM/MCP proxy recorded which documents, chunks, or fields an AI model/agent actually accessed during live execution. | Append-only runtime audit trail of tool calls, retrieved document references, and blocked/masked PII leaks. | `v3.0.0` |
 
 ---
 
-## 4. Target Manifest Schema *(Illustrative — `v0.2.0` Text Scope)*
+## 4. Illustrative v0.2.0 artifacts
 
-> **Illustrative data notice:** The SHA-256 strings below are **fictitious placeholder 64-character hex values with no correspondence to real files** (this folder currently contains design documentation only). Once `tests/corpus/` fixtures exist in `v0.1.0`–`v0.2.0`, example manifests will be generated directly from synthetic fixtures and validated via an automated `veilrag verify` test.
->
-> Notice also that `manifest_schema_version` is versioned independently from `engine_version`, and that file paths/metadata are kept separate from sensitive content findings (with planned path-redaction options for shareable reports). Rich formats such as `.pdf` enter in `v0.3.0`.
+A private processed inventory can record a copy that passed validation and still requires human review. Keep it private because relative paths, labels, byte ranges and digests can be sensitive. The inventory records that review requirement only; it does not verify or enforce that review or ingestion occurred. The [command contract](v0.2.0-contract.md#evidence-artifacts) defines the permitted field groups; artifacts contain no per-finding regulatory-context fields. T16.1 freezes the serialization and T18.3 replaces illustrative digests with fingerprints generated from synthetic fixtures.
 
 ```json
 {
   "manifest_schema_version": "1.0",
   "engine_version": "0.2.0",
-  "audit_id": "aud_2026_synthetic_0001",
-  "timestamp_utc": "2026-12-15T11:30:00Z",
-  "lineage_level": "declared",
+  "artifact_kind": "processed_inventory",
+  "coverage": "complete",
   "target_ai_system": "support-rag-v1",
-  "path_redaction": "relative",
   "documents": [
     {
       "metadata": {
-        "path": "contracts/synthetic_contract.txt",
-        "detected_format": "text/plain",
-        "size_bytes": 1842
+        "source_path": "synthetic/intake.txt",
+        "processed_name": "00001.txt",
+        "format": "txt",
+        "size_bytes": 81
       },
       "integrity": {
         "sha256_original": "0000000000000000000000000000000000000000000000000000000000000001",
         "sha256_sanitized": "0000000000000000000000000000000000000000000000000000000000000002"
       },
-      "extraction_status": "ok",
-      "risk_level": "critical",
-      "disposition": "sanitized_for_rag",
+      "status": "complete",
+      "risk_level": "high",
+      "disposition": "published",
+      "reason": null,
+      "advisory_review_required": true,
       "findings": [
-        {
-          "category": "personal_data",
-          "type": "ES_DNI",
-          "masked_value": "123****8Z",
-          "validated": true,
-          "severity": "high",
-          "location": { "line": 14, "byte_offset": 412 },
-          "regulatory_context": ["GDPR Art. 5", "GDPR Art. 32"]
-        },
-        {
-          "category": "financial_employment",
-          "type": "ES_IBAN",
-          "masked_value": "ES91 **** **** **** **** 1234",
-          "validated": true,
-          "severity": "critical",
-          "location": { "line": 18, "byte_offset": 589 },
-          "regulatory_context": ["GDPR Art. 32"]
-        }
+        {"detector_id": "dni", "start": 3, "end": 12, "severity": "high"},
+        {"detector_id": "context_health", "start": 14, "end": 23, "severity": "low"}
       ]
-    },
-    {
-      "metadata": {
-        "path": "exports/corrupt_encoding.csv",
-        "detected_format": "unknown/binary",
-        "size_bytes": 512
-      },
-      "integrity": {
-        "sha256_original": "0000000000000000000000000000000000000000000000000000000000000003",
-        "sha256_sanitized": null
-      },
-      "extraction_status": "unreadable_encoding",
-      "risk_level": "unknown_coverage_gap",
-      "disposition": "review_required",
-      "findings": []
     }
   ]
+}
+```
+
+The redacted export of equivalent results uses a distinct artifact kind and only aggregate evidence. It is ineligible for verification.
+
+```json
+{
+  "manifest_schema_version": "1.0",
+  "engine_version": "0.2.0",
+  "artifact_kind": "redacted_report",
+  "coverage": "complete",
+  "counts": {
+    "formats": {"txt": 1},
+    "statuses": {"complete": 1},
+    "dispositions": {"published": 1},
+    "advisory_review_required": 1,
+    "detectors": {"context_health": 1, "dni": 1},
+    "severities": {"high": 1, "low": 1}
+  }
 }
 ```
 

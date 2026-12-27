@@ -20,10 +20,10 @@ See the [implementation checklist](v0.1.0-checklist.md) for individual tasks, ac
 
 See the [proposed implementation checklist](v0.2.0-checklist.md) for individual tasks (`T11–T18`), proposed contract decisions, acceptance criteria and the first vertical demo.
 
-- Technical secret detectors (API keys, JWTs, PEM keys, connection strings) + Shannon entropy scoring + GDPR Art. 9 contextual heuristics.
-- `veilrag sanitize ./documents --output-dir ./sanitized` for deterministic Pre-RAG masking & pseudonymization.
-- Full SHA-256 JSON manifests (*Level 1: Declared Lineage*) with independent `manifest_schema_version` and separation between content findings and file paths/metadata (plus path-redaction options).
-- Independent verification subcommand: `veilrag verify ./manifest.json --source ./documents` (exit `0` match, `1` hash mismatch / missing file, `2` invalid input/manifest, `4` internal error).
+- Bounded technical secret syntax detectors (API keys, JWTs, PEM keys, connection strings) + Shannon entropy scoring + advisory bilingual GDPR Art. 9 contextual heuristics (no legal classification; review required before RAG ingestion where advisory findings occur, not enforced by the CLI).
+- `veilrag sanitize ./documents --output-dir ./sanitized` for deterministic Pre-RAG masking & pseudonymization; privately created validated copies, fixed `[REDACTED]`/`[REDACTED_00001]`–`[REDACTED_99999]` tokens, and exit `0` publication remains permitted with advisory review warnings alone.
+- Private SHA-256 JSON inventories (*Level 1: Declared Lineage*) with independent `manifest_schema_version`, original digests and optional processed digests, separation between content findings and file paths/metadata, and path-redaction options; artifacts carry no per-finding regulatory-context fields.
+- Independent verification subcommand: `veilrag verify ./inventory.json --source ./documents` compares only listed originals inside the supplied stable source root against a complete trusted private inventory (processed digests and extra files are outside the comparison), with same-handle bounded reads and metadata checks under a stable-root assumption (no race-proof guarantee). Exit `0` all listed originals match, `1` listed original missing or changed, `2` invalid arguments/root/inventory (including unsafe or empty, partial or redacted inventories), `4` internal, I/O or output failure.
 
 ### `v0.3.0` — Rich Document & Archive Extractors
 - Bounded `.zip` extraction (anti-ZIP bomb `.take()`, ratio/size/depth caps, Zip Slip rejection).
