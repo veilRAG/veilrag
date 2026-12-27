@@ -26,9 +26,11 @@ use veilrag_extract::{
 const EXPECTED_RESULTS_DIR: &str = "tests/corpus/expected-results";
 const EVALUATION_V1_MANIFEST: &str = "evaluation-v1.json";
 const EVALUATION_V2_MANIFEST: &str = "evaluation-v2.json";
+const EVALUATION_V3_MANIFEST: &str = "evaluation-v3.json";
 const DEVELOPMENT_SET: &str = "development-v1";
 const EVALUATION_V1_SET: &str = "evaluation-v1";
 const EVALUATION_V2_SET: &str = "evaluation-v2";
+const EVALUATION_V3_SET: &str = "evaluation-v3";
 const ALL_DETECTORS: [&str; 9] = [
     "cif",
     "dni",
@@ -229,6 +231,7 @@ fn classify_set(manifest_name: &str) -> &'static str {
     match manifest_name {
         EVALUATION_V1_MANIFEST => EVALUATION_V1_SET,
         EVALUATION_V2_MANIFEST => EVALUATION_V2_SET,
+        EVALUATION_V3_MANIFEST => EVALUATION_V3_SET,
         _ => DEVELOPMENT_SET,
     }
 }
@@ -782,16 +785,94 @@ mod tests {
     fn evaluation_versions_and_development_are_classified_separately() {
         let evaluation_v1 = classify_set("evaluation-v1.json");
         let evaluation_v2 = classify_set("evaluation-v2.json");
+        let evaluation_v3 = classify_set("evaluation-v3.json");
         let development = classify_set("development-v1.json");
 
         assert_eq!(evaluation_v1, "evaluation-v1");
         assert_eq!(evaluation_v2, "evaluation-v2");
+        assert_eq!(evaluation_v3, "evaluation-v3");
         assert_eq!(development, "development-v1");
         assert_ne!(evaluation_v1, evaluation_v2);
+        assert_ne!(evaluation_v1, evaluation_v3);
         assert_ne!(evaluation_v1, development);
+        assert_ne!(evaluation_v2, evaluation_v3);
         assert_ne!(evaluation_v2, development);
+        assert_ne!(evaluation_v3, development);
         assert_eq!(classify_set("common.json"), "development-v1");
         assert_eq!(classify_set("t08-acceptance.json"), "development-v1");
+    }
+
+    #[test]
+    fn negative_only_evaluation_reports_zero_counts_and_na_metrics() {
+        let expected: [quality::Hit; 0] = [];
+        let actual: [quality::Hit; 0] = [];
+
+        assert!(
+            hit_failures("evaluation-v3", "0.1.0", &expected, &actual).is_empty(),
+            "negative-only evaluation must have no mismatches"
+        );
+
+        let scores = quality::score(&expected, &actual);
+        for detector in ALL_DETECTORS {
+            let counts = scores.get(detector).copied().unwrap_or_default();
+            assert_eq!(counts.tp, 0, "unexpected TP for {detector}");
+            assert_eq!(counts.fp, 0, "unexpected FP for {detector}");
+            assert_eq!(counts.fn_, 0, "unexpected FN for {detector}");
+            assert_eq!(
+                format_metric(counts.precision()),
+                "N/A",
+                "unexpected precision for {detector}"
+            );
+            assert_eq!(
+                format_metric(counts.recall()),
+                "N/A",
+                "unexpected recall for {detector}"
+            );
+        }
+
+        let false_positive = [hit(
+            "eval_v3_es_phone_negative_calibration_log",
+            "es_phone",
+            10,
+            22,
+        )];
+        let failures = hit_failures("evaluation-v3", "0.1.0", &expected, &false_positive);
+        assert_eq!(failures.len(), 1);
+        assert!(matches!(
+            &failures[0],
+            Failure::Hit {
+                set,
+                version,
+                kind: MismatchKind::Extra,
+                hit,
+                expected_count: 0,
+                actual_count: 1,
+                count: 1,
+            } if set == "evaluation-v3"
+                && version == "0.1.0"
+                && hit.file_id == "eval_v3_es_phone_negative_calibration_log"
+                && hit.detector == "es_phone"
+                && hit.start == 10
+                && hit.end == 22
+        ));
+
+        let scores = quality::score(&expected, &false_positive);
+        for detector in ALL_DETECTORS {
+            let counts = scores.get(detector).copied().unwrap_or_default();
+            if detector == "es_phone" {
+                assert_eq!(counts.tp, 0);
+                assert_eq!(counts.fp, 1);
+                assert_eq!(counts.fn_, 0);
+                assert_eq!(format_metric(counts.precision()), "0.00%");
+                assert_eq!(format_metric(counts.recall()), "N/A");
+            } else {
+                assert_eq!(counts.tp, 0);
+                assert_eq!(counts.fp, 0);
+                assert_eq!(counts.fn_, 0);
+                assert_eq!(format_metric(counts.precision()), "N/A");
+                assert_eq!(format_metric(counts.recall()), "N/A");
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,13 @@
+{
+  "corpus_version": "evaluation-v3",
+  "fixtures": [
+    {
+      "id": "eval_v3_es_phone_negative_calibration_log",
+      "path": "tests/corpus/evaluation-v3/eval_v3_es_phone_negative_calibration_log.txt",
+      "format": "txt",
+      "provenance": "synthetic:t09.1-evaluation-v3-family=negative-calibration-log-es_phone-seed=0xE3F30001",
+      "expected_completeness": "complete",
+      "findings": []
+    }
+  ]
+}
