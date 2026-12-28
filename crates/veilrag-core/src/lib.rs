@@ -6,6 +6,7 @@
 mod detector;
 pub mod detectors;
 mod finding;
+pub mod manifest;
 pub mod policy;
 pub mod registry;
 pub mod sanitizer;

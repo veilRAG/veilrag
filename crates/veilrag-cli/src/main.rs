@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+mod manifest;
 mod sanitize;
 mod scan;
 mod status;
@@ -16,6 +17,8 @@ use veilrag_core::sanitizer::Mode;
 
 use crate::scan::{ScanFailure, ScanOutcome};
 use crate::status::{Status, resolve};
+use manifest::ArtifactOptions;
+use veilrag_core::manifest::TargetAiSystem;
 
 const GLOBAL_USAGE: &str =
     "Usage: veilrag <--version | --help | scan <path> | sanitize --output-dir <dir> <directory>>";
@@ -41,6 +44,9 @@ Formats: .txt, .md, .csv, .json and dotenv (.env, *.env, .env.*).
 Use --fail-on <level> or --fail-on=<level> to exit 1 when findings meet or
 exceed low, medium, high or critical (case-insensitive).
 Use --allow-incomplete to preserve warnings but return 0 or 1 instead of 3.
+For a directory, use --output <file> outside the source to create a private
+inventory. Optionally add --target-ai <label> to declare a destination or
+--redact-paths to write only aggregate counts. The file must be new.
 Use -- before a path that starts with '-'.
 ";
 const SANITIZE_HELP_TEXT: &str = "\
@@ -56,6 +62,9 @@ Modes:
 Options:
   --mode <mode>         Replacement mode: mask or pseudonymize
   --output-dir <dir>    Fresh private destination directory (required)
+  --manifest <file>     Write a private processed inventory to a new file
+  --target-ai <label>   Declare a target in the private inventory
+  --redact-paths        Write aggregate counts only, without a target label
   -h, --help            Show this help
 
 Incomplete, unreadable, malformed, unsafe or unverified documents are withheld
@@ -68,13 +77,14 @@ Use -- before a directory path that starts with '-'.
 const INVALID_ROOT_ERROR: &str = "Error: invalid scan root.";
 const INTERNAL_ERROR: &str = "Error: internal failure.";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum Invocation {
     Version,
     Help,
     ScanHelp,
     Scan {
         path: PathBuf,
+        artifact: Option<ArtifactOptions>,
         fail_on: Option<Severity>,
         allow_incomplete: bool,
     },
@@ -83,7 +93,21 @@ enum Invocation {
         source: PathBuf,
         output_dir: PathBuf,
         mode: Mode,
+        artifact: Option<ArtifactOptions>,
     },
+}
+
+impl std::fmt::Debug for Invocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Version => "Version",
+            Self::Help => "Help",
+            Self::ScanHelp => "ScanHelp",
+            Self::Scan { .. } => "Scan { .. }",
+            Self::SanitizeHelp => "SanitizeHelp",
+            Self::Sanitize { .. } => "Sanitize { .. }",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,13 +137,15 @@ where
             path,
             fail_on,
             allow_incomplete,
-        }) => scan_command(&path, fail_on, allow_incomplete),
+            artifact,
+        }) => scan_command(&path, fail_on, allow_incomplete, artifact),
         Ok(Invocation::SanitizeHelp) => emit_stdout(SANITIZE_HELP_TEXT),
         Ok(Invocation::Sanitize {
             source,
             output_dir,
             mode,
-        }) => sanitize_command(&source, &output_dir, mode),
+            artifact,
+        }) => sanitize_command(&source, &output_dir, mode, artifact),
         Err(ParseError::GlobalUsage) => write_stderr_exit(GLOBAL_USAGE, Status::Usage),
         Err(ParseError::ScanUsage) => write_stderr_exit(SCAN_USAGE, Status::Usage),
         Err(ParseError::SanitizeUsage) => write_stderr_exit(SANITIZE_USAGE, Status::Usage),
@@ -175,6 +201,9 @@ where
     let mut path = None;
     let mut fail_on = None;
     let mut allow_incomplete = false;
+    let mut output = None;
+    let mut target = None;
+    let mut redact = false;
     let mut literal_paths = false;
 
     while let Some(arg) = args.next() {
@@ -183,7 +212,7 @@ where
             continue;
         }
         let Some(text) = arg.to_str() else {
-            if arg.to_string_lossy().starts_with('-') {
+            if arg.as_encoded_bytes().starts_with(b"-") {
                 return Err(ParseError::ScanUsage);
             }
             set_scan_path(&mut path, arg)?;
@@ -196,6 +225,31 @@ where
                     return Err(ParseError::ScanUsage);
                 }
                 allow_incomplete = true;
+            }
+            "--redact-paths" if !redact => redact = true,
+            "--output" => {
+                let value = args.next().ok_or(ParseError::ScanUsage)?;
+                if value.as_encoded_bytes().starts_with(b"-") {
+                    return Err(ParseError::ScanUsage);
+                }
+                set_scan_path(&mut output, value)?;
+            }
+            _ if text.starts_with("--output=") => {
+                set_scan_path(&mut output, OsString::from(&text["--output=".len()..]))?;
+            }
+            _ if text == "--target-ai" || text.starts_with("--target-ai=") => {
+                if target.is_some() {
+                    return Err(ParseError::ScanUsage);
+                }
+                let value = text
+                    .strip_prefix("--target-ai=")
+                    .map(OsString::from)
+                    .or_else(|| args.next())
+                    .ok_or(ParseError::ScanUsage)?;
+                target = Some(
+                    TargetAiSystem::new(value.to_str().ok_or(ParseError::ScanUsage)?)
+                        .map_err(|_| ParseError::ScanUsage)?,
+                );
             }
             "--fail-on" => {
                 if fail_on.is_some() {
@@ -227,7 +281,15 @@ where
     let Some(path) = path else {
         return Err(ParseError::ScanUsage);
     };
+    if (redact && target.is_some()) || (output.is_none() && (redact || target.is_some())) {
+        return Err(ParseError::ScanUsage);
+    }
     Ok(Invocation::Scan {
+        artifact: output.map(|output| ArtifactOptions {
+            output,
+            target,
+            redact,
+        }),
         path,
         fail_on,
         allow_incomplete,
@@ -266,11 +328,18 @@ where
     let mut source = None;
     let mut output_dir = None;
     let mut mode = None;
+    let mut output = None;
+    let mut target = None;
+    let mut redact = false;
     let mut literal_paths = false;
 
     while let Some(arg) = args.next() {
         if literal_paths {
             set_sanitize_path(&mut source, arg)?;
+            continue;
+        }
+        if let Some(value) = strip_os_prefix(&arg, "--manifest=") {
+            set_sanitize_path(&mut output, value)?;
             continue;
         }
         if let Some(value) = strip_os_prefix(&arg, "--output-dir=") {
@@ -286,6 +355,29 @@ where
         };
         match text {
             "--" => literal_paths = true,
+            "--manifest" => {
+                let value = args.next().ok_or(ParseError::SanitizeUsage)?;
+                if value.as_encoded_bytes().starts_with(b"-") {
+                    return Err(ParseError::SanitizeUsage);
+                }
+                set_sanitize_path(&mut output, value)?;
+            }
+            "--redact-paths" if !redact => redact = true,
+            _ if text == "--target-ai" || text.starts_with("--target-ai=") => {
+                if target.is_some() {
+                    return Err(ParseError::SanitizeUsage);
+                }
+                let value = text
+                    .strip_prefix("--target-ai=")
+                    .map(OsString::from)
+                    .or_else(|| args.next())
+                    .ok_or(ParseError::SanitizeUsage)?;
+                target = Some(
+                    TargetAiSystem::new(value.to_str().ok_or(ParseError::SanitizeUsage)?)
+                        .map_err(|_| ParseError::SanitizeUsage)?,
+                );
+            }
+
             "--output-dir" => {
                 let Some(dir) = args.next() else {
                     return Err(ParseError::SanitizeUsage);
@@ -325,7 +417,15 @@ where
     let Some(output_dir) = output_dir else {
         return Err(ParseError::SanitizeUsage);
     };
+    if (redact && target.is_some()) || (output.is_none() && (redact || target.is_some())) {
+        return Err(ParseError::SanitizeUsage);
+    }
     Ok(Invocation::Sanitize {
+        artifact: output.map(|output| ArtifactOptions {
+            output,
+            target,
+            redact,
+        }),
         source,
         output_dir,
         mode: mode.unwrap_or(Mode::Mask),
@@ -372,17 +472,39 @@ fn strip_os_prefix(arg: &OsStr, prefix: &str) -> Option<OsString> {
         .map(OsString::from)
 }
 
-fn sanitize_command(source: &Path, output_dir: &Path, mode: Mode) -> ExitCode {
+fn sanitize_command(
+    source: &Path,
+    output_dir: &Path,
+    mode: Mode,
+    artifact: Option<ArtifactOptions>,
+) -> ExitCode {
     let status = {
         let mut stdout = io::stdout().lock();
         let mut stderr = io::stderr().lock();
-        sanitize::run_command(source, output_dir, mode, &mut stdout, &mut stderr)
+        sanitize::run_command(source, output_dir, mode, artifact, &mut stdout, &mut stderr)
     };
     ExitCode::from(status.code())
 }
 
-fn scan_command(path: &Path, fail_on: Option<Severity>, allow_incomplete: bool) -> ExitCode {
-    let outcome = match scan::scan_root(path) {
+fn scan_command(
+    path: &Path,
+    fail_on: Option<Severity>,
+    allow_incomplete: bool,
+    artifact: Option<ArtifactOptions>,
+) -> ExitCode {
+    let result = match artifact {
+        Some(options) => {
+            let Ok(destination) = options.preflight(path) else {
+                return write_stderr_exit(
+                    "Error: invalid artifact source or destination.",
+                    Status::Usage,
+                );
+            };
+            options.publish(path, destination)
+        }
+        None => scan::scan_root(path),
+    };
+    let outcome = match result {
         Ok(outcome) => outcome,
         Err(ScanFailure::InvalidRoot) => {
             return write_stderr_exit(INVALID_ROOT_ERROR, Status::Usage);
@@ -524,8 +646,40 @@ mod tests {
     ) -> Invocation {
         Invocation::Scan {
             path: PathBuf::from(path),
+            artifact: None,
             fail_on,
             allow_incomplete,
+        }
+    }
+
+    #[test]
+    fn artifact_options_are_exclusive_and_debug_is_private() {
+        let invocation = parse_str(&[
+            "scan",
+            "source-marker",
+            "--output=out-marker",
+            "--target-ai",
+            "target-marker",
+        ]);
+        assert!(invocation.is_ok());
+        assert!(!format!("{invocation:?}").contains("marker"));
+        let invalid: &[&[&str]] = &[
+            &["--target-ai", "label"],
+            &["--redact-paths"],
+            &["--output="],
+            &["--output", "--redact-paths"],
+            &["--output=x", "--output", "y"],
+            &["--output=x", "--target-ai=Invalid"],
+            &["--output=x", "--target-ai=alias", "--redact-paths"],
+            &["--output=x", "--target-ai=alias", "--target-ai", "alias"],
+            &["--output=x", "--redact-paths", "--redact-paths"],
+        ];
+        for flags in invalid {
+            let args = ["scan", "source"].into_iter().chain(flags.iter().copied());
+            assert_eq!(
+                parse_args(args.map(OsString::from)),
+                Err(ParseError::ScanUsage)
+            );
         }
     }
 
@@ -800,6 +954,7 @@ mod tests {
         assert_eq!(parse_str(&["sanitize", "-h"]), Ok(Invocation::SanitizeHelp));
 
         let expected_mask = Ok(Invocation::Sanitize {
+            artifact: None,
             source: PathBuf::from("src_dir"),
             output_dir: PathBuf::from("out_dir"),
             mode: Mode::Mask,
@@ -837,6 +992,7 @@ mod tests {
         );
 
         let expected_pseudo = Ok(Invocation::Sanitize {
+            artifact: None,
             source: PathBuf::from("-dash_dir"),
             output_dir: PathBuf::from("out_dir"),
             mode: Mode::Pseudonymize,
@@ -931,6 +1087,7 @@ mod tests {
                 "sanitize",
                 "--manifest",
                 "m.json",
+                "--manifest=duplicate",
                 "--output-dir",
                 "out",
                 "src",
@@ -976,6 +1133,7 @@ mod tests {
                 raw_src.clone(),
             ]),
             Ok(Invocation::Sanitize {
+                artifact: None,
                 source: PathBuf::from(&raw_src),
                 output_dir: PathBuf::from(&raw_out),
                 mode: Mode::Mask,
@@ -984,6 +1142,7 @@ mod tests {
         assert_eq!(
             parse_args([OsString::from("sanitize"), inline_out, raw_src.clone()]),
             Ok(Invocation::Sanitize {
+                artifact: None,
                 source: PathBuf::from(&raw_src),
                 output_dir: PathBuf::from(&raw_out),
                 mode: Mode::Mask,
@@ -1038,6 +1197,7 @@ mod tests {
                 invalid_mapping: true,
                 candidate_budget_exhausted: true,
                 result_budget_exhausted: true,
+                ..Default::default()
             },
             max_severity: None,
         }

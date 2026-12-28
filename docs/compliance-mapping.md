@@ -46,7 +46,7 @@ To be strictly transparent about what the tool proves at each stage of the roadm
 
 ## 4. Illustrative v0.2.0 artifacts
 
-A private processed inventory can record a copy that passed validation and still requires human review. Keep it private because relative paths, labels, byte ranges and digests can be sensitive. The inventory records that review requirement only; it does not verify or enforce that review or ingestion occurred. The [command contract](v0.2.0-contract.md#evidence-artifacts) defines the permitted field groups; artifacts contain no per-finding regulatory-context fields. T16.1 freezes the serialization and T18.3 replaces illustrative digests with fingerprints generated from synthetic fixtures.
+A private processed inventory can record a copy that passed validation and still requires human review. Keep it private because relative paths, labels, byte ranges and digests can be sensitive. The inventory records that review requirement only; it does not verify or enforce that review or ingestion occurred. The [command contract](v0.2.0-contract.md#evidence-artifacts) defines the frozen T16.1 field order, nullability, portable path rules and caps; artifacts contain no per-finding regulatory-context fields. Production artifacts emit compact single-line JSON with no trailing newline and record the actual Cargo package version in `engine_version` (canonical `0.1.0` during development, `0.2.0` at release); the examples below are pretty-printed for readability, and T18.3 replaces illustrative digests with fingerprints generated from synthetic fixtures.
 
 ```json
 {
@@ -54,6 +54,7 @@ A private processed inventory can record a copy that passed validation and still
   "engine_version": "0.2.0",
   "artifact_kind": "processed_inventory",
   "coverage": "complete",
+  "omitted_documents": 0,
   "target_ai_system": "support-rag-v1",
   "documents": [
     {
@@ -81,7 +82,7 @@ A private processed inventory can record a copy that passed validation and still
 }
 ```
 
-The redacted export of equivalent results uses a distinct artifact kind and only aggregate evidence. It is ineligible for verification.
+The redacted export of equivalent results uses a distinct artifact kind and only aggregate evidence (`target_ai_system` and `documents` are omitted). It is ineligible for verification.
 
 ```json
 {
@@ -89,6 +90,7 @@ The redacted export of equivalent results uses a distinct artifact kind and only
   "engine_version": "0.2.0",
   "artifact_kind": "redacted_report",
   "coverage": "complete",
+  "omitted_documents": 0,
   "counts": {
     "formats": {"txt": 1},
     "statuses": {"complete": 1},

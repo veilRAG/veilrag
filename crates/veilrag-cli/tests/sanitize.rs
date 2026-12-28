@@ -73,13 +73,10 @@ fn sanitize_help_and_global_help_match_contract() -> Result<(), Box<dyn Error>> 
     assert!(long.stdout.contains("review"));
     assert!(long.stdout.contains("stable"));
 
-    for unavailable in [
-        "--manifest",
-        "--target-ai",
-        "--redact-paths",
-        "--allow-incomplete",
-        "--fail-on",
-    ] {
+    for available in ["--manifest", "--target-ai", "--redact-paths"] {
+        assert!(long.stdout.contains(available));
+    }
+    for unavailable in ["--allow-incomplete", "--fail-on"] {
         assert!(
             !long.stdout.contains(unavailable),
             "sanitize help must not advertise unavailable flag {unavailable}"
@@ -121,6 +118,7 @@ fn sanitize_rejects_unsupported_and_invalid_cli_arguments_without_mutating_fs()
             "sanitize".into(),
             "--manifest".into(),
             temp.join("m.json").into(),
+            "--manifest=duplicate".into(),
             "--output-dir".into(),
             dst.as_os_str().into(),
             src.as_os_str().into(),
