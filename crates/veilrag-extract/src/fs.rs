@@ -17,7 +17,7 @@ pub(crate) enum EntryKind {
     Special,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PlatformFileIdentity {
     pub(crate) device: u64,
     pub(crate) inode: u64,
@@ -175,7 +175,7 @@ fn classify(metadata: &Metadata) -> EntryKind {
 }
 
 #[cfg(unix)]
-fn entry_metadata(metadata: &Metadata) -> EntryMetadata {
+pub(crate) fn entry_metadata(metadata: &Metadata) -> EntryMetadata {
     use std::os::unix::fs::MetadataExt;
 
     EntryMetadata {
@@ -193,7 +193,7 @@ fn entry_metadata(metadata: &Metadata) -> EntryMetadata {
 }
 
 #[cfg(not(unix))]
-fn entry_metadata(metadata: &Metadata) -> EntryMetadata {
+pub(crate) fn entry_metadata(metadata: &Metadata) -> EntryMetadata {
     EntryMetadata {
         kind: classify(metadata),
         len: metadata.len(),
@@ -202,6 +202,103 @@ fn entry_metadata(metadata: &Metadata) -> EntryMetadata {
             modified: metadata.modified().ok(),
         },
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn entry_nlink(metadata: &Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    Some(metadata.nlink())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn entry_nlink(_metadata: &Metadata) -> Option<u64> {
+    None
+}
+
+/// Error returned when opening a regular file without following a terminal
+/// symbolic link on platforms that support `O_NOFOLLOW`.
+pub(crate) enum OpenNoFollowError {
+    RejectedLink,
+    Io(io::Error),
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
+const VERIFY_O_NOFOLLOW: i32 = 0o400_000;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    )
+))]
+const VERIFY_O_NOFOLLOW: i32 = 0o100_000;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
+pub(crate) fn open_file_no_follow(path: &Path) -> Result<File, OpenNoFollowError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const O_NONBLOCK: i32 = 0o4_000;
+    const O_CLOEXEC: i32 = 0o2_000_000;
+    const ELOOP_ERRNO: i32 = 40;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(VERIFY_O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        .open(path)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(ELOOP_ERRNO) {
+                OpenNoFollowError::RejectedLink
+            } else {
+                OpenNoFollowError::Io(error)
+            }
+        })
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+)))]
+pub(crate) fn open_file_no_follow(path: &Path) -> Result<File, OpenNoFollowError> {
+    File::open(path).map_err(OpenNoFollowError::Io)
 }
 
 impl FileSystem for StdFileSystem {
@@ -561,7 +658,7 @@ enum BoundedReadState {
     IoError(ErrorKind),
 }
 
-fn partial_read_length_mismatch(bytes_read: usize, expected_len: u64) -> bool {
+pub(crate) fn partial_read_length_mismatch(bytes_read: usize, expected_len: u64) -> bool {
     match u64::try_from(bytes_read) {
         Ok(read) => read > expected_len,
         Err(_) => true,
