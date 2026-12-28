@@ -487,6 +487,90 @@ fn read_outcome_inner<R: Read>(
     read_bounded_inner(reader, config, hooks, format, false).into_outcome()
 }
 
+pub(crate) enum BoundedHashResult {
+    Complete { bytes_read: usize, sha256: [u8; 32] },
+    Truncated { bytes_read: usize },
+    IoError,
+}
+
+pub(crate) fn hash_reader_bounded<R: Read>(reader: R, max_file_bytes: usize) -> BoundedHashResult {
+    hash_reader_bounded_inner(
+        reader,
+        max_file_bytes,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn hash_reader_bounded_observed<R: Read>(
+    reader: R,
+    max_file_bytes: usize,
+    observer: DropObserver,
+) -> BoundedHashResult {
+    hash_reader_bounded_inner(reader, max_file_bytes, Some(observer))
+}
+
+fn next_read_request(hard_cap: Option<usize>, total: usize) -> Option<usize> {
+    let remaining = match hard_cap {
+        Some(cap) => match cap.checked_sub(total) {
+            Some(0) | None => return None,
+            Some(remaining) => remaining,
+        },
+        // With `limit == usize::MAX`, a representable in-memory count cannot
+        // exceed the limit; keep reading fixed-size chunks until EOF.
+        None => SCRATCH_LEN,
+    };
+    Some(remaining.min(SCRATCH_LEN))
+}
+
+fn hash_reader_bounded_inner<R: Read>(
+    mut reader: R,
+    max_file_bytes: usize,
+    #[cfg(test)] scratch_observer: Option<DropObserver>,
+) -> BoundedHashResult {
+    #[cfg(test)]
+    let mut scratch = ScratchBuffer::new_observed(scratch_observer);
+    #[cfg(not(test))]
+    let mut scratch = ScratchBuffer::new();
+    let mut hasher = Sha256::new();
+
+    let hard_cap = max_file_bytes.checked_add(1);
+    let mut total = 0usize;
+
+    loop {
+        let Some(request) = next_read_request(hard_cap, total) else {
+            return BoundedHashResult::Truncated { bytes_read: total };
+        };
+
+        match reader.read(&mut scratch.bytes[..request]) {
+            Ok(0) => break,
+            Ok(read) => {
+                if read > request {
+                    return BoundedHashResult::IoError;
+                }
+                let Some(new_total) = total.checked_add(read) else {
+                    return BoundedHashResult::IoError;
+                };
+                total = new_total;
+                if total > max_file_bytes {
+                    return BoundedHashResult::Truncated { bytes_read: total };
+                }
+                hasher.update(&scratch.bytes[..read]);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return BoundedHashResult::IoError;
+            }
+        }
+    }
+
+    BoundedHashResult::Complete {
+        bytes_read: total,
+        sha256: hasher.finalize().into(),
+    }
+}
+
 fn read_bounded_inner<R: Read>(
     mut reader: R,
     config: ExtractionConfig,
@@ -503,22 +587,12 @@ fn read_bounded_inner<R: Read>(
     let mut total = 0usize;
 
     loop {
-        let remaining = match hard_cap {
-            Some(cap) => match cap.checked_sub(total) {
-                Some(0) | None => {
-                    return BoundedReadResult::Truncated {
-                        outcome: truncated_outcome(buffer, format, limit, total),
-                        bytes_read: total,
-                    };
-                }
-                Some(remaining) => remaining,
-            },
-            // With `limit == usize::MAX`, a representable in-memory buffer cannot
-            // exceed the limit; keep reading fixed-size chunks until EOF.
-            None => SCRATCH_LEN,
+        let Some(request) = next_read_request(hard_cap, total) else {
+            return BoundedReadResult::Truncated {
+                outcome: truncated_outcome(buffer, format, limit, total),
+                bytes_read: total,
+            };
         };
-
-        let request = remaining.min(SCRATCH_LEN);
         match reader.read(&mut scratch.bytes[..request]) {
             Ok(0) => break,
             Ok(read) => {

@@ -6,6 +6,7 @@ mod sanitize;
 mod scan;
 mod status;
 mod summary;
+mod verify;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
@@ -16,25 +17,25 @@ use veilrag_core::Severity;
 use veilrag_core::sanitizer::Mode;
 
 use crate::scan::{ScanFailure, ScanOutcome};
-use crate::status::{Status, resolve};
+use crate::status::{Status, VerifyStatus, resolve};
 use manifest::ArtifactOptions;
 use veilrag_core::manifest::TargetAiSystem;
 
-const GLOBAL_USAGE: &str =
-    "Usage: veilrag <--version | --help | scan <path> | sanitize --output-dir <dir> <directory>>";
+const GLOBAL_USAGE: &str = "Usage: veilrag <--version | --help | scan <path> | sanitize --output-dir <dir> <directory> | verify <inventory> --source <dir>>";
 const SCAN_USAGE: &str = "Usage: veilrag scan [--fail-on <level>] [--allow-incomplete] [--] <path>";
 const SANITIZE_USAGE: &str =
     "Usage: veilrag sanitize [--mode mask|pseudonymize] --output-dir <dir> [--] <directory>";
 const HELP_TEXT: &str = "\
-Usage: veilrag <--version | --help | scan <path> | sanitize --output-dir <dir> <directory>>
+Usage: veilrag <--version | --help | scan <path> | sanitize --output-dir <dir> <directory> | verify <inventory> --source <dir>>
 
 Commands:
   scan <path>       Scan a supported UTF-8 file or directory
   sanitize <dir>    Write verified sanitized copies to a fresh directory
+  verify <inv>      Verify originals against a complete private inventory
   --version         Print version information
   --help            Show this help
 
-Use --help after scan or sanitize for command usage.
+Use --help after scan, sanitize or verify for command usage.
 ";
 const SCAN_HELP_TEXT: &str = "\
 Usage: veilrag scan [--fail-on <level>] [--allow-incomplete] [--] <path>
@@ -74,6 +75,24 @@ without an inventory, a nonzero review count calls for reviewing the entire
 output batch. Supply a stable source directory.
 Use -- before a directory path that starts with '-'.
 ";
+const VERIFY_HELP_TEXT: &str = "\
+Usage: veilrag verify <inventory> --source <dir>
+
+Verify listed originals inside a stable source directory against a complete,
+nonempty private inventory without running detectors or modifying files.
+Options:
+  --source <dir>    Source directory root containing listed originals (required)
+  -h, --help        Show this help
+
+Exit codes:
+  0  Every listed original matched
+  1  At least one listed original was missing or changed
+  2  Invalid arguments, inventory, root, or unsafe verification path
+  4  Operational, permission, I/O, or output failure
+
+Extra files inside the source directory and processed-copy fields are ignored.
+Use -- before an inventory path that starts with '-'.
+";
 const INVALID_ROOT_ERROR: &str = "Error: invalid scan root.";
 const INTERNAL_ERROR: &str = "Error: internal failure.";
 
@@ -95,6 +114,11 @@ enum Invocation {
         mode: Mode,
         artifact: Option<ArtifactOptions>,
     },
+    VerifyHelp,
+    Verify {
+        inventory: PathBuf,
+        source: PathBuf,
+    },
 }
 
 impl std::fmt::Debug for Invocation {
@@ -106,6 +130,8 @@ impl std::fmt::Debug for Invocation {
             Self::Scan { .. } => "Scan { .. }",
             Self::SanitizeHelp => "SanitizeHelp",
             Self::Sanitize { .. } => "Sanitize { .. }",
+            Self::VerifyHelp => "VerifyHelp",
+            Self::Verify { .. } => "Verify { .. }",
         })
     }
 }
@@ -116,6 +142,7 @@ enum ParseError {
     GlobalUsage,
     ScanUsage,
     SanitizeUsage,
+    VerifyUsage,
 }
 
 fn main() -> ExitCode {
@@ -146,9 +173,22 @@ where
             mode,
             artifact,
         }) => sanitize_command(&source, &output_dir, mode, artifact),
+        Ok(Invocation::VerifyHelp) => emit_stdout(VERIFY_HELP_TEXT),
+        Ok(Invocation::Verify { inventory, source }) => verify_command(&inventory, &source),
         Err(ParseError::GlobalUsage) => write_stderr_exit(GLOBAL_USAGE, Status::Usage),
         Err(ParseError::ScanUsage) => write_stderr_exit(SCAN_USAGE, Status::Usage),
         Err(ParseError::SanitizeUsage) => write_stderr_exit(SANITIZE_USAGE, Status::Usage),
+        Err(ParseError::VerifyUsage) => {
+            let status = {
+                let mut stderr = io::stderr().lock();
+                verify::write_stderr_verify_status(
+                    &mut stderr,
+                    verify::VERIFY_USAGE,
+                    VerifyStatus::Invalid,
+                )
+            };
+            ExitCode::from(status.code())
+        }
     }
 }
 
@@ -177,6 +217,7 @@ where
         }
         Some("scan") => parse_scan(args),
         Some("sanitize") => parse_sanitize(args),
+        Some("verify") => parse_verify(args),
         _ => Err(ParseError::GlobalUsage),
     }
 }
@@ -472,6 +513,83 @@ fn strip_os_prefix(arg: &OsStr, prefix: &str) -> Option<OsString> {
         .map(OsString::from)
 }
 
+fn parse_verify<I>(args: I) -> Result<Invocation, ParseError>
+where
+    I: Iterator<Item = OsString>,
+{
+    let mut args = args.peekable();
+    let Some(first) = args.peek() else {
+        return Err(ParseError::VerifyUsage);
+    };
+    if matches!(first.to_str(), Some("--help" | "-h")) {
+        args.next();
+        return if args.next().is_none() {
+            Ok(Invocation::VerifyHelp)
+        } else {
+            Err(ParseError::VerifyUsage)
+        };
+    }
+
+    let mut inventory = None;
+    let mut source = None;
+    let mut literal_paths = false;
+
+    while let Some(arg) = args.next() {
+        if literal_paths {
+            set_verify_path(&mut inventory, arg)?;
+            continue;
+        }
+        if let Some(value) = strip_os_prefix(&arg, "--source=") {
+            set_verify_path(&mut source, value)?;
+            continue;
+        }
+        let Some(text) = arg.to_str() else {
+            if arg.as_encoded_bytes().starts_with(b"-") {
+                return Err(ParseError::VerifyUsage);
+            }
+            set_verify_path(&mut inventory, arg)?;
+            continue;
+        };
+        match text {
+            "--" => literal_paths = true,
+            "--source" => {
+                let value = args.next().ok_or(ParseError::VerifyUsage)?;
+                if value.as_encoded_bytes().starts_with(b"-") {
+                    return Err(ParseError::VerifyUsage);
+                }
+                set_verify_path(&mut source, value)?;
+            }
+            _ if text.starts_with('-') => return Err(ParseError::VerifyUsage),
+            _ => set_verify_path(&mut inventory, arg)?,
+        }
+    }
+
+    let Some(inventory) = inventory else {
+        return Err(ParseError::VerifyUsage);
+    };
+    let Some(source) = source else {
+        return Err(ParseError::VerifyUsage);
+    };
+    Ok(Invocation::Verify { inventory, source })
+}
+
+fn set_verify_path(slot: &mut Option<PathBuf>, arg: OsString) -> Result<(), ParseError> {
+    if arg.as_os_str().is_empty() || slot.is_some() {
+        return Err(ParseError::VerifyUsage);
+    }
+    *slot = Some(PathBuf::from(arg));
+    Ok(())
+}
+
+fn verify_command(inventory: &Path, source: &Path) -> ExitCode {
+    let status = {
+        let mut stdout = io::stdout().lock();
+        let mut stderr = io::stderr().lock();
+        verify::run_command(inventory, source, &mut stdout, &mut stderr)
+    };
+    ExitCode::from(status.code())
+}
+
 fn sanitize_command(
     source: &Path,
     output_dir: &Path,
@@ -581,7 +699,7 @@ fn write_and_flush(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
-fn write_error_line(stderr: &mut impl Write, message: &str) -> io::Result<()> {
+pub(crate) fn write_error_line(stderr: &mut impl Write, message: &str) -> io::Result<()> {
     writeln!(stderr, "{message}")?;
     stderr.flush()
 }
@@ -1474,6 +1592,134 @@ Warning: incomplete scan - result budget exhausted.
         assert_eq!(
             write_stderr_status(&mut flush_failure, SCAN_USAGE, Status::Usage),
             Status::Internal
+        );
+    }
+
+    #[test]
+    fn parses_verify_help_option_positions_and_private_debug() {
+        assert_eq!(parse_str(&["verify", "--help"]), Ok(Invocation::VerifyHelp));
+        assert_eq!(parse_str(&["verify", "-h"]), Ok(Invocation::VerifyHelp));
+
+        let expected = Ok(Invocation::Verify {
+            inventory: PathBuf::from("inv-marker.json"),
+            source: PathBuf::from("src-marker"),
+        });
+        assert_eq!(
+            parse_str(&["verify", "inv-marker.json", "--source", "src-marker"]),
+            expected
+        );
+        assert_eq!(
+            parse_str(&["verify", "--source", "src-marker", "inv-marker.json"]),
+            expected
+        );
+        assert_eq!(
+            parse_str(&["verify", "inv-marker.json", "--source=src-marker"]),
+            expected
+        );
+        assert_eq!(
+            parse_str(&["verify", "--source=src-marker", "inv-marker.json"]),
+            expected
+        );
+        let debug_text = format!("{expected:?}");
+        assert!(!debug_text.contains("marker"));
+        assert_eq!(debug_text, "Ok(Verify { .. })");
+
+        assert_eq!(
+            parse_str(&["verify", "--source=-dash-dir", "--", "-dash-inv.json"]),
+            Ok(Invocation::Verify {
+                inventory: PathBuf::from("-dash-inv.json"),
+                source: PathBuf::from("-dash-dir"),
+            })
+        );
+        assert_eq!(
+            parse_str(&["verify", "--source", "src", "--", "--help"]),
+            Ok(Invocation::Verify {
+                inventory: PathBuf::from("--help"),
+                source: PathBuf::from("src"),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_verify_invocations_and_unsupported_flags() {
+        let cases: &[&[&str]] = &[
+            &["verify"],
+            &["verify", "inv.json"],
+            &["verify", "--source", "src"],
+            &["verify", "inv.json", "--source"],
+            &["verify", "inv.json", "--source="],
+            &["verify", "inv.json", "--source", ""],
+            &["verify", "", "--source", "src"],
+            &["verify", "--source", "src", "--", ""],
+            &["verify", "inv.json", "--source", "-dash-dir"],
+            &["verify", "inv.json", "--source", "--allow-incomplete"],
+            &["verify", "inv.json", "extra", "--source", "src"],
+            &["verify", "inv.json", "--source", "src", "extra"],
+            &["verify", "inv.json", "--source", "s1", "--source", "s2"],
+            &["verify", "inv.json", "--source=s1", "--source=s2"],
+            &["verify", "--help", "extra"],
+            &["verify", "--help", "--source", "src"],
+            &["verify", "inv.json", "--source", "src", "--help"],
+            &[
+                "verify",
+                "inv.json",
+                "--source",
+                "src",
+                "--allow-incomplete",
+            ],
+            &["verify", "inv.json", "--source", "src", "--fail-on", "high"],
+            &["verify", "inv.json", "--source", "src", "--redact-paths"],
+            &[
+                "verify",
+                "inv.json",
+                "--source",
+                "src",
+                "--target-ai",
+                "rag",
+            ],
+            &["verify", "inv.json", "--source", "src", "--unknown"],
+            &["verify", "-dash", "--source", "src"],
+            &["verify", "--", "-dash-inv.json", "--source", "src"],
+        ];
+        for case in cases {
+            assert_eq!(
+                parse_str(case),
+                Err(ParseError::VerifyUsage),
+                "case={case:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_non_unicode_os_native_paths_for_verify() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let raw_inv = OsStr::from_bytes(b"inv_\xff.json").to_os_string();
+        let raw_src = OsStr::from_bytes(b"src_\xfe_dir").to_os_string();
+        let mut inline_src = b"--source=".to_vec();
+        inline_src.extend_from_slice(b"src_\xfe_dir");
+        let inline_src = OsStr::from_bytes(&inline_src).to_os_string();
+
+        assert_eq!(
+            parse_args([
+                OsString::from("verify"),
+                raw_inv.clone(),
+                OsString::from("--source"),
+                raw_src.clone(),
+            ]),
+            Ok(Invocation::Verify {
+                inventory: PathBuf::from(&raw_inv),
+                source: PathBuf::from(&raw_src),
+            })
+        );
+        assert_eq!(
+            parse_args([OsString::from("verify"), inline_src, raw_inv.clone()]),
+            Ok(Invocation::Verify {
+                inventory: PathBuf::from(&raw_inv),
+                source: PathBuf::from(&raw_src),
+            })
         );
     }
 

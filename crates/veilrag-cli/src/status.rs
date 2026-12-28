@@ -31,9 +31,39 @@ pub(crate) fn resolve(a: Status, b: Status) -> Status {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerifyStatus {
+    Matched,
+    Mismatch,
+    Invalid,
+    Operational,
+}
+
+impl VerifyStatus {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Matched => 0,
+            Self::Mismatch => 1,
+            Self::Invalid => 2,
+            Self::Operational => 4,
+        }
+    }
+}
+
+pub(crate) const fn resolve_verify(a: VerifyStatus, b: VerifyStatus) -> VerifyStatus {
+    use VerifyStatus::{Invalid, Matched, Mismatch, Operational};
+
+    match (a, b) {
+        (Operational, _) | (_, Operational) => Operational,
+        (Invalid, _) | (_, Invalid) => Invalid,
+        (Mismatch, _) | (_, Mismatch) => Mismatch,
+        (Matched, Matched) => Matched,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Status, resolve};
+    use super::{Status, VerifyStatus, resolve, resolve_verify};
 
     #[test]
     fn codes_match_the_cli_contract() {
@@ -42,6 +72,51 @@ mod tests {
         assert_eq!(Status::Usage.code(), 2);
         assert_eq!(Status::Incomplete.code(), 3);
         assert_eq!(Status::Internal.code(), 4);
+    }
+
+    #[test]
+    fn verify_codes_match_the_cli_contract_and_never_emit_3() {
+        let all = [
+            (VerifyStatus::Matched, 0),
+            (VerifyStatus::Mismatch, 1),
+            (VerifyStatus::Invalid, 2),
+            (VerifyStatus::Operational, 4),
+        ];
+        for (status, expected) in all {
+            assert_eq!(status.code(), expected);
+            assert_ne!(status.code(), 3);
+        }
+    }
+
+    #[test]
+    fn resolves_every_ordered_verify_pair_with_literal_expectations() {
+        use VerifyStatus::{Invalid, Matched, Mismatch, Operational};
+
+        let cases = [
+            (Operational, Operational, Operational),
+            (Operational, Invalid, Operational),
+            (Operational, Mismatch, Operational),
+            (Operational, Matched, Operational),
+            (Invalid, Operational, Operational),
+            (Invalid, Invalid, Invalid),
+            (Invalid, Mismatch, Invalid),
+            (Invalid, Matched, Invalid),
+            (Mismatch, Operational, Operational),
+            (Mismatch, Invalid, Invalid),
+            (Mismatch, Mismatch, Mismatch),
+            (Mismatch, Matched, Mismatch),
+            (Matched, Operational, Operational),
+            (Matched, Invalid, Invalid),
+            (Matched, Mismatch, Mismatch),
+            (Matched, Matched, Matched),
+        ];
+
+        assert_eq!(cases.len(), 16);
+        for (a, b, expected) in cases {
+            let resolved = resolve_verify(a, b);
+            assert_eq!(resolved, expected, "a={a:?}, b={b:?}");
+            assert_ne!(resolved.code(), 3);
+        }
     }
 
     #[test]

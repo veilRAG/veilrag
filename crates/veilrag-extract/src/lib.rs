@@ -23,17 +23,23 @@
 //!
 //! # Stable-root assumption and original-byte evidence limits
 //!
-//! Evidence-carrying reads ([`extract_file_with_evidence`] and
-//! [`visit_root_with_evidence`]) require a stable source root and directories
-//! not modified by untrusted concurrent actors for the duration of the
-//! operation. Within that assumption, each supported regular file is opened at
-//! most once: path and opened-handle metadata and reliable platform file
-//! identity are checked before reading, at most `max_file_bytes + 1` bytes are
-//! read through that same handle while incrementally computing SHA-256, and
-//! handle and path metadata/identity plus the read byte count are rechecked
-//! afterwards. Files are never reopened for their scan digest, and partial,
-//! truncated, failed, inconsistent or platform-identity-unavailable reads never
-//! emit a digest.
+//! Evidence-carrying reads ([`extract_file_with_evidence`],
+//! [`visit_root_with_evidence`], and [`verify_originals`]) require a stable
+//! source root and directories not modified by untrusted concurrent actors for
+//! the duration of the operation. Within that assumption, each supported
+//! regular file (or listed original during verification) is opened at most
+//! once: path and opened-handle metadata and reliable platform file identity
+//! are checked before reading, at most `max_file_bytes + 1` bytes are read
+//! through that same handle while incrementally computing SHA-256, and handle
+//! and path metadata/identity plus the read byte count are rechecked
+//! afterwards. [`verify_originals`] additionally verifies every root ancestor
+//! without following links, rejects multiply linked regular files and native
+//! identity collisions, avoids directory enumeration, streams raw bytes through
+//! a wiped bounded scratch buffer without extension filtering or content
+//! decoding, and uses `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on supported Linux
+//! targets. Files are never reopened for their digest, and partial, truncated,
+//! failed, inconsistent or platform-identity-unavailable reads never emit a
+//! verified match or digest.
 //!
 //! These checks detect only some concurrent changes. In-place modification with
 //! restored metadata, coarse timestamp resolution, unverified network or
@@ -42,8 +48,9 @@
 //! claimed. On platforms where safe standard-library metadata does not expose
 //! reliable file identity (non-Unix targets under `#![forbid(unsafe_code)]`),
 //! evidence-carrying reads explicitly report
-//! [`ReadConsistency::PlatformIdentityUnavailable`] with no digest while legacy
-//! extraction and traversal APIs remain unchanged.
+//! [`ReadConsistency::PlatformIdentityUnavailable`] with no digest, and
+//! [`verify_originals`] fails closed with [`VerifyError::Operational`], while
+//! legacy extraction and traversal APIs remain unchanged.
 
 mod buffer;
 mod fs;
@@ -51,6 +58,7 @@ mod output;
 mod read;
 mod text;
 mod traverse;
+mod verify;
 
 pub use buffer::SensitiveText;
 pub use fs::{extract_file, extract_file_with_evidence, platform_file_identity_supported};
@@ -69,3 +77,4 @@ pub use traverse::{
     RootError, TraversalBudget, TraversalCounters, TraversalReport, traverse_root, visit_root,
     visit_root_paths, visit_root_with_evidence, visit_root_with_evidence_filtered,
 };
+pub use verify::{VerifyError, VerifySummary, verify_originals};
