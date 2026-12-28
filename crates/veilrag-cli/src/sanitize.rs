@@ -20,7 +20,7 @@ use veilrag_extract::{
 
 use self::evidence::{
     NoopSanitizeObserver, PublishedCopy, SanitizeBatchSummary, SanitizeDocumentEvidence,
-    SanitizeObserver, WithholdReason,
+    SanitizeObserver, WithholdCause, WithholdReason,
 };
 use self::output::{OutputPublisher, StageBeginError, StagePublishError, StageWriteError};
 use crate::scan::evidence::{DocumentFinding, SourceEvidence};
@@ -451,7 +451,7 @@ impl BatchState {
     fn record_withheld(
         &mut self,
         source: SourceEvidence<'_>,
-        reason: WithholdReason,
+        reason: impl Into<WithholdCause>,
         original_findings: &[DocumentFinding],
         observer: &mut (impl SanitizeObserver + ?Sized),
         operational: bool,
@@ -472,7 +472,7 @@ impl BatchState {
             self.status = resolve(self.status, Status::Incomplete);
         }
 
-        let evidence = SanitizeDocumentEvidence::withheld(source, reason, original_findings);
+        let evidence = SanitizeDocumentEvidence::withheld(source, reason.into(), original_findings);
         if observer.on_document(&evidence).is_err() {
             self.incomplete = true;
             self.status = resolve(self.status, Status::Internal);
@@ -490,6 +490,10 @@ enum OriginalPhaseResult {
     },
     Withhold {
         reason: WithholdReason,
+        original_findings: Vec<DocumentFinding>,
+    },
+    SourceBudget {
+        reason: veilrag_core::IncompleteReason,
         original_findings: Vec<DocumentFinding>,
     },
     Operational {
@@ -543,6 +547,19 @@ fn process_visit<S, P, O>(
             original_findings,
         } => {
             state.record_withheld(source_evidence, reason, &original_findings, observer, false);
+            return;
+        }
+        OriginalPhaseResult::SourceBudget {
+            reason,
+            original_findings,
+        } => {
+            state.record_withheld(
+                source_evidence,
+                WithholdCause::SourceBudget(reason),
+                &original_findings,
+                observer,
+                false,
+            );
             return;
         }
         OriginalPhaseResult::Operational { original_findings } => {
@@ -785,7 +802,6 @@ fn run_original_phase(
     let mut source_advisory = false;
     let mut forbidden_actionable_field = false;
     let mut invalid_mapping = false;
-    let mut budget_exhausted = false;
 
     for field in doc.fields() {
         let decoded = field.as_str();
@@ -864,7 +880,6 @@ fn run_original_phase(
         }
 
         if !report.is_complete() {
-            budget_exhausted = true;
             break;
         }
     }
@@ -878,9 +893,9 @@ fn run_original_phase(
         };
     }
 
-    if budget_exhausted || !matches!(session.status(), ScanStatus::Complete) {
-        return OriginalPhaseResult::Withhold {
-            reason: WithholdReason::ScannerBudgetExhausted,
+    if let ScanStatus::Incomplete(reason) = session.status() {
+        return OriginalPhaseResult::SourceBudget {
+            reason,
             original_findings,
         };
     }
@@ -1671,6 +1686,68 @@ mod tests {
         assert_eq!(fs::read(dst.join("00001.txt"))?, b"sibling.txt");
         assert!(fs::read_to_string(output)?.contains("\"omitted_documents\":3"));
         assert!(!stderr.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn processed_inventory_distinguishes_search_and_result_limits_at_the_same_count()
+    -> Result<(), Box<dyn Error>> {
+        use veilrag_core::manifest::{BatchCoverage, Disposition, ManifestArtifact};
+        for (search_only, extra) in [
+            (false, "12345678Z\n".to_owned()),
+            (true, "12345678A\n".repeat(90_001)),
+        ] {
+            let tree = TempTree::new("source-budget")?;
+            let src = tree.path().join("src");
+            fs::create_dir(&src)?;
+            let input = "12345678Z\n".repeat(10_000) + &extra;
+            fs::write(src.join("synthetic.txt"), input)?;
+            for redact in [false, true] {
+                let output = tree.path().join(format!("inventory-{redact}"));
+                let dst = tree.path().join(format!("copies-{redact}"));
+                let options = crate::manifest::ArtifactOptions {
+                    output: output.clone(),
+                    target: None,
+                    redact,
+                };
+                let status = super::run_command(
+                    &src,
+                    &dst,
+                    Mode::Mask,
+                    Some(options),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                );
+                assert!(list_names(&dst)?.is_empty());
+                if !search_only {
+                    assert_eq!(status, Status::Internal);
+                    assert!(!output.exists());
+                    continue;
+                }
+                assert_eq!(status, Status::Incomplete);
+                match ManifestArtifact::from_json_bytes(&fs::read(output)?)? {
+                    ManifestArtifact::Private(inventory) => {
+                        assert!(!redact);
+                        assert_eq!(inventory.coverage(), BatchCoverage::Incomplete);
+                        assert_eq!(inventory.documents().len(), 1);
+                        let doc = &inventory.documents()[0];
+                        assert_eq!(doc.disposition(), Disposition::Withheld);
+                        assert_eq!(doc.findings().len(), 10_000);
+                        assert!(doc.integrity().sha256_sanitized().is_none());
+                    }
+                    ManifestArtifact::Redacted(report) => {
+                        assert!(redact);
+                        assert_eq!(report.coverage(), BatchCoverage::Incomplete);
+                        assert_eq!(
+                            report.counts().dispositions().get(&Disposition::Withheld),
+                            Some(&1)
+                        );
+                        assert_eq!(report.counts().detectors().values().sum::<u64>(), 10_000);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

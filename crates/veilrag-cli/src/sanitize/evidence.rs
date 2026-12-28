@@ -4,6 +4,7 @@ use std::ffi::OsString;
 #[cfg(test)]
 use std::path::PathBuf;
 
+use veilrag_core::IncompleteReason;
 use veilrag_extract::{CommittedReceipt, DocumentFormat, ReadConsistency, RelativeDocumentPath};
 
 #[cfg(test)]
@@ -20,6 +21,20 @@ pub(crate) enum SanitizeDisposition {
 }
 
 pub(crate) use veilrag_core::manifest::WithholdReason;
+
+/// Keep the scanner's exact stop reason until the artifact writer has
+/// decided whether the retained findings can be represented faithfully.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WithholdCause {
+    SourceBudget(IncompleteReason),
+    Other(WithholdReason),
+}
+
+impl From<WithholdReason> for WithholdCause {
+    fn from(reason: WithholdReason) -> Self {
+        Self::Other(reason)
+    }
+}
 
 /// Borrowed neutral output filename paired with the committed T12.3 receipt.
 ///
@@ -91,7 +106,7 @@ impl std::error::Error for SanitizeObserverError {}
 pub(crate) struct SanitizeDocumentEvidence<'a> {
     source: SourceEvidence<'a>,
     disposition: SanitizeDisposition,
-    withhold_reason: Option<WithholdReason>,
+    withhold_reason: Option<WithholdCause>,
     original_findings: &'a [DocumentFinding],
     requires_advisory_review: bool,
     published_copy: Option<PublishedCopy<'a>>,
@@ -115,9 +130,9 @@ impl<'a> SanitizeDocumentEvidence<'a> {
         }
     }
 
-    pub(crate) fn withheld(
+    pub(super) fn withheld(
         source: SourceEvidence<'a>,
-        withhold_reason: WithholdReason,
+        withhold_reason: WithholdCause,
         original_findings: &'a [DocumentFinding],
     ) -> Self {
         Self {
@@ -163,7 +178,18 @@ impl<'a> SanitizeDocumentEvidence<'a> {
     }
 
     pub(crate) const fn withhold_reason(&self) -> Option<WithholdReason> {
-        self.withhold_reason
+        match self.withhold_reason {
+            Some(WithholdCause::SourceBudget(_)) => Some(WithholdReason::ScannerBudgetExhausted),
+            Some(WithholdCause::Other(reason)) => Some(reason),
+            None => None,
+        }
+    }
+
+    pub(super) const fn source_budget_stop(&self) -> Option<IncompleteReason> {
+        match self.withhold_reason {
+            Some(WithholdCause::SourceBudget(reason)) => Some(reason),
+            _ => None,
+        }
     }
 
     pub(crate) const fn original_findings(&self) -> &'a [DocumentFinding] {

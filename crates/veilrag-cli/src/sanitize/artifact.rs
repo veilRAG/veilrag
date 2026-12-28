@@ -1,9 +1,10 @@
 use std::ffi::OsString;
 use std::path::Path;
 
+use veilrag_core::IncompleteReason;
 use veilrag_core::manifest::{
-    BatchCoverage, MAX_FINDINGS_PER_DOCUMENT, ManifestDocument, PrivateArtifactKind,
-    PrivateInventoryBuilder, ProcessedName, RelativeManifestPath, Sha256Digest,
+    BatchCoverage, ManifestDocument, PrivateArtifactKind, PrivateInventoryBuilder, ProcessedName,
+    RelativeManifestPath, Sha256Digest,
 };
 use veilrag_extract::{
     ArtifactDestination, RelativeDocumentPath, TraversalBudget, visit_root_paths,
@@ -11,7 +12,7 @@ use veilrag_extract::{
 
 use super::evidence::{
     SanitizeBatchSummary, SanitizeDocumentEvidence, SanitizeObserver, SanitizeObserverError,
-    SanitizeObserverError::Internal, WithholdReason,
+    SanitizeObserverError::Internal,
 };
 use crate::manifest::{ArtifactOptions, manifest_findings, manifest_format, portable_paths};
 
@@ -134,9 +135,7 @@ fn processed_document(
     let format = manifest_format(evidence.format());
     let size = evidence.bytes_read() as u64;
     let original = evidence.original_sha256().map(Sha256Digest::from_bytes);
-    if evidence.withhold_reason() == Some(WithholdReason::ScannerBudgetExhausted)
-        && evidence.original_findings().len() >= MAX_FINDINGS_PER_DOCUMENT
-    {
+    if evidence.source_budget_stop() == Some(IncompleteReason::ResultBudgetExhausted) {
         return Err(SanitizeObserverError::CapacityExceeded);
     }
     let findings = manifest_findings(evidence.original_findings()).map_err(|_| Internal)?;
