@@ -19,61 +19,7 @@ pub(crate) enum SanitizeDisposition {
     Withheld,
 }
 
-/// Privacy-safe reason explaining why a document was withheld.
-///
-/// `Debug` and `Display` never interpolate paths, filenames, snippets,
-/// digests, detector payloads, or OS error strings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WithholdReason {
-    TruncatedInput,
-    UnsupportedInput,
-    UnreadableInput,
-    InconsistentRead,
-    UnavailableOriginalEvidence,
-    InvalidSyntax,
-    LimitExceeded,
-    InvalidMapping,
-    ScannerBudgetExhausted,
-    ForbiddenActionableField,
-    MappingLimitExceeded,
-    TokenExhausted,
-    ByteLimitExceeded,
-    StructureChanged,
-    StageLimitExceeded,
-    CopyLimitExceeded,
-    InvalidStagedOutput,
-    StagedBudgetExhausted,
-    ResidualActionableFinding,
-    OperationalFailure,
-}
-
-impl fmt::Display for WithholdReason {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let label = match self {
-            Self::TruncatedInput => "truncated input",
-            Self::UnsupportedInput => "unsupported input",
-            Self::UnreadableInput => "unreadable input",
-            Self::InconsistentRead => "inconsistent original read",
-            Self::UnavailableOriginalEvidence => "unavailable original evidence",
-            Self::InvalidSyntax => "invalid document syntax",
-            Self::LimitExceeded => "document limit exceeded",
-            Self::InvalidMapping => "invalid source span mapping",
-            Self::ScannerBudgetExhausted => "scanner budget exhausted",
-            Self::ForbiddenActionableField => "actionable match in non-editable field",
-            Self::MappingLimitExceeded => "sanitization mapping limit exceeded",
-            Self::TokenExhausted => "sanitization pseudonym ordinals exhausted",
-            Self::ByteLimitExceeded => "sanitization byte limit exceeded",
-            Self::StructureChanged => "rewritten document structure changed",
-            Self::StageLimitExceeded => "staged output byte limit exceeded",
-            Self::CopyLimitExceeded => "batch copy limit exceeded",
-            Self::InvalidStagedOutput => "staged output failed validation",
-            Self::StagedBudgetExhausted => "staged rescan budget exhausted",
-            Self::ResidualActionableFinding => "residual actionable finding in staged output",
-            Self::OperationalFailure => "operational publication failure",
-        };
-        formatter.write_str(label)
-    }
-}
+pub(crate) use veilrag_core::manifest::WithholdReason;
 
 /// Borrowed neutral output filename paired with the committed T12.3 receipt.
 ///
@@ -261,6 +207,14 @@ pub(crate) struct SanitizeBatchSummary {
 /// Receives each finalized document in stable traversal order and exactly one
 /// [`on_batch_complete`] notification after all known outcomes are established.
 pub(crate) trait SanitizeObserver {
+    /// Return false to omit an unrepresentable identity before staging.
+    fn before_document(
+        &mut self,
+        _path: RelativeDocumentPath<'_>,
+    ) -> Result<bool, SanitizeObserverError> {
+        Ok(true)
+    }
+
     fn on_document(
         &mut self,
         evidence: &SanitizeDocumentEvidence<'_>,

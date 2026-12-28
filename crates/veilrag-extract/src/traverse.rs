@@ -591,6 +591,42 @@ pub fn visit_root_with_evidence(
     visit_root_with_evidence_and_fs(&StdFileSystem, root, extraction, budget, visit)
 }
 
+/// Visits regular file identities in evidence traversal order without opening
+/// their contents. Requires the same stable root as [`visit_root_with_evidence`].
+/// Only discovery counters and traversal signals are populated.
+pub fn visit_root_paths(
+    root: &Path,
+    budget: TraversalBudget,
+    visit: impl FnMut(RelativeDocumentPath<'_>),
+) -> Result<(TraversalCounters, IncompletenessSignals), RootError> {
+    run_traversal_with_fs(
+        &StdFileSystem,
+        root,
+        ExtractionConfig::default(),
+        budget,
+        &mut PathHandler(visit),
+    )
+}
+
+struct PathHandler<V>(V);
+
+impl<F: FileSystem, V: FnMut(RelativeDocumentPath<'_>)> FileHandler<F> for PathHandler<V> {
+    fn handle_file(
+        &mut self,
+        _: &F,
+        _: &Path,
+        _: EntryMetadata,
+        _: bool,
+        _: ExtractionConfig,
+        components: &[OsString],
+        counters: &mut TraversalCounters,
+        _: &mut IncompletenessSignals,
+    ) {
+        counters.files_discovered += 1;
+        (self.0)(RelativeDocumentPath::new(components));
+    }
+}
+
 fn traverse_root_with_fs<F: FileSystem>(
     fs: &F,
     root: &Path,

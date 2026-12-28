@@ -67,5 +67,5 @@ pub use text::{StructuredError, StructuredLimit, StructuredSegment, parse_struct
 pub use traverse::{
     DocumentVisit, EvidenceTraversalSummary, IncompletenessSignals, RelativeDocumentPath,
     RootError, TraversalBudget, TraversalCounters, TraversalReport, traverse_root, visit_root,
-    visit_root_with_evidence,
+    visit_root_paths, visit_root_with_evidence,
 };

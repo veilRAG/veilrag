@@ -1,3 +1,4 @@
+mod artifact;
 pub(crate) mod evidence;
 mod output;
 #[cfg(test)]
@@ -136,6 +137,7 @@ pub(crate) fn run_command<W: Write, E: Write>(
     source: &Path,
     output_dir: &Path,
     mode: Mode,
+    artifact: Option<crate::manifest::ArtifactOptions>,
     stdout: &mut W,
     stderr: &mut E,
 ) -> Status {
@@ -145,6 +147,35 @@ pub(crate) fn run_command<W: Write, E: Write>(
         Err(err) => {
             return write_stderr_line_status(stderr, err.message(), Status::Usage);
         }
+    };
+
+    let config = SanitizeExecutionConfig::new(mode);
+    let mut observer: Box<dyn SanitizeObserver> = if let Some(options) = artifact {
+        let Ok(destination) = options.preflight(source) else {
+            return write_stderr_line_status(
+                stderr,
+                PREFLIGHT_INVALID_DESTINATION_ERROR,
+                Status::Usage,
+            );
+        };
+        if destination
+            .ensure_disjoint_from_preflighted_dir(&preflighted)
+            .is_err()
+        {
+            return write_stderr_line_status(
+                stderr,
+                PREFLIGHT_INVALID_DESTINATION_ERROR,
+                Status::Usage,
+            );
+        }
+        let Ok(inventory) =
+            artifact::Inventory::prepare(source, config.traversal, options, destination)
+        else {
+            return emit_operational_error(stderr);
+        };
+        Box::new(inventory)
+    } else {
+        Box::new(NoopSanitizeObserver)
     };
 
     let Ok(scanner) = builtin_scanner(ScanBudget::default()) else {
@@ -159,13 +190,12 @@ pub(crate) fn run_command<W: Write, E: Write>(
     };
 
     let scanners = SharedScanner(scanner);
-    let mut observer = NoopSanitizeObserver;
     let outcome = execute_sanitize_pipeline(
         source,
-        SanitizeExecutionConfig::new(mode),
+        config,
         &scanners,
         &mut output_directory,
-        &mut observer,
+        observer.as_mut(),
     );
 
     emit_sanitize_streams(&outcome, stdout, stderr)
@@ -259,7 +289,7 @@ pub(crate) fn execute_sanitize_pipeline<S, P, O>(
 where
     S: ScannerPair,
     P: OutputPublisher,
-    O: SanitizeObserver,
+    O: SanitizeObserver + ?Sized,
 {
     let mut state = BatchState::default();
 
@@ -271,6 +301,21 @@ where
             }
             state.visit_index = state.visit_index.saturating_add(1);
             let visit_index = state.visit_index;
+            match observer.before_document(visit.relative_path()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    state.omitted += 1;
+                    state.incomplete = true;
+                    state.status = resolve(state.status, Status::Incomplete);
+                    return;
+                }
+                Err(_) => {
+                    state.incomplete = true;
+                    state.status = Status::Internal;
+                    state.stop_processing = true;
+                    return;
+                }
+            }
             process_visit(
                 visit,
                 visit_index,
@@ -289,7 +334,10 @@ where
                 state.status = resolve(state.status, Status::Incomplete);
             }
             if !state.stop_processing {
-                let accounted = state.published.checked_add(state.withheld);
+                let accounted = state
+                    .published
+                    .checked_add(state.withheld)
+                    .and_then(|n| n.checked_add(state.omitted));
                 if accounted != Some(summary.counters().files_discovered()) {
                     state.incomplete = true;
                     state.status = resolve(state.status, Status::Internal);
@@ -302,7 +350,7 @@ where
         }
     }
 
-    let summary = SanitizeBatchSummary {
+    let mut summary = SanitizeBatchSummary {
         published: state.published,
         withheld: state.withheld,
         review_required: state.review_required,
@@ -310,6 +358,7 @@ where
     };
 
     if observer.on_batch_complete(&summary).is_err() {
+        summary.incomplete = true;
         state.status = resolve(state.status, Status::Internal);
     }
 
@@ -322,6 +371,7 @@ where
 struct BatchState {
     next_ordinal: u32,
     visit_index: usize,
+    omitted: usize,
     published: usize,
     withheld: usize,
     review_required: usize,
@@ -335,6 +385,7 @@ impl Default for BatchState {
         Self {
             next_ordinal: 1,
             visit_index: 0,
+            omitted: 0,
             published: 0,
             withheld: 0,
             review_required: 0,
@@ -352,7 +403,7 @@ impl BatchState {
         original_findings: &[DocumentFinding],
         review_required: bool,
         published_copy: PublishedCopy<'_>,
-        observer: &mut impl SanitizeObserver,
+        observer: &mut (impl SanitizeObserver + ?Sized),
         late_operational_error: bool,
     ) {
         let Some(next_ordinal) = self.next_ordinal.checked_add(1) else {
@@ -402,7 +453,7 @@ impl BatchState {
         source: SourceEvidence<'_>,
         reason: WithholdReason,
         original_findings: &[DocumentFinding],
-        observer: &mut impl SanitizeObserver,
+        observer: &mut (impl SanitizeObserver + ?Sized),
         operational: bool,
     ) {
         if let Some(next_withheld) = self.withheld.checked_add(1) {
@@ -457,7 +508,7 @@ fn process_visit<S, P, O>(
 ) where
     S: ScannerPair,
     P: OutputPublisher,
-    O: SanitizeObserver,
+    O: SanitizeObserver + ?Sized,
 {
     let source_evidence = match SourceEvidence::from_visit(&visit) {
         Ok(evidence) => evidence,
@@ -1476,7 +1527,7 @@ mod tests {
             let obs = exercise(&src, &dst, Fault::Observer, 1);
             assert_eq!(obs.code, 4);
             assert_eq!((obs.published, obs.withheld, obs.review), (1, 0, 0));
-            assert!(!obs.incomplete);
+            assert!(obs.incomplete);
             assert_eq!(obs.completed, 1);
             assert_eq!(list_names(&dst)?, vec!["00001.txt"]);
         }
@@ -1511,6 +1562,115 @@ mod tests {
             assert_eq!(list_names(&dst)?, vec!["00001.txt"]);
         }
 
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn processed_inventory_preserves_receipts_and_rejects_late_clobber()
+    -> Result<(), Box<dyn Error>> {
+        use crate::manifest::ArtifactOptions;
+        use veilrag_core::manifest::{BatchCoverage, Disposition, ManifestArtifact};
+        for fault in [
+            Fault::BeforeCommit,
+            Fault::AfterCommit,
+            Fault::StagedAdvisory,
+            Fault::None,
+        ] {
+            let tree = TempTree::new("processed")?;
+            let src = tree.path().join("src");
+            let dst = tree.path().join("dst");
+            let output = tree.path().join("private.json");
+            fs::create_dir(&src)?;
+            tree.write("src/a.txt", b"first\n")?;
+            tree.write("src/b.txt", b"second\n")?;
+            tree.write("src/c.txt", b"third\n")?;
+            let options = ArtifactOptions {
+                output: output.clone(),
+                target: None,
+                redact: false,
+            };
+            let config = SanitizeExecutionConfig::new(Mode::Mask);
+            let destination = options.preflight(&src).map_err(|_| "preflight failed")?;
+            let mut observer =
+                super::artifact::Inventory::prepare(&src, config.traversal, options, destination)?;
+            let dir = preflight_sanitize(&src, &dst, OutputDirectoryConfig::default())?.create()?;
+            let mut publisher = super::test_support::fault_publisher(dir, fault, 2);
+            if matches!(fault, Fault::None) {
+                // A competing file arrives after preflight but before publication.
+                fs::write(&output, b"prior inventory")?;
+            }
+            let scanners = super::SharedScanner(veilrag_core::registry::builtin_scanner(
+                ScanBudget::default(),
+            )?);
+            let outcome =
+                execute_sanitize_pipeline(&src, config, &scanners, &mut publisher, &mut observer);
+            assert_eq!(fs::read(dst.join("00001.txt"))?, b"first\n");
+            let advisory = matches!(fault, Fault::StagedAdvisory);
+            assert_eq!(outcome.summary.incomplete, !advisory);
+            assert_eq!(
+                outcome.status,
+                if advisory {
+                    Status::Success
+                } else {
+                    Status::Internal
+                }
+            );
+            if matches!(fault, Fault::None) {
+                assert_eq!(fs::read(&output)?, b"prior inventory");
+                assert_eq!(list_names(tree.path())?.len(), 3);
+                continue;
+            }
+            let ManifestArtifact::Private(inventory) =
+                ManifestArtifact::from_json_bytes(&fs::read(&output)?)?
+            else {
+                return Err("expected private inventory".into());
+            };
+            assert_eq!(inventory.coverage() == BatchCoverage::Complete, advisory);
+            let docs = inventory.documents();
+            assert_eq!(docs.len(), if advisory { 3 } else { 2 });
+            assert!(docs[0].integrity().sha256_sanitized().is_some());
+            let second = &docs[1];
+            assert_eq!(second.advisory_review_required(), advisory);
+            assert!(second.findings().is_empty());
+            let committed = !matches!(fault, Fault::BeforeCommit);
+            assert_eq!(second.disposition() == Disposition::Published, committed);
+            assert_eq!(second.integrity().sha256_sanitized().is_some(), committed);
+            assert_eq!(dst.join("00002.txt").exists(), committed);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn processed_inventory_filters_aliases_before_publication() -> Result<(), Box<dyn Error>> {
+        let tree = TempTree::new("aliases")?;
+        let src = tree.path().join("src");
+        let dst = tree.path().join("dst");
+        let output = tree.path().join("inventory");
+        fs::create_dir_all(src.join("A.txt"))?;
+        for name in ["a.txt", "A.txt/nested.txt", "NUL.txt", "sibling.txt"] {
+            fs::write(src.join(name), name)?;
+        }
+        let options = crate::manifest::ArtifactOptions {
+            output: output.clone(),
+            target: None,
+            redact: false,
+        };
+        let mut stderr = Vec::new();
+        let status = super::run_command(
+            &src,
+            &dst,
+            Mode::Mask,
+            Some(options),
+            &mut Vec::new(),
+            &mut stderr,
+        );
+        assert_eq!(status, Status::Incomplete);
+        assert_eq!(list_names(&dst)?, ["00001.txt"]);
+        assert_eq!(fs::read(dst.join("00001.txt"))?, b"sibling.txt");
+        assert!(fs::read_to_string(output)?.contains("\"omitted_documents\":3"));
+        assert!(!stderr.is_empty());
         Ok(())
     }
 
