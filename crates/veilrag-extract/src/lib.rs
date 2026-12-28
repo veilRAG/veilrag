@@ -44,17 +44,6 @@
 //! evidence-carrying reads explicitly report
 //! [`ReadConsistency::PlatformIdentityUnavailable`] with no digest while legacy
 //! extraction and traversal APIs remain unchanged.
-//!
-//! [`verify_originals`] likewise requires a stable source root and stable
-//! directories beneath it. It prevalidates the complete portable relative
-//! path list before opening the root, checks root ancestors, root, listed
-//! ancestor directories and each leaf identity/type/containment before and
-//! after a single bounded raw-byte read through one checked handle, and never
-//! writes or enumerates directories. Its checks detect only some concurrent
-//! changes (restored metadata, coarse timestamps, unverified network or overlay
-//! filesystems, path swaps outside checked windows and later writes may remain
-//! undetected); no race-proof guarantee is claimed. Existing roots and files
-//! with unavailable reliable native identity yield operational results.
 
 mod buffer;
 mod fs;
@@ -62,7 +51,6 @@ mod output;
 mod read;
 mod text;
 mod traverse;
-mod verify;
 
 pub use buffer::SensitiveText;
 pub use fs::{extract_file, extract_file_with_evidence, platform_file_identity_supported};
@@ -81,4 +69,3 @@ pub use traverse::{
     RootError, TraversalBudget, TraversalCounters, TraversalReport, traverse_root, visit_root,
     visit_root_paths, visit_root_with_evidence, visit_root_with_evidence_filtered,
 };
-pub use verify::{VerifyError, VerifySummary, verify_originals};

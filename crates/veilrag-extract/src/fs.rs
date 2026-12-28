@@ -112,11 +112,6 @@ pub(crate) struct DirectoryListing {
 /// inspection without reopening the path.
 pub(crate) trait OpenedFile: Read {
     fn metadata(&self) -> io::Result<EntryMetadata>;
-
-    /// Returns the native hard-link count when available from the open handle.
-    fn hard_link_count(&self) -> io::Result<u64> {
-        Ok(1)
-    }
 }
 
 /// Small internal I/O abstraction so extraction and traversal tests can inject
@@ -135,10 +130,6 @@ pub(crate) trait FileSystem {
     fn read_directory(&self, path: &Path, max_entries: usize) -> io::Result<DirectoryListing>;
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
     fn open_file(&self, path: &Path) -> io::Result<Box<dyn OpenedFile>>;
-    /// Returns the native hard-link count when available from path metadata.
-    fn hard_link_count(&self, _path: &Path) -> io::Result<u64> {
-        Ok(1)
-    }
 }
 
 pub(crate) struct StdFileSystem;
@@ -154,13 +145,6 @@ impl Read for StdOpenedFile {
 impl OpenedFile for StdOpenedFile {
     fn metadata(&self) -> io::Result<EntryMetadata> {
         self.0.metadata().map(|metadata| entry_metadata(&metadata))
-    }
-
-    #[cfg(unix)]
-    fn hard_link_count(&self) -> io::Result<u64> {
-        use std::os::unix::fs::MetadataExt;
-
-        self.0.metadata().map(|metadata| metadata.nlink())
     }
 }
 
@@ -269,13 +253,6 @@ impl FileSystem for StdFileSystem {
 
     fn open_file(&self, path: &Path) -> io::Result<Box<dyn OpenedFile>> {
         File::open(path).map(|file| Box::new(StdOpenedFile(file)) as Box<dyn OpenedFile>)
-    }
-
-    #[cfg(unix)]
-    fn hard_link_count(&self, path: &Path) -> io::Result<u64> {
-        use std::os::unix::fs::MetadataExt;
-
-        fs::symlink_metadata(path).map(|metadata| metadata.nlink())
     }
 }
 
