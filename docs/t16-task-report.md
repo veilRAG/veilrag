@@ -29,7 +29,11 @@ The first T16.4 comparison rejected all three candidates. The candidates had pas
 
 Integration at `e30bb27` kept the already-reviewed shared discovery helper and added the frozen sanitize tests. The coordinator and a fresh DeepSeek Flash low verifier each reproduced 897 workspace tests, formatting, strict Clippy and the locked build. The verifier also passed 268 focused tests and checked the Windows MSVC target with existing conditional-code warnings. No dependency manifest or lockfile changed. A fresh Astra medium validator passed independent Linux binary and parser cases including exact caps, both digests, no overwrite, output failures and network-attempt observation with a positive control.
 
-A fresh DeepSeek Flash max privacy review found a remaining T16.4 defect at `e30bb27`. Ten thousand and one non-Unicode names caused sanitize to reject an otherwise empty inventory before counting omissions. Execution applied the same unfiltered cap and could skip a readable sibling. The required correction is to apply the document cap to retained identities and filter omitted paths before opening content. T16.4 remains open pending the fix and independent rechecks.
+A fresh DeepSeek Flash max privacy review found a remaining T16.4 defect at `e30bb27`. Ten thousand and one non-Unicode names caused sanitize to reject an otherwise empty inventory before counting omissions. Execution applied the same unfiltered cap and could skip a readable sibling. The required correction is to apply the document cap to retained identities and filter omitted paths before opening content.
+
+DeepSeek Flash max fixed the regression in `fe865f5`. Metadata-only discovery remains bounded, and the content traversal opens only retained entries. The coordinator and a fresh DeepSeek Flash low verifier each ran 898 workspace tests successfully, including eight sanitize artifact tests, with formatting, strict Clippy and the locked build. A fresh DeepSeek Flash max validator passed 12 independent Linux binary invocations, including private and redacted outputs at 9,999, 10,000 and 10,001 omissions, exact digests, output preservation and status 4 for 10,001 retained files. A separate DeepSeek Flash max privacy reviewer reproduced the retained-file boundary, collision omission, nested traversal order, late manifest-write failure and legacy operation. The two rechecks found no further defects.
+
+Windows compilation was checked on `e30bb27`. Windows private publication remains disabled. The Linux rechecks did not cover concurrent-source mutation outside the stable-root assumption or the T17 verification command. The path-index allocation shape, caller-owned serialized manifest buffer wiping and the existing dependency warning were recorded as optional follow-ups.
 
 Checks ran on Linux with isolated Cargo target directories, incremental compilation off and development and test debug information disabled. The pre-existing unused `serde_json` production dependency warning remains. Some runs required cleanup of disposable build targets or a separate temporary directory after disk exhaustion. Comparable provider cost and complete per-assignment elapsed times are unavailable.
 
@@ -37,7 +41,7 @@ Checks ran on Linux with isolated Cargo target directories, incremental compilat
 
 | ID | Evidence available | Status |
 | --- | --- | --- |
-| T16.1 | Selected schema and writer, canonical output and limits, mechanical, black-box and privacy review on `e30bb27`. | PASS on reviewed snapshot |
-| T16.2 | Selected incremental parser, malformed input and cap cases, mechanical, black-box and privacy review on `e30bb27`. | PASS on reviewed snapshot |
-| T16.3 | Private and redacted binary artifacts, omission and cap regressions, mechanical, black-box and privacy review on `e30bb27`. | PASS on reviewed snapshot |
-| T16.4 | Frozen acceptance suite, independent candidate comparison and final integrated review. | FAIL on `e30bb27` pending omission-cap fix |
+| T16.1 | Selected schema and writer, canonical output and limits, mechanical, black-box and privacy review. | PASS |
+| T16.2 | Selected incremental parser, malformed input and cap cases, mechanical, black-box and privacy review. | PASS |
+| T16.3 | Private and redacted binary artifacts, omission and cap regressions, mechanical, black-box and privacy review. | PASS |
+| T16.4 | Frozen acceptance suite, independent digest and failure checks, omission regression and independent rechecks on `fe865f5`. | PASS |
