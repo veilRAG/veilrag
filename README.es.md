@@ -4,9 +4,9 @@
 
 > **Escáner local y offline de datos personales y secretos desarrollado en Rust para proteger los datos antes de incorporarlos a sistemas RAG e IA.**
 
-Detecta información sensible en local hoy; el saneamiento, la verificación de integridad con manifiestos SHA-256 y la trazabilidad de datos en IA están planificados para versiones posteriores, todo diseñado para ejecutarse en local sin APIs externas ni telemetría.
+Detecta información sensible en local hoy; la verificación de solo lectura de originales enumerados frente a inventarios privados completos está implementada en la pre-release, mientras que el saneamiento y la trazabilidad de datos en IA están planificados para versiones posteriores, todo diseñado para ejecutarse en local sin APIs externas ni telemetría.
 
-> 🚧 **Pre-`v0.1.0`** — La CLI local `veilrag scan` analiza archivos y directorios con texto UTF-8, Markdown, CSV, JSON y dotenv. Incluye nueve detectores de PII de España y la UE y el contrato de salida `--fail-on` / `--allow-incomplete`.
+> 🚧 **Pre-`v0.1.0`** — La CLI local `veilrag scan` analiza archivos y directorios con texto UTF-8, Markdown, CSV, JSON y dotenv. Incluye nueve detectores de PII de España y la UE y el contrato de salida `--fail-on` / `--allow-incomplete`. El comando `veilrag verify` de solo lectura comprueba los originales enumerados frente a un inventario privado completo.
 
 ---
 
@@ -26,6 +26,7 @@ veilrag scan -- -archivo-que-empieza-por-guion.txt
 veilrag --version
 veilrag --help
 veilrag scan --help
+veilrag verify --help
 
 # v0.2.0 (planificado) — Secretos, manifiesto con IA destino declarada, saneamiento Pre-RAG y verificación
 veilrag scan ./documentos \
@@ -38,7 +39,7 @@ veilrag sanitize ./documentos --output-dir ./procesados --manifest ./procesados.
 veilrag verify ./procesados.json --source ./documentos
 ```
 
-Compila el binario de pre-lanzamiento con `cargo build --workspace --locked`; los ejemplos con `veilrag` suponen que el binario resultante está en el `PATH` (por ejemplo `target/debug/veilrag`, `.exe` en Windows). Los ejemplos de `v0.2.0` son interfaces planificadas y no están disponibles en `v0.1.0`.
+Compila el binario de pre-lanzamiento con `cargo build --workspace --locked`; los ejemplos con `veilrag` suponen que el binario resultante está en el `PATH` (por ejemplo `target/debug/veilrag`, `.exe` en Windows). `verify` está implementado en la pre-release; el resto de interfaces marcadas como planificadas para `v0.2.0` requieren una versión futura.
 
 `scan` acepta exactamente una ruta no vacía y admite `--fail-on NIVEL`, `--fail-on=NIVEL`, `--allow-incomplete` y `-h`/`--help`. Los niveles no distinguen mayúsculas y minúsculas ASCII (`low`, `medium`, `high` o `critical`); un nivel desconocido o ausente sale con `2` sin escanear. Las opciones pueden ir antes o después de la única ruta y `--` termina el procesamiento de opciones antes de una ruta que empieza por `-`.
 
@@ -60,6 +61,16 @@ Los detectores de secretos técnicos reconocen patrones sintácticos acotados si
 Las opciones previstas para crear artefactos usan un directorio de origen y rutas de salida nuevas creadas con acceso privado (archivos `0600` y directorios nuevos `0700` en Unix durante la creación exclusiva; Windows sigue deshabilitado hasta verificar un comportamiento equivalente de ACL/creación privada). El inventario privado registra las huellas originales y las huellas procesadas opcionales y guarda las rutas relativas en campos separados de los hallazgos. Una exportación con `--redact-paths` contiene recuentos agregados y queda excluida de la verificación. Si se alcanza el umbral, se puede generar el inventario igualmente. Las rutas de origen que no puedan representarse sin pérdida como UTF-8 seguro se omiten con cobertura incompleta observable y sin ruta degradada; `scan --allow-incomplete` en modo artefacto conserva la cobertura incompleta registrada y solo suprime el código `3`, y `sanitize` no publica copia para esa entrada.
 
 `sanitize` escribe copias validadas en un directorio nuevo, aplica enmascaramiento fijo (`[REDACTED]`) por defecto y seudónimos por documento `[REDACTED_00001]`–`[REDACTED_99999]` en modo seudonimización, y crea un inventario nuevo cuando se indica `--manifest`. El contexto indicativo de datos sensibles sigue visible. Las copias con avisos se pueden publicar tras la validación y requieren revisión humana antes de incorporarlas al sistema RAG (generación aumentada por recuperación). Los avisos de revisión por sí solos permiten el código 0. La CLI informa del indicador y del recuento de revisión, pero no aplica, verifica ni registra la revisión humana ni la ingesta, y ningún comando se conecta al destino declarado. Consulta el [contrato de comandos de v0.2.0](docs/v0.2.0-contract.md).
+
+### Comando `verify` (implementado en la pre-release)
+
+`veilrag verify <inventory> --source <dir>` verifica los originales enumerados frente a un inventario privado completo y no vacío sin ejecutar detectores ni saneamiento y sin modificar archivos. `--source <dir>` (o `--source=<dir>`) es obligatorio y puede aparecer antes o después de la ruta del inventario; `-h`/`--help` muestra la línea de uso y `--` termina el análisis de opciones antes de una ruta de inventario que empiece por `-`.
+
+El inventario debe ser un inventario privado compatible (`manifest_schema_version` `1.0`), completo y no vacío (`scan_inventory` o `processed_inventory`); los inventarios vacíos, parciales o incompletos, redactados, inseguros y no admitidos se rechazan con código `2` antes de acceder al origen. La verificación compara únicamente la huella SHA-256 registrada de cada original enumerado con los bytes originales leídos de su ruta relativa dentro de `--source`; los archivos adicionales, los nombres de copias procesadas y las huellas procesadas (`sha256_sanitized`) se ignoran. stdout contiene la única línea `matched=<n> missing=<n> changed=<n> unsafe=<n> operational=<n>`, contando cada entrada enumerada una sola vez: `matched` (coincidencia de huella), `missing` (ruta ausente), `changed` (huella distinta, deriva de metadatos o longitud, o lectura truncada por el límite de bytes; un original enumerado que supera demostrablemente el límite de 10 MiB cuenta como cambiado), `unsafe` (enlace, alias, escape, identidad o contención rechazados) u `operational` (fallo de permisos, E/S o identidad de plataforma de la entrada). stderr solo contiene diagnósticos fijos; ningún flujo imprime rutas, huellas, etiquetas, contenido ni texto de errores del SO.
+
+La verificación es de solo lectura y presupone una raíz de origen estable cuyos directorios no modifica ningún actor concurrente no confiable durante la ejecución. Cada original enumerado se abre una vez, se lee de forma acotada a través de esa misma apertura con un límite de 10 MiB por original más un byte, y se comprueba antes y después con metadatos e identidad de ruta y archivo abierto, contención y recuento de enlaces; los enlaces, escapes, alias de dispositivo, archivos con varios enlaces y cambios en la raíz fallan como `unsafe`. Solo se detectan algunos cambios concurrentes (por ejemplo, metadatos restaurados, marcas de tiempo de baja resolución, sistemas de archivos de red o superpuestos no verificados, intercambios fuera de las ventanas comprobadas y escrituras posteriores a la comprobación); no se ofrece garantía frente a carreras. Windows carece actualmente de identidad de archivo de plataforma fiable bajo `#![forbid(unsafe_code)]`, por lo que `verify` falla de forma cerrada con código `4` allí.
+
+El código `0` significa que todos los originales enumerados coinciden; `1`, que falta o cambió al menos un original enumerado; `2`, argumentos, inventario o raíz inválidos, o una ruta de verificación insegura; y `4`, fallo interno, de permisos, E/S, identidad de plataforma o salida. La precedencia es `4 > 2 > 1 > 0`, y `verify` nunca devuelve `3`. Los diagnósticos fijos de error son `Error: invalid verification inventory.`, `Error: invalid verification root.`, `Error: unsafe verification path.` y `Error: verification failed.`; los argumentos inválidos imprimen `Usage: veilrag verify <inventory> --source <dir>` en stderr. Una coincidencia describe únicamente la integridad del contenido respecto a ese inventario privado de confianza local; no autentica el inventario ni establece autoría, ingesta, acceso del modelo, resultado de la revisión humana ni cumplimiento legal, y no aplica, verifica ni registra la finalización de esa revisión humana ni de la ingesta. Ningún comando se conecta al destino declarado. Consulta el [contrato de comandos de v0.2.0 (EN)](docs/v0.2.0-contract.md) y los [pares de estado de `verify` (EN)](docs/v0.2.0-contract.md#verify-status-pairs).
 
 ### Alcance de la primera versión (`v0.1.0`)
 
@@ -100,17 +111,19 @@ El orden de severidad es `low < medium < high < critical`. Los niveles aceptan m
 
 `cif` es el detector de NIF/CIF de entidad (`medium`); `nif` cubre el NIF personal numérico `K/L/M` (`high`, subconjunto numérico de siete dígitos); y `nuss` cubre el NUSS (`high`).
 
-### Códigos de salida previstos de `sanitize` y `verify` (v0.2.0)
+### Códigos de salida de `sanitize` y `verify` (v0.2.0)
+
+`verify` está implementado en la pre-release; `sanitize` sigue planificado.
 
 | Código | `sanitize` | `verify` |
 | ---: | :--- | :--- |
-| `0` | Se validaron y publicaron todas las copias. Los avisos pueden requerir revisión humana. | Todos los originales enumerados coinciden con las huellas del inventario privado completo. |
-| `1` | — | Un original enumerado cambió o falta. |
-| `2` | Argumentos inválidos o ubicación de origen o salida insegura. | Argumentos, origen o inventario inválidos, incluido un inventario vacío, parcial o con rutas suprimidas. |
+| `0` | Se validaron y publicaron todas las copias. Los avisos pueden requerir revisión humana. | Todos los originales enumerados coinciden con su huella SHA-256 original registrada en un inventario privado completo. |
+| `1` | — | Al menos un original enumerado falta o cambió. |
+| `2` | Argumentos inválidos o ubicación de origen o salida insegura. | Argumentos, raíz o inventario inválidos (incluido un inventario vacío, parcial, redactado, inseguro o no admitido), o una ruta de verificación insegura. |
 | `3` | Se retuvo una copia o la cobertura fue incompleta. | — |
-| `4` | Error interno o de salida. | Error interno, de entrada/salida o de escritura del resultado. |
+| `4` | Error interno o de salida. | Error interno, de permisos, de E/S, de identidad de plataforma o de salida. |
 
-La precedencia es `4 > 2 > 3 > 0` para `sanitize` y `4 > 2 > 1 > 0` para `verify`. La verificación cubre únicamente los originales enumerados en el inventario. Los archivos adicionales y las huellas de las copias procesadas quedan fuera de la comparación.
+La precedencia es `4 > 2 > 3 > 0` para `sanitize` y `4 > 2 > 1 > 0` para `verify`; `verify` nunca devuelve `3`. La verificación cubre únicamente los originales enumerados en el inventario. Los archivos adicionales y las huellas de las copias procesadas quedan fuera de la comparación.
 
 ---
 
@@ -137,7 +150,7 @@ La precedencia es `4 > 2 > 3 > 0` para `sanitize` y `4 > 2 > 1 > 0` para `verify
 | Textos de licencia, `SECURITY.md`, modelo de amenazas STRIDE, `cargo-deny`, `cargo-audit` programado y comprobaciones sin red | Consulta los [resultados](docs/t10-task-report.md) | `v0.1.0` |
 | Secretos técnicos, entropía de Shannon y heurísticas Art. 9 RGPD | 📋 Planificado | `v0.2.0` |
 | Saneamiento y seudonimización Pre-RAG (`sanitize --output-dir`) | 📋 Planificado | `v0.2.0` |
-| Manifiestos SHA-256 (linaje *declarado*) y subcomando `verify` | 📋 Planificado | `v0.2.0` |
+| Manifiestos SHA-256 (linaje *declarado*) y subcomando `verify` | ✅ Implementado (pre-release) | `v0.2.0` |
 | Extractores acotados para `.pdf`, `.docx`, `.xlsx`, `.zip` | 📋 Planificado | `v0.3.0` |
 | Proceso *worker* aislado para extractores, fuzzing y benchmarks | 📋 Planificado | `v0.4.0` |
 | Dashboard local opcional (`crates/veilrag-web`) e informes HTML/impresión | 📋 Planificado | `v0.5.0` |
@@ -200,7 +213,7 @@ crates/
 │       ├── germany/     # Planificado / extensible por la comunidad
 │       └── italy/       # Planificado / extensible por la comunidad
 ├── veilrag-extract/     # Extractores acotados UTF-8 de texto/estructurados y recorrido seguro (guardias de archivo planificadas v0.3.0)
-├── veilrag-cli/         # Binario CLI único (scan implementado; sanitize y verify planificados) — sin Axum ni Tokio
+├── veilrag-cli/         # Binario CLI único (scan y verify implementados; sanitize planificado) — sin Axum ni Tokio
 └── veilrag-web/         # (v0.5.0) Dashboard local opcional (crate Axum aislado)
 ```
 
