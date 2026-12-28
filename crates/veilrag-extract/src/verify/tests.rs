@@ -1176,6 +1176,114 @@ fn injected_races_drift_collisions_cycles_and_precedence_over_truncation() {
 }
 
 #[test]
+fn directory_identity_collisions_poison_existing_and_future_entries_in_all_orders() {
+    let limit = 16usize;
+
+    // A/B/A: a later entry under the first-observed prefix remains unsafe,
+    // while an independent sibling directory stays matched.
+    let fs = FakeFs::new();
+    fs.setup_abs_root();
+    fs.insert_dir("/root/a", 50);
+    fs.insert_dir("/root/b", 50);
+    fs.insert_dir("/root/c", 60);
+    fs.insert_file("/root/a/one", 51, b"one");
+    fs.insert_file("/root/b/two", 52, b"two");
+    fs.insert_file("/root/a/three", 53, b"three");
+    fs.insert_file("/root/c/four", 61, b"four");
+    let summary = verify_originals_with_fs(
+        &fs,
+        Path::new("/root"),
+        [
+            ("a/one", sha256_bytes(b"one")),
+            ("b/two", sha256_bytes(b"two")),
+            ("a/three", sha256_bytes(b"three")),
+            ("c/four", sha256_bytes(b"four")),
+        ],
+        limit,
+    );
+    assert_eq!(
+        summary,
+        Ok(VerifySummary {
+            matched: 1,
+            unsafe_entries: 3,
+            ..VerifySummary::default()
+        })
+    );
+    assert_exact_once(summary.unwrap_or_default(), 4);
+
+    // A prefix group larger than two poisons every member and later entries
+    // under all earlier members without touching an independent sibling.
+    let fs = FakeFs::new();
+    fs.setup_abs_root();
+    fs.insert_dir("/root/a", 70);
+    fs.insert_dir("/root/b", 70);
+    fs.insert_dir("/root/c", 70);
+    fs.insert_dir("/root/d", 80);
+    fs.insert_file("/root/a/x", 71, b"ax");
+    fs.insert_file("/root/b/y", 72, b"by");
+    fs.insert_file("/root/c/z", 73, b"cz");
+    fs.insert_file("/root/a/w", 74, b"aw");
+    fs.insert_file("/root/b/v", 75, b"bv");
+    fs.insert_file("/root/d/ok", 81, b"ok");
+    let summary = verify_originals_with_fs(
+        &fs,
+        Path::new("/root"),
+        [
+            ("a/x", sha256_bytes(b"ax")),
+            ("b/y", sha256_bytes(b"by")),
+            ("c/z", sha256_bytes(b"cz")),
+            ("a/w", sha256_bytes(b"aw")),
+            ("b/v", sha256_bytes(b"bv")),
+            ("d/ok", sha256_bytes(b"ok")),
+        ],
+        limit,
+    );
+    assert_eq!(
+        summary,
+        Ok(VerifySummary {
+            matched: 1,
+            unsafe_entries: 5,
+            ..VerifySummary::default()
+        })
+    );
+    assert_exact_once(summary.unwrap_or_default(), 6);
+
+    // Drifted identities for the same prefix poison entries before, during,
+    // and after the drift while preserving an independent sibling.
+    let fs = FakeFs::new();
+    fs.setup_abs_root();
+    fs.insert_dir("/root/p", 90);
+    fs.insert_file("/root/p/first", 91, b"first");
+    fs.insert_file("/root/p/second", 92, b"second");
+    fs.insert_file("/root/p/third", 93, b"third");
+    fs.insert_dir("/root/s", 100);
+    fs.insert_file("/root/s/ok", 101, b"ok");
+    fs.push_node_meta("/root/p", Ok(dir_meta(1, 90)));
+    fs.push_node_meta("/root/p", Ok(dir_meta(1, 90)));
+    fs.push_node_meta("/root/p", Ok(dir_meta(1, 95)));
+    let summary = verify_originals_with_fs(
+        &fs,
+        Path::new("/root"),
+        [
+            ("p/first", sha256_bytes(b"first")),
+            ("p/second", sha256_bytes(b"second")),
+            ("p/third", sha256_bytes(b"third")),
+            ("s/ok", sha256_bytes(b"ok")),
+        ],
+        limit,
+    );
+    assert_eq!(
+        summary,
+        Ok(VerifySummary {
+            matched: 1,
+            unsafe_entries: 3,
+            ..VerifySummary::default()
+        })
+    );
+    assert_exact_once(summary.unwrap_or_default(), 4);
+}
+
+#[test]
 fn loss_of_shared_root_invalidates_further_resolution() {
     let fs = FakeFs::new();
     fs.setup_abs_root();

@@ -369,10 +369,13 @@ struct Verifier<'a, F: VerifyFileSystem> {
     outcomes: Vec<EntryOutcome>,
     root_loss: Option<RootLoss>,
     dir_identity_by_prefix: BTreeMap<&'a str, PlatformFileIdentity>,
-    dir_prefix_by_identity: BTreeMap<PlatformFileIdentity, &'a str>,
+    dir_prefixes_by_identity: BTreeMap<PlatformFileIdentity, BTreeSet<&'a str>>,
+    poisoned_dir_prefixes: BTreeSet<&'a str>,
+    poisoned_dir_identities: BTreeSet<PlatformFileIdentity>,
     dir_entries_by_prefix: BTreeMap<&'a str, Vec<usize>>,
     absent_dir_prefixes: BTreeSet<&'a str>,
-    leaf_entries_by_identity: BTreeMap<PlatformFileIdentity, Vec<usize>>,
+    leaf_entries_by_identity: BTreeMap<PlatformFileIdentity, BTreeSet<usize>>,
+    poisoned_leaf_identities: BTreeSet<PlatformFileIdentity>,
 }
 
 impl<'a, F: VerifyFileSystem> Verifier<'a, F> {
@@ -384,10 +387,13 @@ impl<'a, F: VerifyFileSystem> Verifier<'a, F> {
             outcomes: vec![EntryOutcome::Matched; entry_count],
             root_loss: None,
             dir_identity_by_prefix: BTreeMap::new(),
-            dir_prefix_by_identity: BTreeMap::new(),
+            dir_prefixes_by_identity: BTreeMap::new(),
+            poisoned_dir_prefixes: BTreeSet::new(),
+            poisoned_dir_identities: BTreeSet::new(),
             dir_entries_by_prefix: BTreeMap::new(),
             absent_dir_prefixes: BTreeSet::new(),
             leaf_entries_by_identity: BTreeMap::new(),
+            poisoned_leaf_identities: BTreeSet::new(),
         }
     }
 
@@ -475,6 +481,32 @@ impl<'a, F: VerifyFileSystem> Verifier<'a, F> {
         }
     }
 
+    fn poison_dir_prefix(&mut self, dir_prefix: &'a str) {
+        if self.poisoned_dir_prefixes.insert(dir_prefix) {
+            self.mark_dir_entries_unsafe(dir_prefix);
+        }
+    }
+
+    fn poison_leaf_entries(&mut self, identity: PlatformFileIdentity) {
+        if self.poisoned_leaf_identities.insert(identity) {
+            self.mark_leaf_entries_unsafe(identity);
+        }
+    }
+
+    fn poison_dir_identity(&mut self, identity: PlatformFileIdentity) {
+        if self.poisoned_dir_identities.insert(identity) {
+            let prefixes: Vec<&'a str> = self
+                .dir_prefixes_by_identity
+                .get(&identity)
+                .map(|prefixes| prefixes.iter().copied().collect())
+                .unwrap_or_default();
+            for prefix in prefixes {
+                self.poison_dir_prefix(prefix);
+            }
+        }
+        self.poison_leaf_entries(identity);
+    }
+
     fn record_dir_entry(&mut self, dir_prefix: &'a str, entry_idx: usize) {
         self.dir_entries_by_prefix
             .entry(dir_prefix)
@@ -493,38 +525,47 @@ impl<'a, F: VerifyFileSystem> Verifier<'a, F> {
         self.record_dir_entry(dir_prefix, entry_idx);
 
         if self.absent_dir_prefixes.contains(dir_prefix) {
-            self.mark_dir_entries_unsafe(dir_prefix);
+            self.poison_dir_prefix(dir_prefix);
+        }
+        if self.poisoned_dir_prefixes.contains(dir_prefix) {
             upgrade_outcome(outcome, EntryOutcome::Unsafe);
         }
 
-        if let Some(previous_id) = self.dir_identity_by_prefix.get(dir_prefix).copied() {
-            if previous_id != dir_id {
-                self.mark_dir_entries_unsafe(dir_prefix);
+        match self.dir_identity_by_prefix.get(dir_prefix).copied() {
+            Some(previous_id) if previous_id != dir_id => {
+                self.poison_dir_prefix(dir_prefix);
                 upgrade_outcome(outcome, EntryOutcome::Unsafe);
             }
-        } else {
-            self.dir_identity_by_prefix.insert(dir_prefix, dir_id);
+            None => {
+                self.dir_identity_by_prefix.insert(dir_prefix, dir_id);
+            }
+            Some(_) => {}
         }
 
         if self.root.ancestor_identities.contains(&dir_id) || walked_dir_ids.contains(&dir_id) {
-            self.mark_dir_entries_unsafe(dir_prefix);
+            self.poison_dir_prefix(dir_prefix);
             upgrade_outcome(outcome, EntryOutcome::Unsafe);
             return;
         }
 
-        if let Some(existing_prefix) = self.dir_prefix_by_identity.get(&dir_id).copied() {
-            if existing_prefix != dir_prefix {
-                self.mark_dir_entries_unsafe(existing_prefix);
-                self.mark_dir_entries_unsafe(dir_prefix);
+        if self.poisoned_dir_identities.contains(&dir_id) {
+            self.poison_dir_prefix(dir_prefix);
+            upgrade_outcome(outcome, EntryOutcome::Unsafe);
+        } else {
+            let collides = {
+                let prefixes = self.dir_prefixes_by_identity.entry(dir_id).or_default();
+                prefixes.insert(dir_prefix) && prefixes.len() > 1
+            };
+            if collides {
+                self.poison_dir_identity(dir_id);
+                self.poison_dir_prefix(dir_prefix);
                 upgrade_outcome(outcome, EntryOutcome::Unsafe);
             }
-        } else {
-            self.dir_prefix_by_identity.insert(dir_id, dir_prefix);
         }
 
         if self.leaf_entries_by_identity.contains_key(&dir_id) {
-            self.mark_leaf_entries_unsafe(dir_id);
-            self.mark_dir_entries_unsafe(dir_prefix);
+            self.poison_dir_identity(dir_id);
+            self.poison_dir_prefix(dir_prefix);
             upgrade_outcome(outcome, EntryOutcome::Unsafe);
         }
     }
@@ -535,19 +576,20 @@ impl<'a, F: VerifyFileSystem> Verifier<'a, F> {
         entry_idx: usize,
         outcome: &mut EntryOutcome,
     ) {
-        let entries = self.leaf_entries_by_identity.entry(leaf_id).or_default();
-        if !entries.contains(&entry_idx) {
-            entries.push(entry_idx);
-        }
-        let collides_with_leaf = entries.len() > 1;
+        let (multiple_leaf_entries, already_poisoned) = {
+            let entries = self.leaf_entries_by_identity.entry(leaf_id).or_default();
+            entries.insert(entry_idx);
+            (
+                entries.len() > 1,
+                self.poisoned_leaf_identities.contains(&leaf_id),
+            )
+        };
         let collides_with_root = self.root.ancestor_identities.contains(&leaf_id);
-        let colliding_dir = self.dir_prefix_by_identity.get(&leaf_id).copied();
+        let collides_with_dir = self.dir_prefixes_by_identity.contains_key(&leaf_id)
+            || self.poisoned_dir_identities.contains(&leaf_id);
 
-        if collides_with_leaf || collides_with_root || colliding_dir.is_some() {
-            self.mark_leaf_entries_unsafe(leaf_id);
-            if let Some(dir_prefix) = colliding_dir {
-                self.mark_dir_entries_unsafe(dir_prefix);
-            }
+        if multiple_leaf_entries || already_poisoned || collides_with_root || collides_with_dir {
+            self.poison_dir_identity(leaf_id);
             upgrade_outcome(outcome, EntryOutcome::Unsafe);
         }
     }
@@ -679,8 +721,10 @@ impl<'a, F: VerifyFileSystem> Verifier<'a, F> {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     self.record_dir_entry(dir_prefix, entry_idx);
-                    if self.dir_identity_by_prefix.contains_key(dir_prefix) {
-                        self.mark_dir_entries_unsafe(dir_prefix);
+                    if self.poisoned_dir_prefixes.contains(dir_prefix) {
+                        upgrade_outcome(&mut outcome, EntryOutcome::Unsafe);
+                    } else if self.dir_identity_by_prefix.contains_key(dir_prefix) {
+                        self.poison_dir_prefix(dir_prefix);
                         upgrade_outcome(&mut outcome, EntryOutcome::Unsafe);
                     } else {
                         self.absent_dir_prefixes.insert(dir_prefix);
@@ -701,9 +745,7 @@ impl<'a, F: VerifyFileSystem> Verifier<'a, F> {
 
             if meta.entry.kind != EntryKind::Directory {
                 self.record_dir_entry(dir_prefix, entry_idx);
-                if self.dir_identity_by_prefix.contains_key(dir_prefix) {
-                    self.mark_dir_entries_unsafe(dir_prefix);
-                }
+                self.poison_dir_prefix(dir_prefix);
                 upgrade_outcome(&mut outcome, EntryOutcome::Unsafe);
                 self.recheck_walked_and_root(&walked_dirs, &mut outcome);
                 self.finish_entry(entry_idx, outcome);
@@ -722,9 +764,7 @@ impl<'a, F: VerifyFileSystem> Verifier<'a, F> {
                 Ok(canonical) if self.is_contained_exact(&canonical, &current_path) => {}
                 Ok(_) => {
                     self.record_dir_entry(dir_prefix, entry_idx);
-                    if self.dir_identity_by_prefix.contains_key(dir_prefix) {
-                        self.mark_dir_entries_unsafe(dir_prefix);
-                    }
+                    self.poison_dir_prefix(dir_prefix);
                     upgrade_outcome(&mut outcome, EntryOutcome::Unsafe);
                     self.recheck_walked_and_root(&walked_dirs, &mut outcome);
                     self.finish_entry(entry_idx, outcome);
@@ -733,10 +773,8 @@ impl<'a, F: VerifyFileSystem> Verifier<'a, F> {
                 Err(error) => {
                     self.record_dir_entry(dir_prefix, entry_idx);
                     let next = classify_post_io_error(&error);
-                    if next == EntryOutcome::Unsafe
-                        && self.dir_identity_by_prefix.contains_key(dir_prefix)
-                    {
-                        self.mark_dir_entries_unsafe(dir_prefix);
+                    if next == EntryOutcome::Unsafe {
+                        self.poison_dir_prefix(dir_prefix);
                     }
                     upgrade_outcome(&mut outcome, next);
                     self.recheck_walked_and_root(&walked_dirs, &mut outcome);
