@@ -15,7 +15,7 @@ Candidates used separate worktrees from the same commit at each stage. DeepSeek 
 | T16.1 | `e54c388` | `0829a72`, `9c4c4fc` | Selected `9c4c4fc`, 9.25/10. The other candidate accepted oversized and inconsistent redacted counts. |
 | T16.2 | `9c4c4fc` | `7a8ab8a`, `2587c12`, `ace0de0` | Selected `2587c12`, 9.30/10. It applies limits during parsing and exposes a checked verification input type. The third candidate checked document limits after building its JSON tree. |
 | T16.3 | `2587c12` | `8055e43`, `d7b40c6`, `5af0d4e` | Selected `d7b40c6`, 91.5/100. The other candidates published clipped inventories when the document or finding cap was exceeded. |
-| T16.4 | `7a686bb` | `f6826d2`, `3b4602c`, `e7950a5` | All three passed seven frozen tests. Additional checks found clipped inventories in the first and third candidates and a false overflow in the second when the search budget was exhausted. Corrections are under comparison. |
+| T16.4 | `7a686bb` | `a3c42e5`, `cd51af2`, `b0bd683` | Selected `cd51af2`, 9.05/10. The first corrected candidate scored 8.30/10. The third failed bounded directory discovery and continuation after an unreadable child directory. |
 
 T16.3 used a separate DeepSeek max test owner. The common suite at `b0e703b` corrected two expectations after checking the base contract. The artifact parent must exist, and the reported incomplete state is required even if a summary counts findings separately from the artifact. Integration at `9c6dd37` passed 822 workspace tests. Three cap and collision regressions in `5f46220` raised the total to 825. The separate T16.4 suite is at `92863a9`.
 
@@ -25,13 +25,19 @@ T16.3 used a separate DeepSeek max test owner. The common suite at `b0e703b` cor
 
 A DeepSeek Flash max privacy review found that source entries omitted from an inventory could still exhaust the scan artifact finding cap. It also found that the report writer could accept counts that the parser rejected under the same tightened per-document limit. DeepSeek Flash max fixed both in `d5ccb02`. The integrated revision passed 887 workspace tests, format, strict Clippy and the locked build. A fresh DeepSeek Flash max reviewer passed 213 focused tests and confirmed both fixes.
 
+The first T16.4 comparison rejected all three candidates. The candidates had passed the seven frozen tests, but additional checks found clipped inventories at the finding cap and a false overflow when only the search budget was exhausted. Each owner corrected its candidate. The same independent Astra judge reran identical checks on all three corrected snapshots. The selected candidate passed 892 workspace tests including the seven frozen tests. It reuses bounded discovery and carries the scanner's actual stopping reason into the publication decision.
+
+Integration at `e30bb27` kept the already-reviewed shared discovery helper and added the frozen sanitize tests. The coordinator and a fresh DeepSeek Flash low verifier each reproduced 897 workspace tests, formatting, strict Clippy and the locked build. The verifier also passed 268 focused tests and checked the Windows MSVC target with existing conditional-code warnings. No dependency manifest or lockfile changed. A fresh Astra medium validator passed independent Linux binary and parser cases including exact caps, both digests, no overwrite, output failures and network-attempt observation with a positive control.
+
+A fresh DeepSeek Flash max privacy review found a remaining T16.4 defect at `e30bb27`. Ten thousand and one non-Unicode names caused sanitize to reject an otherwise empty inventory before counting omissions. Execution applied the same unfiltered cap and could skip a readable sibling. The required correction is to apply the document cap to retained identities and filter omitted paths before opening content. T16.4 remains open pending the fix and independent rechecks.
+
 Checks ran on Linux with isolated Cargo target directories, incremental compilation off and development and test debug information disabled. The pre-existing unused `serde_json` production dependency warning remains. Some runs required cleanup of disposable build targets or a separate temporary directory after disk exhaustion. Comparable provider cost and complete per-assignment elapsed times are unavailable.
 
 ## Closure status
 
 | ID | Evidence available | Status |
 | --- | --- | --- |
-| T16.1 | Selected schema and writer, canonical output and limits, integrated and targeted review evidence. | BLOCKED pending final integrated review |
-| T16.2 | Selected incremental parser, hostile input and default-limit cases, integrated and targeted review evidence. | BLOCKED pending final integrated review |
-| T16.3 | Private and redacted binary cases, shared cap and collision regressions, targeted review after fixes. | BLOCKED pending final integrated review |
-| T16.4 | Frozen acceptance suite and initial independent candidate comparison. | BLOCKED pending corrected comparison and final integrated review |
+| T16.1 | Selected schema and writer, canonical output and limits, mechanical, black-box and privacy review on `e30bb27`. | PASS on reviewed snapshot |
+| T16.2 | Selected incremental parser, malformed input and cap cases, mechanical, black-box and privacy review on `e30bb27`. | PASS on reviewed snapshot |
+| T16.3 | Private and redacted binary artifacts, omission and cap regressions, mechanical, black-box and privacy review on `e30bb27`. | PASS on reviewed snapshot |
+| T16.4 | Frozen acceptance suite, independent candidate comparison and final integrated review. | FAIL on `e30bb27` pending omission-cap fix |
