@@ -802,6 +802,129 @@ fn omitted_source_path_produces_no_copy_or_record_and_marks_incomplete()
 }
 
 #[test]
+fn many_omitted_non_unicode_paths_keep_late_safe_sibling_and_exact_count()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let temp = TempDir::new("t16-many-omitted-source-paths")?;
+    let src = temp.create_dir("src")?;
+    let write_omitted = |index: usize| -> Result<(), Box<dyn Error>> {
+        let mut name = format!("a_omit_{index:05}_").into_bytes();
+        name.push(0xff);
+        name.extend_from_slice(b".txt");
+        fs::write(src.join(OsString::from_vec(name)), b"ID 12345678Z\n")?;
+        Ok(())
+    };
+    for index in 0..10_000usize {
+        write_omitted(index)?;
+    }
+
+    let dst_10k = temp.join("sanitized-10000");
+    let manifest_10k = temp.join("processed-10000.json");
+    let output_10k = run_sanitize(&src, &dst_10k, Some(&manifest_10k), &[])?;
+    assert_eq!(output_10k.code, Some(3), "omitted paths must exit 3");
+    assert_eq!(output_10k.stdout, expected_summary(0, 0, 0, true));
+    assert!(!output_10k.stderr.is_empty());
+    assert!(dir_entries(&dst_10k)?.is_empty());
+    assert_private_output(&dst_10k)?;
+    assert_private_file(&manifest_10k)?;
+    let expected_10k = format!(
+        concat!(
+            "{{\"manifest_schema_version\":\"1.0\",",
+            "\"engine_version\":\"{}\",",
+            "\"artifact_kind\":\"processed_inventory\",",
+            "\"coverage\":\"incomplete\",",
+            "\"omitted_documents\":10000,",
+            "\"target_ai_system\":null,",
+            "\"documents\":[]}}"
+        ),
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(fs::read(&manifest_10k)?, expected_10k.as_bytes());
+
+    write_omitted(10_000)?;
+    let safe = b"ID 12345678Z\n";
+    let _safe = temp.write("src/z_safe.txt", safe)?;
+    let dst_overflow = temp.join("sanitized-10001");
+    let manifest_overflow = temp.join("processed-10001.json");
+    let output_overflow = run_sanitize(&src, &dst_overflow, Some(&manifest_overflow), &[])?;
+    assert_eq!(
+        output_overflow.code,
+        Some(3),
+        "10,001 omitted paths plus one safe sibling must exit 3"
+    );
+    assert_eq!(
+        output_overflow.stdout,
+        expected_summary(1, 0, 0, true),
+        "late-sorting safe sibling must still be published"
+    );
+    assert!(!output_overflow.stderr.is_empty());
+    let published = fs::read(dst_overflow.join("00001.txt"))?;
+    assert_eq!(published, b"ID [REDACTED]\n");
+    assert_eq!(
+        dir_entries(&dst_overflow)?,
+        [(OsString::from("00001.txt"), published.clone())]
+            .into_iter()
+            .collect()
+    );
+    assert_private_output(&dst_overflow)?;
+    assert_private_file(&manifest_overflow)?;
+
+    let expected_overflow = format!(
+        concat!(
+            "{{\"manifest_schema_version\":\"1.0\",",
+            "\"engine_version\":\"{}\",",
+            "\"artifact_kind\":\"processed_inventory\",",
+            "\"coverage\":\"incomplete\",",
+            "\"omitted_documents\":10001,",
+            "\"target_ai_system\":null,",
+            "\"documents\":[{{",
+            "\"metadata\":{{\"source_path\":\"z_safe.txt\",",
+            "\"processed_name\":\"00001.txt\",",
+            "\"format\":\"txt\",",
+            "\"size_bytes\":{}}},",
+            "\"integrity\":{{\"sha256_original\":\"{}\",",
+            "\"sha256_sanitized\":\"{}\"}},",
+            "\"status\":\"complete\",",
+            "\"risk_level\":\"high\",",
+            "\"disposition\":\"published\",",
+            "\"reason\":null,",
+            "\"advisory_review_required\":false,",
+            "\"findings\":[{{\"detector_id\":\"dni\",",
+            "\"start\":3,",
+            "\"end\":12,",
+            "\"severity\":\"high\"}}]",
+            "}}]}}"
+        ),
+        env!("CARGO_PKG_VERSION"),
+        safe.len(),
+        sha256_hex(safe),
+        sha256_hex(&published)
+    );
+    let manifest_bytes = fs::read(&manifest_overflow)?;
+    assert_eq!(manifest_bytes, expected_overflow.as_bytes());
+    let manifest_text = std::str::from_utf8(&manifest_bytes)?;
+    for (index, marker) in ["a_omit", "\u{fffd}"].iter().enumerate() {
+        assert!(
+            !manifest_text.contains(marker),
+            "manifest disclosed omitted source path marker index={index}"
+        );
+        for (stream_name, stream) in [
+            ("10k stdout", &output_10k.stdout),
+            ("10k stderr", &output_10k.stderr),
+            ("10001 stdout", &output_overflow.stdout),
+            ("10001 stderr", &output_overflow.stderr),
+        ] {
+            assert!(
+                !stream.contains(marker),
+                "{stream_name} disclosed omitted source path marker index={index}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_overlapping_and_existing_manifest_outputs_are_rejected_without_writes()
 -> Result<(), Box<dyn Error>> {
     use std::os::unix::fs::symlink;

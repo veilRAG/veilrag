@@ -1,5 +1,5 @@
 use core::fmt;
-#[cfg(test)]
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -233,6 +233,12 @@ pub(crate) struct SanitizeBatchSummary {
 /// Receives each finalized document in stable traversal order and exactly one
 /// [`on_batch_complete`] notification after all known outcomes are established.
 pub(crate) trait SanitizeObserver {
+    /// Returns the identities retained for content access and the discovery
+    /// omissions already accounted for before traversal.
+    fn discovery_plan(&self) -> SanitizeDiscoveryPlan {
+        SanitizeDiscoveryPlan::all()
+    }
+
     /// Return false to omit an unrepresentable identity before staging.
     fn before_document(
         &mut self,
@@ -337,6 +343,70 @@ impl fmt::Debug for RecordedSanitizeDocument {
             .field("original_findings", &self.original_findings.len())
             .field("requires_advisory_review", &self.requires_advisory_review)
             .field("has_receipt", &self.receipt.is_some())
+            .finish()
+    }
+}
+
+/// Pre-traversal identity selection produced during discovery planning.
+///
+/// `retained = None` keeps legacy behavior and accepts every discovered file.
+/// Filtered plans match native path components losslessly so excluded entries
+/// are skipped before any content open or copy. `Debug` reports only counts.
+#[derive(Clone)]
+pub(crate) struct SanitizeDiscoveryPlan {
+    retained: Option<BTreeSet<Vec<OsString>>>,
+    omitted: usize,
+    incomplete: bool,
+}
+
+impl SanitizeDiscoveryPlan {
+    pub(crate) fn all() -> Self {
+        Self {
+            retained: None,
+            omitted: 0,
+            incomplete: false,
+        }
+    }
+
+    pub(crate) fn filtered(
+        retained: BTreeSet<Vec<OsString>>,
+        omitted: usize,
+        incomplete: bool,
+    ) -> Self {
+        Self {
+            retained: Some(retained),
+            omitted,
+            incomplete,
+        }
+    }
+
+    pub(crate) fn accepts(&self, path: &RelativeDocumentPath<'_>) -> bool {
+        match &self.retained {
+            Some(retained) => retained.contains(path.components()),
+            None => true,
+        }
+    }
+
+    pub(crate) const fn omitted(&self) -> usize {
+        self.omitted
+    }
+
+    pub(crate) const fn is_incomplete(&self) -> bool {
+        self.incomplete
+    }
+}
+
+impl fmt::Debug for SanitizeDiscoveryPlan {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SanitizeDiscoveryPlan")
+            .field("filtered", &self.retained.is_some())
+            .field(
+                "retained_count",
+                &self.retained.as_ref().map_or(0, BTreeSet::len),
+            )
+            .field("omitted", &self.omitted)
+            .field("incomplete", &self.incomplete)
             .finish()
     }
 }

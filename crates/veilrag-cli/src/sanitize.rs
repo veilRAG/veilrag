@@ -15,7 +15,7 @@ use veilrag_extract::rewrite::{self, FieldKind, Replacement, RewriteError};
 use veilrag_extract::{
     DocumentFormat, DocumentVisit, ExtractionConfig, ExtractionOutcome, OutputDirectory,
     OutputDirectoryConfig, OutputPreflightError, PreflightedOutputDir, ReadConsistency,
-    SensitiveText, StructuredFormat, TraversalBudget, visit_root_with_evidence,
+    SensitiveText, StructuredFormat, TraversalBudget, visit_root_with_evidence_filtered,
 };
 
 use self::evidence::{
@@ -292,9 +292,18 @@ where
     O: SanitizeObserver + ?Sized,
 {
     let mut state = BatchState::default();
+    let discovery = observer.discovery_plan();
+    if discovery.is_incomplete() || discovery.omitted() > 0 {
+        state.incomplete = true;
+        state.status = resolve(state.status, Status::Incomplete);
+    }
 
-    let traversal =
-        visit_root_with_evidence(source, config.extraction, config.traversal, |visit| {
+    let traversal = visit_root_with_evidence_filtered(
+        source,
+        config.extraction,
+        config.traversal,
+        |path| discovery.accepts(path),
+        |visit| {
             if state.stop_processing {
                 drop(visit);
                 return;
@@ -325,7 +334,8 @@ where
                 observer,
                 &mut state,
             );
-        });
+        },
+    );
 
     match traversal {
         Ok(summary) => {
