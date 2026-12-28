@@ -364,3 +364,15 @@ pub(crate) fn exercise(
         records,
     }
 }
+
+pub(super) fn fault_publisher(
+    inner: OutputDirectory,
+    fault: Fault,
+    target_visit: usize,
+) -> impl OutputPublisher {
+    FaultPublisher {
+        inner,
+        fault,
+        target_visit,
+    }
+}

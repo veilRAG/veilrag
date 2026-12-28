@@ -134,7 +134,7 @@ impl ArtifactOptions {
 
 // Keep the full set of folded identities until all ancestors have been checked.
 // Removing a collision early could leave a third alias or descendant in the batch.
-fn portable_paths<'a>(
+pub(crate) fn portable_paths<'a>(
     entries: impl Iterator<Item = &'a [OsString]>,
 ) -> Result<Vec<Option<RelativeManifestPath>>, ScanFailure> {
     let mut paths = Vec::new();
@@ -173,27 +173,36 @@ fn portable_paths<'a>(
     Ok(paths)
 }
 
-fn scanned_document(
-    record: &CollectedDocumentEvidence,
-    path: RelativeManifestPath,
-) -> Result<ManifestDocument, ScanFailure> {
-    let format = match record.format() {
+pub(crate) fn manifest_format(format: Option<DocumentFormat>) -> ManifestFormat {
+    match format {
         Some(DocumentFormat::Text) => ManifestFormat::Txt,
         Some(DocumentFormat::Markdown) => ManifestFormat::Md,
         Some(DocumentFormat::Csv) => ManifestFormat::Csv,
         Some(DocumentFormat::Json) => ManifestFormat::Json,
         Some(DocumentFormat::Dotenv) => ManifestFormat::Env,
         None => ManifestFormat::Unsupported,
-    };
-    let findings = record
-        .findings()
+    }
+}
+
+pub(crate) fn manifest_findings(
+    findings: &[crate::scan::evidence::DocumentFinding],
+) -> Result<Vec<ManifestFinding>, ScanFailure> {
+    findings
         .iter()
         .map(|finding| {
             let detector = BuiltinDetector::from_id(finding.detector_id()).ok_or(Internal)?;
             ManifestFinding::new(detector, finding.start() as u64, finding.end() as u64)
                 .map_err(|_| Internal)
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect()
+}
+
+fn scanned_document(
+    record: &CollectedDocumentEvidence,
+    path: RelativeManifestPath,
+) -> Result<ManifestDocument, ScanFailure> {
+    let format = manifest_format(record.format());
+    let findings = manifest_findings(record.findings())?;
     let size = record.bytes_read() as u64;
     let digest = record.sha256().map(Sha256Digest::from_bytes);
     match (record.is_complete(), digest) {

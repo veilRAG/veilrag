@@ -4,6 +4,7 @@ use std::ffi::OsString;
 #[cfg(test)]
 use std::path::PathBuf;
 
+use veilrag_core::IncompleteReason;
 use veilrag_extract::{CommittedReceipt, DocumentFormat, ReadConsistency, RelativeDocumentPath};
 
 #[cfg(test)]
@@ -19,59 +20,19 @@ pub(crate) enum SanitizeDisposition {
     Withheld,
 }
 
-/// Privacy-safe reason explaining why a document was withheld.
-///
-/// `Debug` and `Display` never interpolate paths, filenames, snippets,
-/// digests, detector payloads, or OS error strings.
+pub(crate) use veilrag_core::manifest::WithholdReason;
+
+/// Keep the scanner's exact stop reason until the artifact writer has
+/// decided whether the retained findings can be represented faithfully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WithholdReason {
-    TruncatedInput,
-    UnsupportedInput,
-    UnreadableInput,
-    InconsistentRead,
-    UnavailableOriginalEvidence,
-    InvalidSyntax,
-    LimitExceeded,
-    InvalidMapping,
-    ScannerBudgetExhausted,
-    ForbiddenActionableField,
-    MappingLimitExceeded,
-    TokenExhausted,
-    ByteLimitExceeded,
-    StructureChanged,
-    StageLimitExceeded,
-    CopyLimitExceeded,
-    InvalidStagedOutput,
-    StagedBudgetExhausted,
-    ResidualActionableFinding,
-    OperationalFailure,
+pub(super) enum WithholdCause {
+    SourceBudget(IncompleteReason),
+    Other(WithholdReason),
 }
 
-impl fmt::Display for WithholdReason {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let label = match self {
-            Self::TruncatedInput => "truncated input",
-            Self::UnsupportedInput => "unsupported input",
-            Self::UnreadableInput => "unreadable input",
-            Self::InconsistentRead => "inconsistent original read",
-            Self::UnavailableOriginalEvidence => "unavailable original evidence",
-            Self::InvalidSyntax => "invalid document syntax",
-            Self::LimitExceeded => "document limit exceeded",
-            Self::InvalidMapping => "invalid source span mapping",
-            Self::ScannerBudgetExhausted => "scanner budget exhausted",
-            Self::ForbiddenActionableField => "actionable match in non-editable field",
-            Self::MappingLimitExceeded => "sanitization mapping limit exceeded",
-            Self::TokenExhausted => "sanitization pseudonym ordinals exhausted",
-            Self::ByteLimitExceeded => "sanitization byte limit exceeded",
-            Self::StructureChanged => "rewritten document structure changed",
-            Self::StageLimitExceeded => "staged output byte limit exceeded",
-            Self::CopyLimitExceeded => "batch copy limit exceeded",
-            Self::InvalidStagedOutput => "staged output failed validation",
-            Self::StagedBudgetExhausted => "staged rescan budget exhausted",
-            Self::ResidualActionableFinding => "residual actionable finding in staged output",
-            Self::OperationalFailure => "operational publication failure",
-        };
-        formatter.write_str(label)
+impl From<WithholdReason> for WithholdCause {
+    fn from(reason: WithholdReason) -> Self {
+        Self::Other(reason)
     }
 }
 
@@ -145,7 +106,7 @@ impl std::error::Error for SanitizeObserverError {}
 pub(crate) struct SanitizeDocumentEvidence<'a> {
     source: SourceEvidence<'a>,
     disposition: SanitizeDisposition,
-    withhold_reason: Option<WithholdReason>,
+    withhold_reason: Option<WithholdCause>,
     original_findings: &'a [DocumentFinding],
     requires_advisory_review: bool,
     published_copy: Option<PublishedCopy<'a>>,
@@ -169,9 +130,9 @@ impl<'a> SanitizeDocumentEvidence<'a> {
         }
     }
 
-    pub(crate) fn withheld(
+    pub(super) fn withheld(
         source: SourceEvidence<'a>,
-        withhold_reason: WithholdReason,
+        withhold_reason: WithholdCause,
         original_findings: &'a [DocumentFinding],
     ) -> Self {
         Self {
@@ -217,7 +178,18 @@ impl<'a> SanitizeDocumentEvidence<'a> {
     }
 
     pub(crate) const fn withhold_reason(&self) -> Option<WithholdReason> {
-        self.withhold_reason
+        match self.withhold_reason {
+            Some(WithholdCause::SourceBudget(_)) => Some(WithholdReason::ScannerBudgetExhausted),
+            Some(WithholdCause::Other(reason)) => Some(reason),
+            None => None,
+        }
+    }
+
+    pub(super) const fn source_budget_stop(&self) -> Option<IncompleteReason> {
+        match self.withhold_reason {
+            Some(WithholdCause::SourceBudget(reason)) => Some(reason),
+            _ => None,
+        }
     }
 
     pub(crate) const fn original_findings(&self) -> &'a [DocumentFinding] {
@@ -261,6 +233,14 @@ pub(crate) struct SanitizeBatchSummary {
 /// Receives each finalized document in stable traversal order and exactly one
 /// [`on_batch_complete`] notification after all known outcomes are established.
 pub(crate) trait SanitizeObserver {
+    /// Return false to omit an unrepresentable identity before staging.
+    fn before_document(
+        &mut self,
+        _path: RelativeDocumentPath<'_>,
+    ) -> Result<bool, SanitizeObserverError> {
+        Ok(true)
+    }
+
     fn on_document(
         &mut self,
         evidence: &SanitizeDocumentEvidence<'_>,

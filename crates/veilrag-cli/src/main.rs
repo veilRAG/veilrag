@@ -62,6 +62,9 @@ Modes:
 Options:
   --mode <mode>         Replacement mode: mask or pseudonymize
   --output-dir <dir>    Fresh private destination directory (required)
+  --manifest <file>     Write a private processed inventory to a new file
+  --target-ai <label>   Declare a target in the private inventory
+  --redact-paths        Write aggregate counts only, without a target label
   -h, --help            Show this help
 
 Incomplete, unreadable, malformed, unsafe or unverified documents are withheld
@@ -90,6 +93,7 @@ enum Invocation {
         source: PathBuf,
         output_dir: PathBuf,
         mode: Mode,
+        artifact: Option<ArtifactOptions>,
     },
 }
 
@@ -140,7 +144,8 @@ where
             source,
             output_dir,
             mode,
-        }) => sanitize_command(&source, &output_dir, mode),
+            artifact,
+        }) => sanitize_command(&source, &output_dir, mode, artifact),
         Err(ParseError::GlobalUsage) => write_stderr_exit(GLOBAL_USAGE, Status::Usage),
         Err(ParseError::ScanUsage) => write_stderr_exit(SCAN_USAGE, Status::Usage),
         Err(ParseError::SanitizeUsage) => write_stderr_exit(SANITIZE_USAGE, Status::Usage),
@@ -323,11 +328,18 @@ where
     let mut source = None;
     let mut output_dir = None;
     let mut mode = None;
+    let mut output = None;
+    let mut target = None;
+    let mut redact = false;
     let mut literal_paths = false;
 
     while let Some(arg) = args.next() {
         if literal_paths {
             set_sanitize_path(&mut source, arg)?;
+            continue;
+        }
+        if let Some(value) = strip_os_prefix(&arg, "--manifest=") {
+            set_sanitize_path(&mut output, value)?;
             continue;
         }
         if let Some(value) = strip_os_prefix(&arg, "--output-dir=") {
@@ -343,6 +355,29 @@ where
         };
         match text {
             "--" => literal_paths = true,
+            "--manifest" => {
+                let value = args.next().ok_or(ParseError::SanitizeUsage)?;
+                if value.as_encoded_bytes().starts_with(b"-") {
+                    return Err(ParseError::SanitizeUsage);
+                }
+                set_sanitize_path(&mut output, value)?;
+            }
+            "--redact-paths" if !redact => redact = true,
+            _ if text == "--target-ai" || text.starts_with("--target-ai=") => {
+                if target.is_some() {
+                    return Err(ParseError::SanitizeUsage);
+                }
+                let value = text
+                    .strip_prefix("--target-ai=")
+                    .map(OsString::from)
+                    .or_else(|| args.next())
+                    .ok_or(ParseError::SanitizeUsage)?;
+                target = Some(
+                    TargetAiSystem::new(value.to_str().ok_or(ParseError::SanitizeUsage)?)
+                        .map_err(|_| ParseError::SanitizeUsage)?,
+                );
+            }
+
             "--output-dir" => {
                 let Some(dir) = args.next() else {
                     return Err(ParseError::SanitizeUsage);
@@ -382,7 +417,15 @@ where
     let Some(output_dir) = output_dir else {
         return Err(ParseError::SanitizeUsage);
     };
+    if (redact && target.is_some()) || (output.is_none() && (redact || target.is_some())) {
+        return Err(ParseError::SanitizeUsage);
+    }
     Ok(Invocation::Sanitize {
+        artifact: output.map(|output| ArtifactOptions {
+            output,
+            target,
+            redact,
+        }),
         source,
         output_dir,
         mode: mode.unwrap_or(Mode::Mask),
@@ -429,11 +472,16 @@ fn strip_os_prefix(arg: &OsStr, prefix: &str) -> Option<OsString> {
         .map(OsString::from)
 }
 
-fn sanitize_command(source: &Path, output_dir: &Path, mode: Mode) -> ExitCode {
+fn sanitize_command(
+    source: &Path,
+    output_dir: &Path,
+    mode: Mode,
+    artifact: Option<ArtifactOptions>,
+) -> ExitCode {
     let status = {
         let mut stdout = io::stdout().lock();
         let mut stderr = io::stderr().lock();
-        sanitize::run_command(source, output_dir, mode, &mut stdout, &mut stderr)
+        sanitize::run_command(source, output_dir, mode, artifact, &mut stdout, &mut stderr)
     };
     ExitCode::from(status.code())
 }
@@ -906,6 +954,7 @@ mod tests {
         assert_eq!(parse_str(&["sanitize", "-h"]), Ok(Invocation::SanitizeHelp));
 
         let expected_mask = Ok(Invocation::Sanitize {
+            artifact: None,
             source: PathBuf::from("src_dir"),
             output_dir: PathBuf::from("out_dir"),
             mode: Mode::Mask,
@@ -943,6 +992,7 @@ mod tests {
         );
 
         let expected_pseudo = Ok(Invocation::Sanitize {
+            artifact: None,
             source: PathBuf::from("-dash_dir"),
             output_dir: PathBuf::from("out_dir"),
             mode: Mode::Pseudonymize,
@@ -1037,6 +1087,7 @@ mod tests {
                 "sanitize",
                 "--manifest",
                 "m.json",
+                "--manifest=duplicate",
                 "--output-dir",
                 "out",
                 "src",
@@ -1082,6 +1133,7 @@ mod tests {
                 raw_src.clone(),
             ]),
             Ok(Invocation::Sanitize {
+                artifact: None,
                 source: PathBuf::from(&raw_src),
                 output_dir: PathBuf::from(&raw_out),
                 mode: Mode::Mask,
@@ -1090,6 +1142,7 @@ mod tests {
         assert_eq!(
             parse_args([OsString::from("sanitize"), inline_out, raw_src.clone()]),
             Ok(Invocation::Sanitize {
+                artifact: None,
                 source: PathBuf::from(&raw_src),
                 output_dir: PathBuf::from(&raw_out),
                 mode: Mode::Mask,
