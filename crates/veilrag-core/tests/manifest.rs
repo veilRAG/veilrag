@@ -1472,3 +1472,90 @@ fn t16_1_incremental_limits_minus_exact_plus_one() -> Result<(), Box<dyn Error>>
     );
     Ok(())
 }
+
+#[test]
+fn t16_1_redacted_report_rejects_counts_inconsistent_with_tightened_limits()
+-> Result<(), Box<dyn Error>> {
+    let counts = RedactedCounts::from_parts(
+        BTreeMap::from([(ManifestFormat::Txt, 1)]),
+        BTreeMap::from([(DocumentStatus::Complete, 1)]),
+        BTreeMap::from([(Disposition::Scanned, 1)]),
+        0,
+        BTreeMap::from([(BuiltinDetector::Dni, 2)]),
+        BTreeMap::from([(Severity::High, 2)]),
+    )?;
+
+    let tight_per_document = ManifestLimits::default().with_max_findings_per_document(1);
+    assert_eq!(
+        RedactedCounts::from_parts_with_limits(
+            BTreeMap::from([(ManifestFormat::Txt, 1)]),
+            BTreeMap::from([(DocumentStatus::Complete, 1)]),
+            BTreeMap::from([(Disposition::Scanned, 1)]),
+            0,
+            BTreeMap::from([(BuiltinDetector::Dni, 2)]),
+            BTreeMap::from([(Severity::High, 2)]),
+            tight_per_document,
+        ),
+        Err(ManifestError::InconsistentCounts)
+    );
+    assert_eq!(
+        RedactedReport::new_with_version_and_limits(
+            EngineVersion::current(),
+            BatchCoverage::Complete,
+            0,
+            counts.clone(),
+            tight_per_document,
+        ),
+        Err(ManifestError::InconsistentCounts)
+    );
+
+    let tight_documents = ManifestLimits::default().with_max_documents(0);
+    assert_eq!(
+        RedactedReport::new_with_version_and_limits(
+            EngineVersion::current(),
+            BatchCoverage::Complete,
+            0,
+            counts.clone(),
+            tight_documents,
+        ),
+        Err(ManifestError::DocumentLimitExceeded)
+    );
+
+    let tight_total = ManifestLimits::default().with_max_total_findings(1);
+    assert_eq!(
+        RedactedReport::new_with_version_and_limits(
+            EngineVersion::current(),
+            BatchCoverage::Complete,
+            0,
+            counts.clone(),
+            tight_total,
+        ),
+        Err(ManifestError::TotalFindingsLimitExceeded)
+    );
+
+    let report = RedactedReport::new_with_version_and_limits(
+        EngineVersion::current(),
+        BatchCoverage::Complete,
+        0,
+        counts,
+        ManifestLimits::default().with_max_findings_per_document(2),
+    )?;
+    assert_eq!(
+        report.to_json_bytes_with_limits(tight_per_document),
+        Err(ManifestSerializeError::InconsistentCounts)
+    );
+    assert_eq!(
+        report.to_json_string_with_limits(tight_per_document),
+        Err(ManifestSerializeError::InconsistentCounts)
+    );
+    assert_eq!(
+        report.to_json_bytes_with_limits(tight_documents),
+        Err(ManifestSerializeError::DocumentLimitExceeded)
+    );
+    assert_eq!(
+        report.to_json_bytes_with_limits(tight_total),
+        Err(ManifestSerializeError::TotalFindingsLimitExceeded)
+    );
+    assert!(!report.to_json_bytes()?.is_empty());
+    Ok(())
+}

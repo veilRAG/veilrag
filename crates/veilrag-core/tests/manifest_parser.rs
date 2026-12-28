@@ -1604,3 +1604,28 @@ fn t16_2_errors_and_verifiable_types_never_leak_sensitive_markers() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn t16_2_redacted_report_rejects_counts_inconsistent_with_tightened_limits()
+-> Result<(), Box<dyn Error>> {
+    let redacted_two_findings = format!(
+        r#"{{"manifest_schema_version":"1.0","engine_version":"{CURRENT_ENGINE_VERSION}","artifact_kind":"redacted_report","coverage":"complete","omitted_documents":0,"counts":{{"formats":{{"txt":1}},"statuses":{{"complete":1}},"dispositions":{{"scanned":1}},"advisory_review_required":0,"detectors":{{"dni":2}},"severities":{{"high":2}}}}}}"#
+    );
+    assert_eq!(
+        parse_manifest_str_with_limits(
+            &redacted_two_findings,
+            ManifestLimits::default().with_max_findings_per_document(1),
+        ),
+        Err(ManifestParseError::Validation(
+            ManifestError::InconsistentCounts
+        ))
+    );
+    assert!(
+        parse_manifest_str_with_limits(
+            &redacted_two_findings,
+            ManifestLimits::default().with_max_findings_per_document(2),
+        )
+        .is_ok()
+    );
+    Ok(())
+}

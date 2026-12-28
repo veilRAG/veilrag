@@ -2845,3 +2845,320 @@ fn t16_3_private_creation_no_clobber_containment_and_stream_failure() -> Result<
 
     Ok(())
 }
+
+#[test]
+fn t16_3_omitted_path_findings_do_not_consume_artifact_caps_or_threshold()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("t163-omitted-finding-cap")?;
+    let source_root = temp.create_dir(PARENT_MARKER)?;
+    let safe_bytes = format!("ID {DNI_VALUE}\n").into_bytes();
+    fs::write(source_root.join("safe.txt"), &safe_bytes)?;
+    let unsafe_bytes = format!("{DNI_VALUE}\n").repeat(10_001).into_bytes();
+    fs::write(source_root.join("bad:name.txt"), &unsafe_bytes)?;
+    let source_before = snapshot_tree(&source_root)?;
+
+    let safe_doc = expected_complete_document(
+        "safe.txt",
+        "txt",
+        &safe_bytes,
+        vec![finding_for(&safe_bytes, DNI_VALUE, "dni", "high")],
+    );
+    let expected_private = expected_scan_inventory(
+        "incomplete",
+        1,
+        Some(TARGET_LABEL),
+        std::slice::from_ref(&safe_doc),
+    );
+    let expected_redacted =
+        expected_redacted_report("incomplete", 1, std::slice::from_ref(&safe_doc));
+    let expected_summary_text = expected_summary(2, 1, 0, 1, 0, 0, false);
+    let expected_warning =
+        "Warning: incomplete scan - unrepresentable or conflicting source paths omitted.\n";
+
+    let private_path = temp.join("omitted-private.json");
+    let private_out = run_scan(&[
+        source_root.as_os_str().to_os_string(),
+        os("--target-ai"),
+        os(TARGET_LABEL),
+        os("--output"),
+        private_path.as_os_str().to_os_string(),
+    ])?;
+    assert_output_code("omitted_finding_cap_private", &private_out, 3);
+    assert_text_eq(
+        "omitted_finding_cap_private",
+        "stdout",
+        &private_out.stdout,
+        &expected_summary_text,
+    );
+    assert_text_eq(
+        "omitted_finding_cap_private",
+        "stderr",
+        &private_out.stderr,
+        expected_warning,
+    );
+    assert_channel_privacy(
+        "omitted_finding_cap_private",
+        &private_out,
+        &[
+            source_root.to_string_lossy().as_ref(),
+            "safe.txt",
+            "bad:name.txt",
+        ],
+    );
+    let (private_bytes, private_json) =
+        parse_artifact_file("omitted_finding_cap_private", &private_path)?;
+    assert_bytes_eq(
+        "omitted_finding_cap_private",
+        "artifact",
+        &private_bytes,
+        expected_private.as_bytes(),
+    );
+    let private_text = std::str::from_utf8(&private_bytes)?;
+    assert_private_artifact_privacy("omitted_finding_cap_private", private_text);
+    let parsed_private = parse_private_inventory("omitted_finding_cap_private", &private_json)?;
+    assert_eq!(parsed_private.coverage, "incomplete");
+    assert_eq!(parsed_private.omitted_documents, 1);
+    assert_eq!(parsed_private.documents.len(), 1);
+    assert_eq!(parsed_private.documents[0].source_path, "safe.txt");
+    assert_eq!(parsed_private.documents[0].findings.len(), 1);
+    assert_mode("omitted_finding_cap_private", &private_path, 0o600)?;
+
+    let allow_high_path = temp.join("omitted-allow-high.json");
+    let allow_high = run_scan(&[
+        source_root.as_os_str().to_os_string(),
+        os("--allow-incomplete"),
+        os("--fail-on"),
+        os("high"),
+        os("--target-ai"),
+        os(TARGET_LABEL),
+        os("--output"),
+        allow_high_path.as_os_str().to_os_string(),
+    ])?;
+    assert_output_code("omitted_finding_cap_allow_high", &allow_high, 1);
+    assert_text_eq(
+        "omitted_finding_cap_allow_high",
+        "stdout",
+        &allow_high.stdout,
+        &expected_summary_text,
+    );
+    assert_text_eq(
+        "omitted_finding_cap_allow_high",
+        "stderr",
+        &allow_high.stderr,
+        expected_warning,
+    );
+    let (allow_high_bytes, _) =
+        parse_artifact_file("omitted_finding_cap_allow_high", &allow_high_path)?;
+    assert_bytes_eq(
+        "omitted_finding_cap_allow_high",
+        "artifact",
+        &allow_high_bytes,
+        expected_private.as_bytes(),
+    );
+
+    let allow_critical_path = temp.join("omitted-allow-critical.json");
+    let allow_critical = run_scan(&[
+        source_root.as_os_str().to_os_string(),
+        os("--allow-incomplete"),
+        os("--fail-on=critical"),
+        os("--target-ai"),
+        os(TARGET_LABEL),
+        os("--output"),
+        allow_critical_path.as_os_str().to_os_string(),
+    ])?;
+    assert_output_code("omitted_finding_cap_allow_critical", &allow_critical, 0);
+    assert_text_eq(
+        "omitted_finding_cap_allow_critical",
+        "stdout",
+        &allow_critical.stdout,
+        &expected_summary_text,
+    );
+    assert_text_eq(
+        "omitted_finding_cap_allow_critical",
+        "stderr",
+        &allow_critical.stderr,
+        expected_warning,
+    );
+
+    let redacted_path = temp.join("omitted-redacted.json");
+    let redacted_out = run_scan(&[
+        source_root.as_os_str().to_os_string(),
+        os("--redact-paths"),
+        os("--output"),
+        redacted_path.as_os_str().to_os_string(),
+    ])?;
+    assert_output_code("omitted_finding_cap_redacted", &redacted_out, 3);
+    assert_text_eq(
+        "omitted_finding_cap_redacted",
+        "stdout",
+        &redacted_out.stdout,
+        &expected_summary_text,
+    );
+    assert_text_eq(
+        "omitted_finding_cap_redacted",
+        "stderr",
+        &redacted_out.stderr,
+        expected_warning,
+    );
+    let (redacted_bytes, redacted_json) =
+        parse_artifact_file("omitted_finding_cap_redacted", &redacted_path)?;
+    assert_bytes_eq(
+        "omitted_finding_cap_redacted",
+        "artifact",
+        &redacted_bytes,
+        expected_redacted.as_bytes(),
+    );
+    let parsed_redacted = parse_redacted_report("omitted_finding_cap_redacted", &redacted_json)?;
+    assert_eq!(parsed_redacted.coverage, "incomplete");
+    assert_eq!(parsed_redacted.omitted_documents, 1);
+    assert_eq!(
+        parsed_redacted.counts,
+        parsed_counts_from_inventory(&parsed_private)
+    );
+
+    // A high-severity finding in an omitted path must not meet the threshold
+    // when only a medium-severity document is retained.
+    let retained_root = temp.create_dir("retained-threshold")?;
+    let email_bytes = format!("mail {EMAIL_VALUE}\n").into_bytes();
+    fs::write(retained_root.join("email.txt"), &email_bytes)?;
+    fs::write(retained_root.join("bad:name.txt"), &unsafe_bytes)?;
+    let email_doc = expected_complete_document(
+        "email.txt",
+        "txt",
+        &email_bytes,
+        vec![finding_for(&email_bytes, EMAIL_VALUE, "email", "medium")],
+    );
+    let expected_retained =
+        expected_scan_inventory("incomplete", 1, None, std::slice::from_ref(&email_doc));
+    let retained_path = temp.join("retained-threshold.json");
+    let retained_out = run_scan(&[
+        retained_root.as_os_str().to_os_string(),
+        os("--allow-incomplete"),
+        os("--fail-on"),
+        os("high"),
+        os("--output"),
+        retained_path.as_os_str().to_os_string(),
+    ])?;
+    assert_output_code("omitted_finding_cap_retained_threshold", &retained_out, 0);
+    assert_text_eq(
+        "omitted_finding_cap_retained_threshold",
+        "stdout",
+        &retained_out.stdout,
+        &expected_summary(2, 1, 0, 0, 1, 0, false),
+    );
+    assert_text_eq(
+        "omitted_finding_cap_retained_threshold",
+        "stderr",
+        &retained_out.stderr,
+        expected_warning,
+    );
+    let (retained_bytes, _) =
+        parse_artifact_file("omitted_finding_cap_retained_threshold", &retained_path)?;
+    assert_bytes_eq(
+        "omitted_finding_cap_retained_threshold",
+        "artifact",
+        &retained_bytes,
+        expected_retained.as_bytes(),
+    );
+
+    assert_bytes_unchanged(
+        "omitted_finding_cap_source",
+        &source_root.join("safe.txt"),
+        &safe_bytes,
+    )?;
+    assert_bytes_unchanged(
+        "omitted_finding_cap_source",
+        &source_root.join("bad:name.txt"),
+        &unsafe_bytes,
+    )?;
+    let source_after = snapshot_tree(&source_root)?;
+    assert_tree_unchanged("omitted_finding_cap_source", &source_before, &source_after);
+    Ok(())
+}
+
+#[test]
+fn t16_3_colliding_path_findings_do_not_consume_artifact_caps() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("t163-colliding-finding-cap")?;
+    let source_root = temp.create_dir(PARENT_MARKER)?;
+    let safe_bytes = format!("ID {DNI_VALUE}\n").into_bytes();
+    let colliding_bytes = format!("{DNI_VALUE}\n").repeat(10_001).into_bytes();
+    fs::write(source_root.join("safe.txt"), &safe_bytes)?;
+    fs::write(source_root.join("Case.txt"), &colliding_bytes)?;
+    fs::write(source_root.join("case.txt"), b"mail alice@example.com\n")?;
+    let source_before = snapshot_tree(&source_root)?;
+
+    let safe_doc = expected_complete_document(
+        "safe.txt",
+        "txt",
+        &safe_bytes,
+        vec![finding_for(&safe_bytes, DNI_VALUE, "dni", "high")],
+    );
+    let expected_private = expected_scan_inventory(
+        "incomplete",
+        2,
+        Some(TARGET_LABEL),
+        std::slice::from_ref(&safe_doc),
+    );
+    let expected_summary_text = expected_summary(3, 1, 0, 1, 0, 0, false);
+    let expected_warning =
+        "Warning: incomplete scan - unrepresentable or conflicting source paths omitted.\n";
+
+    let output_path = temp.join("colliding-cap.json");
+    let output = run_scan(&[
+        source_root.as_os_str().to_os_string(),
+        os("--target-ai"),
+        os(TARGET_LABEL),
+        os("--output"),
+        output_path.as_os_str().to_os_string(),
+    ])?;
+    assert_output_code("colliding_finding_cap", &output, 3);
+    assert_text_eq(
+        "colliding_finding_cap",
+        "stdout",
+        &output.stdout,
+        &expected_summary_text,
+    );
+    assert_text_eq(
+        "colliding_finding_cap",
+        "stderr",
+        &output.stderr,
+        expected_warning,
+    );
+    let (artifact_bytes, artifact_json) =
+        parse_artifact_file("colliding_finding_cap", &output_path)?;
+    assert_bytes_eq(
+        "colliding_finding_cap",
+        "artifact",
+        &artifact_bytes,
+        expected_private.as_bytes(),
+    );
+    let parsed = parse_private_inventory("colliding_finding_cap", &artifact_json)?;
+    assert_eq!(parsed.coverage, "incomplete");
+    assert_eq!(parsed.omitted_documents, 2);
+    assert_eq!(parsed.documents.len(), 1);
+    assert_eq!(parsed.documents[0].source_path, "safe.txt");
+    assert_eq!(parsed.documents[0].findings.len(), 1);
+
+    assert_bytes_unchanged(
+        "colliding_finding_cap_source",
+        &source_root.join("safe.txt"),
+        &safe_bytes,
+    )?;
+    assert_bytes_unchanged(
+        "colliding_finding_cap_source",
+        &source_root.join("Case.txt"),
+        &colliding_bytes,
+    )?;
+    assert_bytes_unchanged(
+        "colliding_finding_cap_source",
+        &source_root.join("case.txt"),
+        b"mail alice@example.com\n",
+    )?;
+    let source_after = snapshot_tree(&source_root)?;
+    assert_tree_unchanged(
+        "colliding_finding_cap_source",
+        &source_before,
+        &source_after,
+    );
+    Ok(())
+}

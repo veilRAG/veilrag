@@ -591,6 +591,50 @@ pub fn visit_root_with_evidence(
     visit_root_with_evidence_and_fs(&StdFileSystem, root, extraction, budget, visit)
 }
 
+/// Traverses a root regular file or directory without opening file content,
+/// handing each regular candidate file's lossless relative identity to `visit`.
+///
+/// Root discovery, link/reparse rejection, canonical containment, cycle,
+/// depth, directory-entry and file budgets, counters and incompleteness signals
+/// match [`visit_root`]. Because content is never opened, outcome totals other
+/// than `files_discovered` are not classified.
+pub fn visit_root_paths(
+    root: &Path,
+    budget: TraversalBudget,
+    visit: impl FnMut(RelativeDocumentPath<'_>),
+) -> Result<(TraversalCounters, IncompletenessSignals), RootError> {
+    visit_root_paths_with_fs(&StdFileSystem, root, budget, visit)
+}
+
+/// Traverses a root regular file or directory like
+/// [`visit_root_with_evidence`], consulting `filter` with each regular
+/// candidate file's lossless relative identity before opening it.
+///
+/// Files rejected by `filter` are not opened, not classified and not counted in
+/// the returned traversal counters or signals. Retained files keep the same
+/// single-open, metadata/identity and bounded-read guarantees as
+/// [`visit_root_with_evidence`].
+pub fn visit_root_with_evidence_filtered<P, V>(
+    root: &Path,
+    extraction: ExtractionConfig,
+    budget: TraversalBudget,
+    filter: P,
+    visit: V,
+) -> Result<EvidenceTraversalSummary, RootError>
+where
+    P: FnMut(&RelativeDocumentPath<'_>) -> bool,
+    V: FnMut(DocumentVisit<'_>),
+{
+    visit_root_with_evidence_filtered_and_fs(
+        &StdFileSystem,
+        root,
+        extraction,
+        budget,
+        filter,
+        visit,
+    )
+}
+
 fn traverse_root_with_fs<F: FileSystem>(
     fs: &F,
     root: &Path,
@@ -624,7 +668,33 @@ fn visit_root_with_evidence_and_fs<F: FileSystem, V: FnMut(DocumentVisit<'_>)>(
     budget: TraversalBudget,
     visit: V,
 ) -> Result<EvidenceTraversalSummary, RootError> {
-    let mut handler = EvidenceFileHandler {
+    visit_root_with_evidence_filtered_and_fs(fs, root, extraction, budget, |_| true, visit)
+}
+
+fn visit_root_paths_with_fs<F: FileSystem, V: FnMut(RelativeDocumentPath<'_>)>(
+    fs: &F,
+    root: &Path,
+    budget: TraversalBudget,
+    visit: V,
+) -> Result<(TraversalCounters, IncompletenessSignals), RootError> {
+    let mut handler = PathFileHandler { visit };
+    run_traversal_with_fs(fs, root, ExtractionConfig::default(), budget, &mut handler)
+}
+
+fn visit_root_with_evidence_filtered_and_fs<
+    F: FileSystem,
+    P: FnMut(&RelativeDocumentPath<'_>) -> bool,
+    V: FnMut(DocumentVisit<'_>),
+>(
+    fs: &F,
+    root: &Path,
+    extraction: ExtractionConfig,
+    budget: TraversalBudget,
+    filter: P,
+    visit: V,
+) -> Result<EvidenceTraversalSummary, RootError> {
+    let mut handler = FilteredEvidenceFileHandler {
+        filter,
         visit,
         consistent_files: 0,
         inconsistent_files: 0,
@@ -652,6 +722,10 @@ fn traverse_with_fs<F: FileSystem, V: FnMut(ExtractionOutcome)>(
 }
 
 trait FileHandler<F: FileSystem> {
+    fn accept_file(&mut self, _relative_components: &[OsString]) -> bool {
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_file(
         &mut self,
@@ -692,14 +766,42 @@ impl<F: FileSystem, V: FnMut(ExtractionOutcome)> FileHandler<F> for LegacyFileHa
     }
 }
 
-struct EvidenceFileHandler<V: FnMut(DocumentVisit<'_>)> {
+struct PathFileHandler<V: FnMut(RelativeDocumentPath<'_>)> {
+    visit: V,
+}
+
+impl<F: FileSystem, V: FnMut(RelativeDocumentPath<'_>)> FileHandler<F> for PathFileHandler<V> {
+    fn handle_file(
+        &mut self,
+        _fs: &F,
+        _path: &Path,
+        _metadata: EntryMetadata,
+        _is_root: bool,
+        _extraction: ExtractionConfig,
+        relative_components: &[OsString],
+        counters: &mut TraversalCounters,
+        _signals: &mut IncompletenessSignals,
+    ) {
+        counters.files_discovered += 1;
+        (self.visit)(RelativeDocumentPath::new(relative_components));
+    }
+}
+
+struct FilteredEvidenceFileHandler<P, V> {
+    filter: P,
     visit: V,
     consistent_files: usize,
     inconsistent_files: usize,
     unavailable_evidence_files: usize,
 }
 
-impl<F: FileSystem, V: FnMut(DocumentVisit<'_>)> FileHandler<F> for EvidenceFileHandler<V> {
+impl<F: FileSystem, P: FnMut(&RelativeDocumentPath<'_>) -> bool, V: FnMut(DocumentVisit<'_>)>
+    FileHandler<F> for FilteredEvidenceFileHandler<P, V>
+{
+    fn accept_file(&mut self, relative_components: &[OsString]) -> bool {
+        (self.filter)(&RelativeDocumentPath::new(relative_components))
+    }
+
     fn handle_file(
         &mut self,
         fs: &F,
@@ -711,6 +813,7 @@ impl<F: FileSystem, V: FnMut(DocumentVisit<'_>)> FileHandler<F> for EvidenceFile
         counters: &mut TraversalCounters,
         signals: &mut IncompletenessSignals,
     ) {
+        let relative_path = RelativeDocumentPath::new(relative_components);
         let evidence = extract_regular_file_with_evidence(fs, path, metadata, is_root, extraction);
         record_outcome_totals(counters, signals, evidence.outcome());
         match evidence.read_consistency() {
@@ -720,10 +823,7 @@ impl<F: FileSystem, V: FnMut(DocumentVisit<'_>)> FileHandler<F> for EvidenceFile
             ReadConsistency::Truncated | ReadConsistency::IoError(_) | ReadConsistency::NotRead => {
             }
         }
-        (self.visit)(DocumentVisit::new(
-            RelativeDocumentPath::new(relative_components),
-            evidence,
-        ));
+        (self.visit)(DocumentVisit::new(relative_path, evidence));
     }
 }
 
@@ -778,16 +878,18 @@ fn run_traversal_with_fs<F: FileSystem, H: FileHandler<F>>(
         EntryKind::Special => Err(RootError::NonRegular),
         EntryKind::File => {
             let mut state = TraversalState::new(fs, extraction, budget, PathBuf::new(), handler);
-            if budget.max_files == 0 {
-                state.signals.max_files_exceeded = true;
-                state.counters.skipped_over_file_limit = 1;
-            } else {
-                if let Some(name) = root.file_name() {
-                    state.relative_components.push(name.to_os_string());
-                }
-                state.visit_file(root, metadata, true);
-                state.relative_components.clear();
+            if let Some(name) = root.file_name() {
+                state.relative_components.push(name.to_os_string());
             }
+            if state.handler.accept_file(&state.relative_components) {
+                if budget.max_files == 0 {
+                    state.signals.max_files_exceeded = true;
+                    state.counters.skipped_over_file_limit = 1;
+                } else {
+                    state.visit_file(root, metadata, true);
+                }
+            }
+            state.relative_components.clear();
             Ok(state.into_totals())
         }
         EntryKind::Directory => {
@@ -921,13 +1023,18 @@ impl<'a, F: FileSystem, H: FileHandler<F>> TraversalState<'a, F, H> {
                     self.signals.skipped_non_regular = true;
                 }
                 EntryKind::File => {
+                    self.relative_components.push(entry.name);
+                    if !self.handler.accept_file(&self.relative_components) {
+                        self.relative_components.pop();
+                        continue;
+                    }
                     if self.counters.files_discovered >= self.budget.max_files {
+                        self.relative_components.pop();
                         self.signals.max_files_exceeded = true;
                         self.counters.skipped_over_file_limit += 1;
                         self.stop = true;
                         return;
                     }
-                    self.relative_components.push(entry.name);
                     self.visit_file(&entry.path, metadata, false);
                     self.relative_components.pop();
                 }
@@ -1008,7 +1115,8 @@ mod tests {
 
     use super::{
         ExtractionConfig, ExtractionOutcome, RootError, TraversalBudget, UnreadableReason,
-        traverse_root_with_fs, visit_root_with_fs,
+        traverse_root_with_fs, visit_root_paths_with_fs, visit_root_with_evidence_filtered_and_fs,
+        visit_root_with_fs,
     };
     use crate::fs::{
         DirectoryEntry, DirectoryListing, EntryKind, EntryMetadata, FileSystem, FileTimestamps,
@@ -2281,6 +2389,78 @@ mod tests {
         assert_eq!(counters.files_extracted(), 2);
         assert_eq!(counters.files_unsupported(), 1);
         assert!(signals.unsupported_file);
+        Ok(())
+    }
+
+    #[test]
+    fn t12_1_path_planning_and_preopen_filter_do_not_open_rejected_content()
+    -> Result<(), Box<dyn Error>> {
+        let mut fs = FakeFs::new();
+        fs.add_dir(
+            "root",
+            &[
+                "root/bad:name.txt",
+                "root/safe.txt",
+                "root/sub",
+                "root/zz_bad.txt",
+            ],
+        );
+        fs.add_file("root/bad:name.txt", b"bad", None);
+        fs.add_file("root/safe.txt", b"safe", None);
+        fs.add_dir("root/sub", &["root/sub/child.txt"]);
+        fs.add_file("root/sub/child.txt", b"child", None);
+        fs.add_file("root/zz_bad.txt", b"bad", None);
+
+        let mut planned = Vec::new();
+        let (counters, signals) =
+            visit_root_paths_with_fs(&fs, Path::new("root"), TraversalBudget::default(), |path| {
+                planned.push(path.to_path_buf())
+            })?;
+        assert_eq!(
+            planned,
+            vec![
+                PathBuf::from("bad:name.txt"),
+                PathBuf::from("safe.txt"),
+                PathBuf::from("sub/child.txt"),
+                PathBuf::from("zz_bad.txt"),
+            ]
+        );
+        assert_eq!(counters.files_discovered(), 4);
+        assert!(signals.is_complete());
+        assert!(
+            fs.opened().is_empty(),
+            "path planning must not open file content"
+        );
+
+        let mut visits = Vec::new();
+        let summary = visit_root_with_evidence_filtered_and_fs(
+            &fs,
+            Path::new("root"),
+            ExtractionConfig::default(),
+            TraversalBudget::default().with_max_files(2),
+            |path| {
+                !matches!(
+                    path.to_path_buf().to_str(),
+                    Some("bad:name.txt" | "zz_bad.txt")
+                )
+            },
+            |visit| visits.push(visit.relative_path().to_path_buf()),
+        )?;
+        assert_eq!(
+            visits,
+            vec![PathBuf::from("safe.txt"), PathBuf::from("sub/child.txt")]
+        );
+        assert_eq!(
+            fs.opened(),
+            vec![
+                FakeFs::path("root/safe.txt"),
+                FakeFs::path("root/sub/child.txt")
+            ]
+        );
+        assert_eq!(summary.counters().files_discovered(), 2);
+        assert_eq!(summary.counters().files_analyzed(), 2);
+        assert!(!summary.signals().max_files_exceeded);
+        assert!(summary.signals().is_complete());
         Ok(())
     }
 

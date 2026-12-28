@@ -10,9 +10,10 @@ use veilrag_core::registry::{
 };
 use veilrag_core::{DetectorId, IncompleteReason, ScanBudget, ScanStatus, Scanner, Severity, Span};
 use veilrag_extract::{
-    ExtractionConfig, ExtractionOutcome, IncompletenessSignals, StructuredError, StructuredFormat,
-    StructuredLimit, StructuredSegment, TraversalBudget, TraversalCounters, UnreadableReason,
-    parse_structured, visit_root, visit_root_with_evidence,
+    ExtractionConfig, ExtractionOutcome, IncompletenessSignals, RelativeDocumentPath,
+    StructuredError, StructuredFormat, StructuredLimit, StructuredSegment, TraversalBudget,
+    TraversalCounters, UnreadableReason, parse_structured, visit_root,
+    visit_root_with_evidence_filtered,
 };
 
 #[allow(unused_imports)]
@@ -345,10 +346,52 @@ pub(crate) fn scan_root_with_evidence_and_scanner<C: DocumentEvidenceConsumer>(
     scanner: &Scanner,
     consumer: &mut C,
 ) -> Result<EvidenceScanOutcome, ScanFailure> {
+    scan_root_with_evidence_filtered_and_scanner(
+        root,
+        extraction,
+        budget,
+        scanner,
+        |_| true,
+        consumer,
+    )
+}
+
+pub(crate) fn scan_root_with_evidence_filtered<C, P>(
+    root: &Path,
+    filter: P,
+    consumer: &mut C,
+) -> Result<EvidenceScanOutcome, ScanFailure>
+where
+    C: DocumentEvidenceConsumer,
+    P: FnMut(&RelativeDocumentPath<'_>) -> bool,
+{
+    let scanner = build_scanner(ScanBudget::default())?;
+    scan_root_with_evidence_filtered_and_scanner(
+        root,
+        ExtractionConfig::default(),
+        TraversalBudget::default(),
+        &scanner,
+        filter,
+        consumer,
+    )
+}
+
+fn scan_root_with_evidence_filtered_and_scanner<C, P>(
+    root: &Path,
+    extraction: ExtractionConfig,
+    budget: TraversalBudget,
+    scanner: &Scanner,
+    filter: P,
+    consumer: &mut C,
+) -> Result<EvidenceScanOutcome, ScanFailure>
+where
+    C: DocumentEvidenceConsumer,
+    P: FnMut(&RelativeDocumentPath<'_>) -> bool,
+{
     let mut accumulator = BatchAccumulator::default();
     let mut internal_failure = false;
 
-    let traversal = visit_root_with_evidence(root, extraction, budget, |visit| {
+    let traversal = visit_root_with_evidence_filtered(root, extraction, budget, filter, |visit| {
         if internal_failure {
             drop(visit);
             return;

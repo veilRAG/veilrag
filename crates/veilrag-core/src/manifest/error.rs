@@ -415,6 +415,8 @@ pub enum ManifestSerializeError {
     FindingsPerDocumentLimitExceeded,
     /// Total finding count exceeded `max_total_findings`.
     TotalFindingsLimitExceeded,
+    /// Aggregate counts do not reconcile under the serialization limits.
+    InconsistentCounts,
     /// An unsupported serde value or internal serialization invariant was encountered.
     UnsupportedValue,
 }
@@ -439,6 +441,9 @@ impl fmt::Display for ManifestSerializeError {
             }
             Self::TotalFindingsLimitExceeded => {
                 f.write_str("manifest exceeds maximum total finding limit")
+            }
+            Self::InconsistentCounts => {
+                f.write_str("manifest counts are inconsistent with the serialization limits")
             }
             Self::UnsupportedValue => {
                 f.write_str("manifest serialization encountered an unsupported value")

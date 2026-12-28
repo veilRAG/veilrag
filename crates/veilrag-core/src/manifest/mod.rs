@@ -299,9 +299,37 @@ impl RedactedCounts {
             return Err(ManifestError::ZeroCountEntry);
         }
 
-        let total_formats = checked_sum(formats.values().copied())?;
-        let total_statuses = checked_sum(statuses.values().copied())?;
-        let total_dispositions = checked_sum(dispositions.values().copied())?;
+        let mut actual_severities = [0u64; 4];
+        for (&severity, &count) in &severities {
+            actual_severities[severity_utf8_slot(severity)] = count;
+        }
+        let counts = Self {
+            formats,
+            statuses,
+            dispositions,
+            advisory_review_required,
+            detectors,
+            severities: actual_severities,
+        };
+        counts.validate_with_limits(limits)?;
+        Ok(counts)
+    }
+
+    /// Validates these aggregate counts against [`ManifestLimits`] and
+    /// cross-category reconciliation invariants. Shared by count construction,
+    /// parser validation, report creation, and bounded serialization.
+    pub(crate) fn validate_with_limits(&self, limits: ManifestLimits) -> Result<(), ManifestError> {
+        if self.formats.values().any(|&v| v == 0)
+            || self.statuses.values().any(|&v| v == 0)
+            || self.dispositions.values().any(|&v| v == 0)
+            || self.detectors.values().any(|&v| v == 0)
+        {
+            return Err(ManifestError::ZeroCountEntry);
+        }
+
+        let total_formats = checked_sum(self.formats.values().copied())?;
+        let total_statuses = checked_sum(self.statuses.values().copied())?;
+        let total_dispositions = checked_sum(self.dispositions.values().copied())?;
 
         if total_formats != total_statuses || total_formats != total_dispositions {
             return Err(ManifestError::InconsistentCounts);
@@ -311,8 +339,8 @@ impl RedactedCounts {
             return Err(ManifestError::DocumentLimitExceeded);
         }
 
-        let total_detectors = checked_sum(detectors.values().copied())?;
-        let total_severities = checked_sum(severities.values().copied())?;
+        let total_detectors = checked_sum(self.detectors.values().copied())?;
+        let total_severities = checked_sum(self.severities.iter().copied())?;
         if total_detectors != total_severities {
             return Err(ManifestError::InconsistentCounts);
         }
@@ -329,41 +357,43 @@ impl RedactedCounts {
 
         // Canonical detector -> severity reconciliation.
         let mut expected_severities = [0u64; 4];
-        for (&detector, &count) in &detectors {
+        for (&detector, &count) in &self.detectors {
             let slot = severity_utf8_slot(detector.severity());
             expected_severities[slot] = expected_severities[slot]
                 .checked_add(count)
                 .ok_or(ManifestError::InconsistentCounts)?;
         }
-        let mut actual_severities = [0u64; 4];
-        for (&severity, &count) in &severities {
-            actual_severities[severity_utf8_slot(severity)] = count;
-        }
-        if actual_severities != expected_severities {
+        if self.severities != expected_severities {
             return Err(ManifestError::InconsistentCounts);
         }
 
-        let scanned = dispositions
+        let scanned = self
+            .dispositions
             .get(&Disposition::Scanned)
             .copied()
             .unwrap_or(0);
-        let published = dispositions
+        let published = self
+            .dispositions
             .get(&Disposition::Published)
             .copied()
             .unwrap_or(0);
-        let withheld = dispositions
+        let withheld = self
+            .dispositions
             .get(&Disposition::Withheld)
             .copied()
             .unwrap_or(0);
-        let complete = statuses
+        let complete = self
+            .statuses
             .get(&DocumentStatus::Complete)
             .copied()
             .unwrap_or(0);
-        let incomplete = statuses
+        let incomplete = self
+            .statuses
             .get(&DocumentStatus::Incomplete)
             .copied()
             .unwrap_or(0);
-        let unsupported = formats
+        let unsupported = self
+            .formats
             .get(&ManifestFormat::Unsupported)
             .copied()
             .unwrap_or(0);
@@ -382,61 +412,45 @@ impl RedactedCounts {
         }
 
         let review_eligible = total_documents.saturating_sub(withheld);
-        if advisory_review_required > review_eligible {
+        if self.advisory_review_required > review_eligible {
             return Err(ManifestError::InconsistentCounts);
         }
 
+        let advisory_findings = self
+            .detectors
+            .iter()
+            .filter(|(detector, _)| detector.is_advisory())
+            .try_fold(0u64, |total, (_, &count)| {
+                total
+                    .checked_add(count)
+                    .ok_or(ManifestError::InconsistentCounts)
+            })?;
         if scanned > 0 {
-            let mut advisory_findings = 0u64;
-            for (&detector, &count) in &detectors {
-                if detector.is_advisory() {
-                    advisory_findings = advisory_findings
-                        .checked_add(count)
-                        .ok_or(ManifestError::InconsistentCounts)?;
-                }
-            }
             if advisory_findings == 0 {
-                if advisory_review_required != 0 {
+                if self.advisory_review_required != 0 {
                     return Err(ManifestError::InconsistentCounts);
                 }
             } else {
-                let max_advisory_from_flagged = u128::from(advisory_review_required)
+                let max_advisory_from_flagged = u128::from(self.advisory_review_required)
                     .saturating_mul(u128::from(limits.max_findings_per_document() as u64));
-                if advisory_review_required == 0
-                    || advisory_review_required > advisory_findings
+                if self.advisory_review_required == 0
+                    || self.advisory_review_required > advisory_findings
                     || u128::from(advisory_findings) > max_advisory_from_flagged
                 {
                     return Err(ManifestError::InconsistentCounts);
                 }
             }
-        } else {
-            let mut advisory_findings = 0u64;
-            for (&detector, &count) in &detectors {
-                if detector.is_advisory() {
-                    advisory_findings = advisory_findings
-                        .checked_add(count)
-                        .ok_or(ManifestError::InconsistentCounts)?;
-                }
-            }
-            if advisory_findings > 0 {
-                let docs_able_to_hold_advisory =
-                    u128::from(advisory_review_required).saturating_add(u128::from(withheld));
-                let max_advisory = docs_able_to_hold_advisory
-                    .saturating_mul(u128::from(limits.max_findings_per_document() as u64));
-                if u128::from(advisory_findings) > max_advisory {
-                    return Err(ManifestError::InconsistentCounts);
-                }
+        } else if advisory_findings > 0 {
+            let docs_able_to_hold_advisory =
+                u128::from(self.advisory_review_required).saturating_add(u128::from(withheld));
+            let max_advisory = docs_able_to_hold_advisory
+                .saturating_mul(u128::from(limits.max_findings_per_document() as u64));
+            if u128::from(advisory_findings) > max_advisory {
+                return Err(ManifestError::InconsistentCounts);
             }
         }
 
-        Ok(Self {
-            formats,
-            statuses,
-            dispositions,
-            advisory_review_required,
-            detectors,
-            severities: actual_severities,
-        })
+        Ok(())
     }
 
     /// Returns the total document count represented by these counts.
@@ -1020,13 +1034,7 @@ impl RedactedReport {
         limits: ManifestLimits,
     ) -> Result<Self, ManifestError> {
         validate_header_string_caps(&engine_version, None, limits)?;
-
-        if counts.total_documents() > limits.max_documents() as u64 {
-            return Err(ManifestError::DocumentLimitExceeded);
-        }
-        if counts.total_findings() > limits.max_total_findings() as u64 {
-            return Err(ManifestError::TotalFindingsLimitExceeded);
-        }
+        counts.validate_with_limits(limits)?;
         if coverage == BatchCoverage::Complete
             && (omitted_documents > 0 || counts.has_incomplete_or_withheld())
         {
@@ -1107,13 +1115,23 @@ impl RedactedReport {
         &self,
         limits: ManifestLimits,
     ) -> Result<(), ManifestSerializeError> {
-        if self.counts.total_documents() > limits.max_documents() as u64 {
-            return Err(ManifestSerializeError::DocumentLimitExceeded);
+        self.counts
+            .validate_with_limits(limits)
+            .map_err(serialization_validation_error)
+    }
+}
+
+fn serialization_validation_error(error: ManifestError) -> ManifestSerializeError {
+    match error {
+        ManifestError::DocumentLimitExceeded => ManifestSerializeError::DocumentLimitExceeded,
+        ManifestError::FindingsPerDocumentLimitExceeded => {
+            ManifestSerializeError::FindingsPerDocumentLimitExceeded
         }
-        if self.counts.total_findings() > limits.max_total_findings() as u64 {
-            return Err(ManifestSerializeError::TotalFindingsLimitExceeded);
+        ManifestError::TotalFindingsLimitExceeded => {
+            ManifestSerializeError::TotalFindingsLimitExceeded
         }
-        Ok(())
+        ManifestError::StringLimitExceeded => ManifestSerializeError::StringLimitExceeded,
+        _ => ManifestSerializeError::InconsistentCounts,
     }
 }
 

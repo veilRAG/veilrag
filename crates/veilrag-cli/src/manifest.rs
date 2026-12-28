@@ -3,11 +3,14 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use veilrag_core::manifest::{
-    BatchCoverage, ManifestDocument, ManifestFinding, ManifestFormat, ManifestPathError,
-    PrivateArtifactKind, PrivateInventory, RelativeManifestPath, Sha256Digest, TargetAiSystem,
+    BatchCoverage, MAX_DOCUMENTS, ManifestDocument, ManifestFinding, ManifestFormat,
+    ManifestPathError, PrivateArtifactKind, PrivateInventory, RelativeManifestPath, Sha256Digest,
+    TargetAiSystem,
 };
 use veilrag_core::registry::BuiltinDetector;
-use veilrag_extract::{ArtifactDestination, ArtifactOutputConfig, DocumentFormat};
+use veilrag_extract::{
+    ArtifactDestination, ArtifactOutputConfig, DocumentFormat, TraversalBudget, visit_root_paths,
+};
 
 use crate::scan::{
     self, BoundedEvidenceCollector, CollectedDocumentEvidence, ScanFailure, ScanOutcome,
@@ -35,27 +38,74 @@ impl ArtifactOptions {
         root: &Path,
         mut destination: ArtifactDestination,
     ) -> Result<ScanOutcome, ScanFailure> {
+        // Plan portable paths and collisions before opening any content or
+        // charging schema caps. Omitted entries never consume scanner or
+        // artifact finding budgets.
+        let mut planned_components = Vec::new();
+        let planning_budget = TraversalBudget::default()
+            .with_max_files(TraversalBudget::DEFAULT_MAX_DIRECTORY_ENTRIES);
+        let (plan_counters, plan_signals) = visit_root_paths(root, planning_budget, |path| {
+            planned_components.push(path.components().to_vec());
+        })
+        .map_err(|_| ScanFailure::InvalidRoot)?;
+        if plan_signals.max_files_exceeded
+            || plan_counters.files_discovered() != planned_components.len()
+        {
+            return Err(Internal);
+        }
+        let total_planned = planned_components.len();
+        let planned_paths = portable_paths(planned_components.iter().map(Vec::as_slice))?;
+        let mut retained: BTreeMap<Vec<OsString>, RelativeManifestPath> = BTreeMap::new();
+        let mut omitted = 0usize;
+        for (components, path) in planned_components.into_iter().zip(planned_paths) {
+            if let Some(path) = path {
+                if retained.len() >= MAX_DOCUMENTS {
+                    return Err(Internal);
+                }
+                retained.insert(components, path);
+            } else {
+                omitted = omitted.checked_add(1).ok_or(Internal)?;
+            }
+        }
+        if retained.len().checked_add(omitted).ok_or(Internal)? != total_planned {
+            return Err(Internal);
+        }
+
         let mut collector = BoundedEvidenceCollector::default();
-        let mut outcome = scan::scan_root_with_evidence(root, &mut collector)?.scan;
+        let mut outcome = scan::scan_root_with_evidence_filtered(
+            root,
+            |path| retained.contains_key(path.components()),
+            &mut collector,
+        )?
+        .scan;
         // The traversal and scanner limits coincide with the schema limits.
         // Never publish an inventory silently clipped to either limit.
         if outcome.reasons.max_files_exceeded || outcome.reasons.result_budget_exhausted {
             return Err(Internal);
         }
         let records = collector.records().map_err(|_| Internal)?;
-        let paths = portable_paths(records.iter().map(|record| record.relative_components()))?;
-        let mut documents = Vec::with_capacity(records.len());
-        for (record, path) in records.iter().zip(paths) {
-            if let Some(path) = path {
-                if record.is_complete() && record.sha256().is_none() {
-                    outcome.reasons.missing_digest = true;
-                }
-                documents.push(scanned_document(record, path)?);
-            }
+        if records.len() != retained.len() {
+            return Err(Internal);
         }
-        let omitted = records.len() - documents.len();
+        let mut documents = Vec::with_capacity(records.len());
+        for record in records {
+            let path = retained
+                .get(record.relative_components())
+                .ok_or(Internal)?
+                .clone();
+            if record.is_complete() && record.sha256().is_none() {
+                outcome.reasons.missing_digest = true;
+            }
+            documents.push(scanned_document(record, path)?);
+        }
         outcome.reasons.omitted_paths = omitted != 0;
+        outcome.summary.discovered = outcome
+            .summary
+            .discovered
+            .checked_add(omitted)
+            .ok_or(Internal)?;
         outcome.summary.incomplete |= outcome.reasons.is_incomplete();
+        let omitted_documents = u64::try_from(omitted).map_err(|_| Internal)?;
         let coverage = if outcome.summary.incomplete {
             BatchCoverage::Incomplete
         } else {
@@ -64,7 +114,7 @@ impl ArtifactOptions {
         let inventory = PrivateInventory::new(
             PrivateArtifactKind::ScanInventory,
             coverage,
-            omitted as u64,
+            omitted_documents,
             self.target,
             documents,
         )
