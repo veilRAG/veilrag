@@ -27,7 +27,13 @@ Builds used Linux with isolated Cargo target directories, two build jobs, increm
 
 ## Review and closure
 
+At `fe252d0`, a fresh DeepSeek Flash low verifier reproduced 953 locked workspace tests, all 35 tests from the two common suites, formatting, strict Clippy and the locked build. The Windows MSVC cross-target check passed with conditional-code warnings. Both README link checks passed, and the documented command sequence returned 1, 0, 0 and 0.
+
+A fresh Neon medium validator passed 11 independent Linux binary suites and eight edge probes. Independent digests matched both private inventory kinds. The validator confirmed input and original byte limits, precedence, no writes, fixed diagnostics, path rejection and exit 4 on stream failure. Offline checks ran in an isolated network namespace. The run did not trace individual network syscalls, exercise Windows at runtime or test concurrent source mutation outside the stable-root assumption.
+
+A fresh DeepSeek Flash max privacy review found an order-dependent directory alias collision in the public extract API. After observing the same directory identity at two listed prefixes, a later entry under the first prefix could count as matched. The independent fake-filesystem reproduction expected three unsafe entries and observed two unsafe entries and one match. A targeted fix and new independent rechecks are pending.
+
 | ID | Evidence available | Status |
 | --- | --- | --- |
-| T17.1 | Independent common suite, comparison probes and integrated locked workspace checks. | BLOCKED pending final integrated review |
-| T17.2 | Independent common suite and comparison probes for inventory eligibility, status, streams and no writes. | BLOCKED pending final integrated review |
+| T17.1 | Independent common suite, comparison probes, integrated workspace and black-box checks, plus final review reproduction. | FAIL on `fe252d0` pending alias-order fix |
+| T17.2 | Independent mechanical, black-box and privacy checks passed on `fe252d0`. | PASS on reviewed snapshot |
