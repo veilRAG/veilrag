@@ -4,7 +4,7 @@
 
 > **A privacy-first, offline PII and secrets scanner built in Rust for secure RAG and AI data pipelines.**
 
-Detect sensitive information locally today; read-only verification of listed originals against complete private inventories is implemented in the pre-release, while sanitization and AI data-lineage tracking are planned for later releases—all designed to run locally without external APIs or telemetry.
+Detect sensitive information, sanitize documents and verify originals against private inventories. The commands run locally without external APIs or telemetry.
 
 > 🚧 **Pre-`v0.1.0`** — The local `veilrag scan` CLI scans UTF-8 text, Markdown, CSV, JSON and dotenv files and directories. It includes nine Spanish/EU PII detectors and the `--fail-on` / `--allow-incomplete` exit contract. The read-only `veilrag verify` command checks listed originals against a complete private inventory.
 
@@ -28,7 +28,7 @@ veilrag --help
 veilrag scan --help
 veilrag verify --help
 
-# v0.2.0 (planned) — Secrets, declared target AI manifest, Pre-RAG sanitization & verification
+# v0.2.0 (pre-release) — Declared lineage, sanitization and verification
 veilrag scan ./documents \
   --target-ai "support-rag-v1" \
   --output ./scan.json \
@@ -39,7 +39,7 @@ veilrag sanitize ./documents --output-dir ./sanitized --manifest ./processed.jso
 veilrag verify ./processed.json --source ./documents
 ```
 
-Build the pre-release binary with `cargo build --workspace --locked`. The `veilrag` examples assume the resulting binary is on your `PATH` (for example `target/debug/veilrag`, `.exe` on Windows). `verify` is implemented in the pre-release; other interfaces marked planned for `v0.2.0` require a future release.
+Build the pre-release binary with `cargo build --workspace --locked` and add it to your `PATH` to run the examples.
 
 `scan` accepts exactly one non-empty path and supports `--fail-on LEVEL`, `--fail-on=LEVEL`, `--allow-incomplete`, and `-h`/`--help`. Levels are ASCII case-insensitive (`low`, `medium`, `high` or `critical`); an unknown or missing level exits `2` without scanning. Options may appear before or after the single path, and `--` ends option parsing before a path that starts with `-`.
 
@@ -56,21 +56,21 @@ Output is privacy-safe: stdout contains only summary counts and `Status` (`COMPL
 
 Technical-secret detectors recognize bounded syntax patterns without validating credentials. Bilingual context labels produce low-severity advisory findings that count toward `--fail-on low`. When any file has a retained advisory finding, `Files requiring advisory review` reports the number of affected files. `Files requiring review` continues to count files with incomplete coverage. See the [detector rules](docs/v0.2.0-contract.md#initial-coverage-and-evidence-limits).
 
-### Planned v0.2.0 artifacts and review
+### v0.2.0 artifacts and review
 
-The planned artifact options use a directory source and fresh output locations created with private access (Unix `0600` files and `0700` new directories at exclusive creation; Windows remains disabled until equivalent private ACL/creation behavior is verified). A private inventory records original digests and optional processed digests and keeps relative paths separate from findings. An explicit `--redact-paths` export contains aggregate counts and is ineligible for verification. A threshold hit can still produce an inventory. Source paths that cannot be represented losslessly as safe UTF-8 are omitted with observable incomplete coverage and no lossy path; artifact-mode `scan --allow-incomplete` preserves recorded incomplete coverage while suppressing only exit `3`, and `sanitize` publishes no copy for such an entry.
+The artifact options use a directory source and fresh output locations created with private access (Unix `0600` files and `0700` new directories at exclusive creation; Windows remains disabled until equivalent private ACL/creation behavior is verified). A private inventory records original digests and optional processed digests and keeps relative paths separate from findings. An explicit `--redact-paths` export contains aggregate counts and is ineligible for verification. A threshold hit can still produce an inventory. Source paths that cannot be represented losslessly as safe UTF-8 are omitted with observable incomplete coverage and no lossy path; artifact-mode `scan --allow-incomplete` preserves recorded incomplete coverage while suppressing only exit `3`, and `sanitize` publishes no copy for such an entry.
 
 `sanitize` writes validated copies to a fresh directory, uses fixed masking (`[REDACTED]`) by default and per-document pseudonyms `[REDACTED_00001]`–`[REDACTED_99999]` in pseudonymize mode, and creates a fresh inventory when `--manifest` is supplied. Advisory context remains visible. Copies with advisory findings can be published after validation and require human review before ingestion into a retrieval-augmented generation (RAG) system. Review warnings alone allow status 0. The CLI reports the review flag and count but does not enforce, verify or record human review or ingestion, and no command connects to the declared target. See the [v0.2.0 command contract](docs/v0.2.0-contract.md).
 
 ### `verify` Command (implemented pre-release)
 
-`veilrag verify <inventory> --source <dir>` verifies listed originals against a complete, nonempty private inventory without running detectors or the sanitizer and without modifying files. `--source <dir>` (or `--source=<dir>`) is required and may appear before or after the inventory path; `-h`/`--help` prints the usage line, and `--` ends option parsing before an inventory path starting with `-`.
+`veilrag verify <inventory> --source <dir>` compares the listed originals with the SHA-256 digests in a supported, complete, nonempty private inventory. The command accepts `--source=<dir>`, `-h` and `--help`. For an inventory path that starts with `-`, put `--source <dir>` before `--` and the path after it.
 
-The inventory must be a supported (`manifest_schema_version` `1.0`), complete, nonempty private inventory (`scan_inventory` or `processed_inventory`); empty, partial or incomplete, redacted, unsafe and unsupported inventories are rejected with exit `2` before any source access. Verification compares only the recorded SHA-256 digest of each listed original with the raw bytes read from its relative path inside `--source`; extra files, processed-copy names and processed digests (`sha256_sanitized`) are ignored. Stdout is the single line `matched=<n> missing=<n> changed=<n> unsafe=<n> operational=<n>`, with each listed entry counted once: `matched` (digest match), `missing` (absent path), `changed` (digest mismatch, metadata or length drift, or a read truncated by the byte cap; a listed original demonstrably over the 10 MiB cap counts as changed), `unsafe` (rejected link, alias, escape, identity or containment) or `operational` (permission, I/O or platform-identity failure). Stderr contains only fixed diagnostics; neither stream prints paths, digests, labels, content or OS error text.
+The command validates the entire inventory before accessing the source. It reads only the listed originals and uses only their original digests. A completed comparison prints `matched=<n> missing=<n> changed=<n> unsafe=<n> operational=<n>` to stdout. The counts cover matching, missing, changed and unsafe originals, plus operational failures. An original over the 10 MiB limit counts as changed. Stderr uses fixed diagnostics and both streams protect paths, digests, labels and content.
 
-Verification is read-only and assumes a stable source root whose directories are not modified by untrusted concurrent actors during the run. Each listed original is opened once, read through that same handle with a bound of the 10 MiB original byte cap plus one byte, and checked before and after with path and handle metadata and identity, containment and single-link checks. Links, escapes, device aliases, multiply linked files and root changes fail as `unsafe`. Only some concurrent changes are detectable (for example, restored metadata, coarse timestamps, unverified network or overlay filesystems, swaps outside checked windows and writes after checking); no race-proof guarantee is claimed. Windows currently lacks reliable platform file identity under `#![forbid(unsafe_code)]`, so `verify` fails closed with exit `4` there.
+Verification is read-only. Use a stable source root. The command opens each original once and checks identity, metadata and containment before and after the bounded read. The checks detect some concurrent changes within the checked windows. Windows returns `4` when verification requires reliable file identity.
 
-Exit `0` means every listed original matched; `1` means at least one listed original is missing or changed; `2` means invalid arguments, inventory or root, or an unsafe verification path; `4` means internal, permission, I/O, platform-identity or output failure. Precedence is `4 > 2 > 1 > 0`, and `verify` never returns `3`. Fixed error diagnostics are `Error: invalid verification inventory.`, `Error: invalid verification root.`, `Error: unsafe verification path.` and `Error: verification failed.`; invalid arguments print `Usage: veilrag verify <inventory> --source <dir>` to stderr. A match describes only content integrity relative to that locally trusted private inventory; it does not authenticate the inventory or establish authorship, ingestion, model access, the outcome of human review or legal compliance, and it neither enforces, verifies nor records completion of that human review or ingestion. No command connects to the declared target. See the [v0.2.0 command contract](docs/v0.2.0-contract.md) and the [verify status pairs](docs/v0.2.0-contract.md#verify-status-pairs).
+A match establishes content integrity relative to the locally trusted private inventory. See the [v0.2.0 command contract](docs/v0.2.0-contract.md) for the read conditions and [verify status pairs](docs/v0.2.0-contract.md#verify-status-pairs).
 
 ### First Release Scope (`v0.1.0`)
 
@@ -113,7 +113,7 @@ Detector severities, ordered lowest to highest (`low < medium < high < critical`
 
 ### `sanitize` and `verify` exit codes (v0.2.0)
 
-`verify` is implemented in the pre-release; `sanitize` remains planned.
+Both commands are implemented in the pre-release.
 
 | Code | `sanitize` | `verify` |
 | ---: | :--- | :--- |
@@ -149,7 +149,7 @@ Precedence is `4 > 2 > 3 > 0` for `sanitize` and `4 > 2 > 1 > 0` for `verify`; `
 | Validated Spanish/EU PII detectors (`common/` + `spain/`) | ✅ Implemented (pre-release) | `v0.1.0` |
 | License texts, `SECURITY.md`, STRIDE threat model, `cargo-deny`, scheduled `cargo-audit` and offline checks | See the [release check results](docs/t10-task-report.md) | `v0.1.0` |
 | Technical secrets, Shannon entropy & GDPR Art. 9 heuristics | 📋 Planned | `v0.2.0` |
-| Pre-RAG sanitization & pseudonymization (`sanitize --output-dir`) | 📋 Planned | `v0.2.0` |
+| Pre-RAG sanitization & pseudonymization (`sanitize --output-dir`) | ✅ Implemented (pre-release) | `v0.2.0` |
 | SHA-256 manifests (*declared* lineage) & `verify` subcommand | ✅ Implemented (pre-release) | `v0.2.0` |
 | Bounded extractors for `.pdf`, `.docx`, `.xlsx`, `.zip` | 📋 Planned | `v0.3.0` |
 | Isolated extractor worker process, fuzzing & benchmarks | 📋 Planned | `v0.4.0` |
@@ -213,7 +213,7 @@ crates/
 │       ├── germany/     # Planned / community-extensible
 │       └── italy/       # Planned / community-extensible
 ├── veilrag-extract/     # Bounded UTF-8 text/structured extractors and safe traversal (archive guards planned v0.3.0)
-├── veilrag-cli/         # Single-binary CLI (scan and verify implemented; sanitize planned) — no Axum/Tokio
+├── veilrag-cli/         # Single-binary CLI (scan, sanitize and verify implemented) — no Axum/Tokio
 └── veilrag-web/         # (v0.5.0) Optional local dashboard (isolated Axum crate)
 ```
 
