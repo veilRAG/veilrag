@@ -31,9 +31,13 @@ At `fe252d0`, a fresh DeepSeek Flash low verifier reproduced 953 locked workspac
 
 A fresh Neon medium validator passed 11 independent Linux binary suites and eight edge probes. Independent digests matched both private inventory kinds. The validator confirmed input and original byte limits, precedence, no writes, fixed diagnostics, path rejection and exit 4 on stream failure. Offline checks ran in an isolated network namespace. The run did not trace individual network syscalls, exercise Windows at runtime or test concurrent source mutation outside the stable-root assumption.
 
-A fresh DeepSeek Flash max privacy review found an order-dependent directory alias collision in the public extract API. After observing the same directory identity at two listed prefixes, a later entry under the first prefix could count as matched. The independent fake-filesystem reproduction expected three unsafe entries and observed two unsafe entries and one match. A targeted fix and new independent rechecks are pending.
+A fresh DeepSeek Flash max privacy review found an order-dependent directory alias collision in the public extract API. After observing the same directory identity at two listed prefixes, a later entry under the first prefix could count as matched. The independent fake-filesystem reproduction expected three unsafe entries and observed two unsafe entries and one match. A DeepSeek Flash max correction added persistent conflict bookkeeping and a regression. The coordinator integrated it at `94a12af`.
+
+On `94a12af`, the coordinator and a fresh DeepSeek Flash low verifier each reproduced 954 locked workspace tests, formatting, strict Clippy and the locked build. The verifier also repeated the Windows cross-target compile check. A fresh DeepSeek Flash max validator passed 14 groups of binary and public API probes, including independent digests, status precedence, both orders of native link cases, privacy and unchanged source and output trees. The privacy recheck first failed to start due to a sandbox network rule. A fresh DeepSeek Flash max retry passed six independent fake-filesystem scenarios covering the original order, permutations, later aliases, identity drift, unrelated siblings, operational precedence and bounded bookkeeping. It also reproduced 954 workspace tests. All reviewers found the corrected snapshot ready.
+
+The final review recorded optional hardening for identities observed on already-rejected containment paths and optional documentation refinements. Windows received compile-only coverage. Concurrent source changes beyond the documented stable-root assumptions remain outside the guarantee.
 
 | ID | Evidence available | Status |
 | --- | --- | --- |
-| T17.1 | Independent common suite, comparison probes, integrated workspace and black-box checks, plus final review reproduction. | FAIL on `fe252d0` pending alias-order fix |
-| T17.2 | Independent mechanical, black-box and privacy checks passed on `fe252d0`. | PASS on reviewed snapshot |
+| T17.1 | Independent common suite, comparison probes, integrated workspace and black-box checks, and independent rechecks of the alias-order fix on `94a12af`. | PASS |
+| T17.2 | Independent mechanical, black-box and privacy checks, README rehearsal, and targeted end-to-end rechecks on `94a12af`. | PASS |
