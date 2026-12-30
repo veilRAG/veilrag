@@ -6,32 +6,27 @@ Use this reference with [AGENTS.md](../AGENTS.md), the [v0.1.0 release checklist
 
 | Role | Default assignment |
 |---|---|
-| Planning, implementation staffing, technical reconciliation and exceptional decisions | Codex GPT-6.3 Astra, medium |
-| Dispatch and progress tracking | Active coordinator, following the approved plan |
-| Architecture, security and specification refinement | OpenCode Go DeepSeek V4.1 Flash for low and medium risk, Antigravity Gemini 4 Neon at medium for high and critical risk |
+| Planning, implementation staffing, technical reconciliation and exceptional decisions | Antigravity Gemini 4 Neon, medium |
+| Dispatch and progress tracking | Active coordinator (prefer Antigravity Gemini 4 Neon, low), following the approved plan |
+| Architecture, security and specification refinement | OpenCode Go DeepSeek V4.1 Flash for low and medium risk, fresh Antigravity Gemini 4 Neon at medium for high and critical risk |
 | Implementation, tests, synthetic fixtures and corrections | OpenCode Go DeepSeek V4.1 Flash |
-| Additional competing solutions | Antigravity Gemini Helium at xhigh second (temporary exception through 2026-12-28: Antigravity Gemini 4 Neon at high), OpenCode Go Hy4 third |
-| Candidate comparison | Independent Gemini 4 Neon medium judge across compatible components |
+| Additional competing solutions | Antigravity Gemini Helium at xhigh second, OpenCode Go Hy4 third |
+| Candidate comparison | Fresh independent Antigravity Gemini 4 Neon medium judge across compatible components |
 | Independent mechanical verification | Fresh DeepSeek V4.1 Flash agent |
-| Independent black-box validation | Fresh DeepSeek V4.1 Flash agent for low risk, fresh Gemini 4 Neon agent at medium for medium, high and critical risk |
+| Independent black-box validation | Fresh DeepSeek V4.1 Flash agent for low risk, fresh Antigravity Gemini 4 Neon agent at medium for medium, high and critical risk |
 | Independent improvement, privacy and regression review | Fresh DeepSeek V4.1 Flash agent |
 
 Use the release table for unchanged subtasks. Classify each new or materially changed subtask by risk. Use the highest affected risk once for the shared planning and review assignments. Low covers routine, localized changes with clear expected behavior. Medium covers ordinary feature work. High covers complex cross-component behavior or sensitive data handling. Critical covers potential sensitive data exposure, root escapes, resource limit bypasses or silent misreporting of coverage. Record the rationale separately from candidate counts.
 
-Plan zero Gemini assignments for low risk, one for medium and two Neon assignments for high or critical risk before adding the independent judge and the Gemini competing implementer (Gemini Helium at xhigh by default; temporary exception through 2026-12-28: Gemini 4 Neon at high). Reserve one additional Neon assignment at high effort for a specific unresolved critical risk and record why it is needed. These are baseline counts before quota substitutions. Do not switch DeepSeek roles to Gemini. Keep all independent roles separate even when they use the same model.
+Plan one Gemini 4 Neon assignment for low risk (planning), two for medium (planning and black-box validation) and three Neon assignments for high or critical risk (planning, architecture and black-box validation) before adding the independent Neon medium judge and the Gemini Helium competing implementer (`xhigh`). Reserve one additional Neon assignment at high effort for a specific unresolved critical risk and record why it is needed. Do not switch DeepSeek roles to Gemini. Keep all independent roles in separate fresh agents even when they use the same model.
 
-For OpenCode Go, use only `opencode-go/deepseek-v4.1-flash` for DeepSeek roles and `opencode-go/hy4` for the third candidate. For Antigravity, use `gemini-helium` with `thought_level: "xhigh"` for the second candidate — **exceptional temporary override (2026-12-25 through 2026-12-28): use `gemini-4-neon` with `thought_level: "high"` instead of `gemini-helium` for the second candidate, reverting to `gemini-helium` at `xhigh` after 2026-12-28**. Check the exact model and reasoning options in T3 before dispatch. If the requested effort is unavailable, use the provider default and report the limitation. Record the actual model and effort.
+For OpenCode Go, use only `opencode-go/deepseek-v4.1-flash` for DeepSeek roles and `opencode-go/hy4` for the third candidate. For Antigravity, use `gemini-4-neon` (`thought_level: "low"` for routine coordination, `"medium"` for planning, high/critical architecture, judging and medium+ validation, and `"high"` only for a reserved unresolved critical review) and `gemini-helium` with `thought_level: "xhigh"` for the second candidate. Check the exact model and reasoning options in T3 before dispatch. If the requested effort is unavailable, use the provider default and report the limitation. Record the actual model and effort.
 
-Use provider defaults where effort is unspecified. On missing access or rate limits, report the affected role, use only a listed fallback or explicit user override, and leave unsupported steps open. Never silently substitute models or treat self-review as independent validation.
+Use provider defaults where effort is unspecified. On missing access or rate limits, report the affected role, apply only an explicit user override if provided, and leave unsupported steps open. Never silently substitute models or treat self-review as independent validation.
 
-## Automatic quota fallback
+## Quota limits and unavailable models
 
-| Original assignment with exhausted quota | Replacement |
-|---|---|
-| Codex GPT-6.3 Astra for planning, staffing or related reconciliation | Antigravity Gemini 4 Neon, medium |
-| Antigravity Gemini 4 Neon for any role, including judging, architecture, validation and exceptional critical review | Codex GPT-6.3 Astra, medium |
-
-Switch automatically once per assignment. Report the affected role and record the actual provider and effort. Give a fresh agent the same brief, snapshot and relevant completed work. Preserve independent roles even if they now use the same model. If the replacement is unavailable or also out of quota, report the blocker and leave the affected step open. Never switch back in a loop or let the coordinator take over.
+GPT/Codex models are not used in this workflow, and there is no automatic cross-provider quota fallback for Antigravity Gemini roles. If an assigned `gemini-4-neon`, `gemini-helium` or OpenCode Go agent exhausts its quota or is unavailable, report the affected role as blocked, preserve any completed work, and leave the step open until quota recovers or the user gives an explicit override. Never silently substitute another model, switch back in a loop, or let the coordinator take over an assigned planning, judging or review role.
 
 ## Agent counts and reasoning effort
 
@@ -39,25 +34,25 @@ Count delegated assignments across the whole requested scope, excluding the exis
 
 | Role | Assignments per scope | Reasoning effort |
 |---|---|---|
-| Coordinator and dispatch | 0 new agents | Preserve active thread settings |
-| Planning and staffing decisions | 1 | Astra medium, or Neon medium on Astra quota exhaustion |
-| Architecture, security and specification refinement | 1 | DeepSeek high for low risk, max for medium risk, Neon medium for high/critical risk |
-| Implementers, including tests and fixtures | One DeepSeek per independent workstream, plus required competitors | DeepSeek high for low risk, max for medium, high and critical risk, complex tests and corrections. Gemini Helium uses xhigh (temporary exception through 2026-12-28: Gemini 4 Neon uses high). Hy4 uses its highest supported effort |
-| Independent candidate judge | 0 without competition, otherwise 1 across compatible comparisons | Neon medium, Astra medium on Neon quota exhaustion |
+| Coordinator and dispatch | 0 new agents | Preserve active thread settings (prefer Gemini 4 Neon low) |
+| Planning and staffing decisions | 1 | Gemini 4 Neon medium |
+| Architecture, security and specification refinement | 1 | DeepSeek high for low risk, max for medium risk, fresh Gemini 4 Neon medium for high/critical risk |
+| Implementers, including tests and fixtures | One DeepSeek per independent workstream, plus required competitors | DeepSeek high for low risk, max for medium, high and critical risk, complex tests and corrections. Gemini Helium uses xhigh. Hy4 uses its highest supported effort |
+| Independent candidate judge | 0 without competition, otherwise 1 across compatible comparisons | Fresh Gemini 4 Neon medium |
 | Independent mechanical verifier | 1 | DeepSeek low |
-| Independent black-box validator | 1 | DeepSeek high for low risk, Neon medium otherwise |
+| Independent black-box validator | 1 | DeepSeek high for low risk, fresh Gemini 4 Neon medium otherwise |
 | Independent improvement, privacy and regression reviewer | 1 | DeepSeek max |
 
 Scope risk determines the shared provider allocation. Each subtask's own risk limits its candidates. A critical sibling never increases another subtask's candidate count.
 
-| Single implementation component | Astra | Gemini (Neon incl. judge + Helium) | OpenCode including competitors | Total delegated |
+| Single implementation component | Gemini 4 Neon (incl. planner & judge) | Gemini Helium (candidate 2) | OpenCode including competitors | Total delegated |
 |---|---|---|---|---|
 | Low | 1 | 0 | 5 | 6 |
-| Medium | 1 | 1 | 4 | 6 |
-| High | 1 | 4 | 3 | 8 |
-| Critical | 1 | 4 | 4 | 9 |
+| Medium | 2 | 0 | 4 | 6 |
+| High | 4 | 1 | 3 | 8 |
+| Critical | 4 | 1 | 4 | 9 |
 
-Count additional owners and competitors on their assigned providers. Share a judge across compatible comparisons. Keep the judge separate from planning, architecture and validation. Count exceptional reviews and quota substitutions separately.
+Count additional owners and competitors on their assigned providers. Share a judge across compatible comparisons. Keep the planner, architecture reviewer, judge and black-box validator in separate fresh agents even though they all use Gemini 4 Neon. Count exceptional reviews separately.
 
 ## Number of implementation candidates
 
@@ -67,8 +62,8 @@ Count independent solutions to the same subtask. Exclude planners, reviewers and
 |---|---|---|
 | Low | 1 | DeepSeek V4.1 Flash |
 | Medium | 1 | DeepSeek V4.1 Flash |
-| High | 2 | DeepSeek, then Gemini Helium (xhigh) — temporary exception through 2026-12-28: Gemini 4 Neon (high) |
-| Critical | 3 | DeepSeek, then Gemini Helium (xhigh) — temporary exception through 2026-12-28: Gemini 4 Neon (high) — then Hy4 |
+| High | 2 | DeepSeek, then Gemini Helium (xhigh) |
+| Critical | 3 | DeepSeek, then Gemini Helium (xhigh), then Hy4 |
 
 | Candidates for a single component | Implementer assignments | Judge assignments | Other delegated roles | Total delegated assignments | Including existing coordinator |
 |---|---|---|---|---|---|
@@ -114,7 +109,7 @@ Each entry is a subtask suffix from the [proposed v0.2.0 checklist](v0.2.0-check
 
 Honor explicit user overrides first. Otherwise, the assigned planner makes both decisions below in the planning assignment. Return a concrete plan listing parallel owners, files, dependencies, candidate counts, models, approaches and comparison checks per component. State why each split or comparison is warranted. For high or critical risk, the assigned architecture reviewer independently checks the plan assumptions and recommends any necessary changes in its architecture report.
 
-The coordinator (including Luna or Sol) only checks completeness, communicates the plan and dispatches it. Never let the coordinator select, add, remove or merge implementers or candidates. If the reports agree, use the assigned planner's plan directly. If a decision is missing, the architecture reviewer proposes a change, or new constraints affect staffing, send the relevant findings to the assigned planner for a binding revision before dispatching the affected work. Show the user the approved plan and proceed without waiting for approval unless a product decision is unresolved.
+The coordinator only checks completeness, communicates the plan and dispatches it. Never let the coordinator select, add, remove or merge implementers or candidates. If the reports agree, use the assigned planner's plan directly. If a decision is missing, the architecture reviewer proposes a change, or new constraints affect staffing, send the relevant findings to the assigned planner for a binding revision before dispatching the affected work. Show the user the approved plan and proceed without waiting for approval unless a product decision is unresolved.
 
 1. **Divide the work.** Group edits that depend on the same unfinished interface or require overlapping writes. Once interfaces are agreed, assign two DeepSeek owners when two groups have separate files and independently testable outcomes. Assign three when a third group qualifies, including integration tests if they can use the agreed public contract in separate files. Use one for a single coupled change. For more groups, schedule further batches as dependencies clear. Never count a test author as a competing solution.
 2. **Enforce competition by subtask risk.** Require the full lineup even if the contract is fixed or the planner expects similar solutions. For example, T07.4 and T07.5 each require DeepSeek, Gemini Helium (xhigh) and Hy4. The same three owners may cover both in separate worktrees, one per model. The only automatic exceptions are command-only checks, verbatim license updates and literal-only constant changes with no design choice. Record the exception and retain independent reviews. If a required model or isolated baseline is unavailable, report the comparison as blocked. Never silently reduce the count.
